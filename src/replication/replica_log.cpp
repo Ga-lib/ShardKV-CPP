@@ -1,10 +1,14 @@
 #include "shardkv/replication/replica_log.hpp"
 
 #include <array>
+#include <cerrno>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <vector>
+#include <system_error>
+#include <unistd.h>
 
 namespace shardkv::replication {
 namespace {
@@ -37,6 +41,19 @@ std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
             crc = (crc >> 1U) ^ (0xedb88320U & (0U - (crc & 1U)));
     }
     return ~crc;
+}
+void sync_file(const std::filesystem::path& path) {
+    const int fd=::open(path.c_str(),O_WRONLY);
+    if(fd<0)throw std::system_error(errno,std::generic_category(),"open replica log for fsync");
+    const int result=::fsync(fd);const int saved=errno;::close(fd);
+    if(result<0)throw std::system_error(saved,std::generic_category(),"fsync replica log");
+}
+void sync_directory(const std::filesystem::path& path) {
+    const auto directory=path.parent_path().empty()?std::filesystem::path("."):path.parent_path();
+    const int fd=::open(directory.c_str(),O_RDONLY|O_DIRECTORY);
+    if(fd<0)throw std::system_error(errno,std::generic_category(),"open replica directory for fsync");
+    const int result=::fsync(fd);const int saved=errno;::close(fd);
+    if(result<0)throw std::system_error(saved,std::generic_category(),"fsync replica directory");
 }
 bool read_exact(std::istream& in, char* data, std::size_t size) {
     in.read(data, static_cast<std::streamsize>(size));
@@ -99,6 +116,10 @@ ApplyResult ReplicaLog::apply(std::uint64_t sequence, Operation operation,
     out.write(reinterpret_cast<const char*>(crc.data()), 4);
     out.flush();
     if (!out) throw std::runtime_error("replica log append failed");
+    out.close();
+    if (!out) throw std::runtime_error("replica log close failed");
+    sync_file(path_);
+    sync_directory(path_);
     last_sequence_ = sequence;
     record_checksums_.push_back(checksum);
     return ApplyResult::Applied;

@@ -59,7 +59,7 @@ The ordinary client server can enable this path by supplying a follower host and
 
 With the optional follower endpoint configured, SET/DELETE append to the leader outbox, update the local engine, and are delivered by a managed background retry worker. On startup, the leader reconciles each key's latest outbox state into its local engine before starting delivery. Replication is asynchronous: a successful client response confirms the local write path, not follower acknowledgement. Writes continue locally while the follower is unavailable, and pending records retry when connectivity returns.
 
-The outbox still has no automatic compaction and uses stream flushes rather than `fsync`. This path does not provide leader election, quorum acknowledgements, or consensus.
+The outbox log and acknowledgement checkpoint are fsynced before their progress is reported. The outbox still has no automatic compaction. This path does not provide leader election, quorum acknowledgements, or consensus.
 
 ## Consistent-hash routing and gateway
 

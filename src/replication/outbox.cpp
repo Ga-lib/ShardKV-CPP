@@ -1,10 +1,13 @@
 #include "shardkv/replication/outbox.hpp"
 
 #include <array>
+#include <cerrno>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <unistd.h>
 
 namespace shardkv::replication {
 namespace {
@@ -37,6 +40,19 @@ std::vector<std::uint8_t> body_for(const OutboxRecord& r) {
     body.insert(body.end(),r.value.begin(),r.value.end());
     return body;
 }
+void sync_file(const std::filesystem::path& path) {
+    const int fd=::open(path.c_str(),O_WRONLY);
+    if(fd<0)throw std::system_error(errno,std::generic_category(),"open file for fsync");
+    const int result=::fsync(fd);const int saved=errno;::close(fd);
+    if(result<0)throw std::system_error(saved,std::generic_category(),"fsync file");
+}
+void sync_directory(const std::filesystem::path& path) {
+    const auto directory=path.parent_path().empty()?std::filesystem::path("."):path.parent_path();
+    const int fd=::open(directory.c_str(),O_RDONLY|O_DIRECTORY);
+    if(fd<0)throw std::system_error(errno,std::generic_category(),"open directory for fsync");
+    const int result=::fsync(fd);const int saved=errno;::close(fd);
+    if(result<0)throw std::system_error(saved,std::generic_category(),"fsync directory");
+}
 std::uint64_t decode_u64(const std::array<unsigned char,8>& b) {
     std::uint64_t v=0;for(auto c:b)v=(v<<8U)|c;return v;
 }
@@ -68,6 +84,10 @@ std::uint64_t LeaderOutbox::append(Operation operation,std::string_view key,std:
     put32(out,crc32(body.data(),body.size()));
     out.flush();
     if(!out) throw std::runtime_error("leader outbox append failed");
+    out.close();
+    if(!out) throw std::runtime_error("leader outbox close failed");
+    sync_file(path_);
+    sync_directory(path_);
     records_.push_back(std::move(record));
     ++last_sequence_;
     return last_sequence_;
@@ -85,10 +105,14 @@ void LeaderOutbox::persist_ack(std::uint64_t sequence) {
         put32(out,crc32(bytes.data(),bytes.size()));
         out.flush();
         if(!out) throw std::runtime_error("outbox acknowledgement checkpoint write failed");
+        out.close();
+        if(!out) throw std::runtime_error("outbox acknowledgement checkpoint close failed");
     }
+    sync_file(temp);
     std::error_code ec;
     std::filesystem::rename(temp,ack_path_,ec);
     if(ec) throw std::filesystem::filesystem_error("outbox acknowledgement rename failed",temp,ack_path_,ec);
+    sync_directory(ack_path_);
     acknowledged_sequence_=sequence;
 }
 
