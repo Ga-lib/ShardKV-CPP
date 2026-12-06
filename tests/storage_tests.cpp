@@ -34,7 +34,7 @@ std::string request(std::uint16_t port,const std::string& command) {
     if(::connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0) {
         ::close(fd);throw std::runtime_error("client test connection failed");
     }
-    const auto wire=command+"\\n";
+    const auto wire=command+"\n";
     if(::send(fd,wire.data(),wire.size(),MSG_NOSIGNAL)!=static_cast<ssize_t>(wire.size())) {
         ::close(fd);throw std::runtime_error("client test send failed");
     }
@@ -42,7 +42,7 @@ std::string request(std::uint16_t port,const std::string& command) {
     while(response.size()<1024*1024) {
         const auto n=::recv(fd,&byte,1,0);
         if(n<=0) break;
-        if(byte=='\\n') break;
+        if(byte=='\n') break;
         response.push_back(byte);
     }
     ::close(fd);
@@ -245,8 +245,8 @@ int main() {
         const auto node_config=root/"nodes.csv";
         {
             std::ofstream config(node_config);
-            config<<"node-a,127.0.0.1,"<<node_a_port<<"\\n";
-            config<<"node-b,127.0.0.1,"<<node_b_port<<"\\n";
+            config<<"node-a,127.0.0.1,"<<node_a_port<<"\n";
+            config<<"node-b,127.0.0.1,"<<node_b_port<<"\n";
         }
         const auto launch_server=[&](const std::string& directory,std::uint16_t port) {
             const auto port_text=std::to_string(port);
