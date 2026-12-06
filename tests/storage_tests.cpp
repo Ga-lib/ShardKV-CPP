@@ -122,8 +122,12 @@ int main() {
                 if(old_ring.owner(key).id==expanded_ring.owner(key).id) ++unchanged;
             }
             require(unchanged>650,"adding one node should preserve most existing key owners");
-            require(old_ring.owner("customer-42").id==old_ring.owner("customer-42").id,
-                    "consistent hashing must be deterministic");
+            shardkv::routing::Partitioner same_ring({
+                Node{"node-a","127.0.0.1",7101}, Node{"node-b","127.0.0.1",7102},
+                Node{"node-c","127.0.0.1",7103}
+            });
+            require(old_ring.owner("customer-42").id==same_ring.owner("customer-42").id,
+                    "consistent hashing must be deterministic across instances");
             bool rejected=false;
             try { shardkv::routing::Partitioner invalid({}); } catch(const std::invalid_argument&) { rejected=true; }
             require(rejected,"empty node list must be rejected");

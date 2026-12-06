@@ -10,6 +10,13 @@ std::uint64_t Partitioner::hash(std::string_view value) noexcept {
         result ^= byte;
         result *= 1099511628211ULL;
     }
+    // Avalanche the FNV output so patterned keys and vnode labels distribute
+    // evenly across the 64-bit ring.
+    result ^= result >> 30U;
+    result *= 0xbf58476d1ce4e5b9ULL;
+    result ^= result >> 27U;
+    result *= 0x94d049bb133111ebULL;
+    result ^= result >> 31U;
     return result;
 }
 
@@ -28,7 +35,6 @@ Partitioner::Partitioner(std::vector<Node> nodes, std::size_t virtual_nodes)
         for (std::size_t vnode = 0; vnode < virtual_nodes; ++vnode) {
             const auto token = node.id + "#" + std::to_string(vnode);
             auto position = hash(token);
-            // Resolve the extraordinarily unlikely token collision deterministically.
             while (ring_.contains(position)) ++position;
             ring_.emplace(position, i);
         }

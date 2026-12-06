@@ -21,11 +21,6 @@ bool get32(std::istream& in, std::uint32_t& value) {
     for(int i=0;i<4;++i){const int c=in.get();if(c==EOF)return false;value=(value<<8U)|static_cast<unsigned char>(c);}
     return true;
 }
-bool get64(std::istream& in, std::uint64_t& value) {
-    value=0;
-    for(int i=0;i<8;++i){const int c=in.get();if(c==EOF)return false;value=(value<<8U)|static_cast<unsigned char>(c);}
-    return true;
-}
 std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
     std::uint32_t crc=0xffffffffU;
     for(std::size_t i=0;i<size;++i){crc^=data[i];for(int b=0;b<8;++b)crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));}
