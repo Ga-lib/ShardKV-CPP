@@ -20,10 +20,33 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+std::string request(std::uint16_t port,const std::string& command) {
+    const int fd=::socket(AF_INET,SOCK_STREAM,0);
+    if(fd<0) throw std::runtime_error("client test socket failed");
+    sockaddr_in address{};address.sin_family=AF_INET;address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    address.sin_port=htons(port);
+    if(::connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0) {
+        ::close(fd);throw std::runtime_error("client test connection failed");
+    }
+    const auto wire=command+"\\n";
+    if(::send(fd,wire.data(),wire.size(),MSG_NOSIGNAL)!=static_cast<ssize_t>(wire.size())) {
+        ::close(fd);throw std::runtime_error("client test send failed");
+    }
+    std::string response;char byte{};
+    while(response.size()<1024*1024) {
+        const auto n=::recv(fd,&byte,1,0);
+        if(n<=0) break;
+        if(byte=='\\n') break;
+        response.push_back(byte);
+    }
+    ::close(fd);
+    return response;
 }
 std::uint16_t unused_port() {
     const int fd=::socket(AF_INET,SOCK_STREAM,0);
@@ -42,6 +65,7 @@ int main() {
     const auto replica_dir = root / "replica";
     std::filesystem::remove_all(root);
     pid_t replica_pid=-1;
+    std::vector<pid_t> gateway_children;
     try {
         {
             shardkv::Engine engine(dir);
@@ -213,6 +237,65 @@ int main() {
             require(follower.get("over-tcp")=="network-value","TCP replicated value must persist on disk");
             require(follower.get("backfilled")=="second-record","outbox backfill must reach follower");
         }
+        const auto node_a_port=unused_port();
+        const auto node_b_port=unused_port();
+        const auto gateway_port=unused_port();
+        const auto node_a_dir=(root/"gateway-node-a").string();
+        const auto node_b_dir=(root/"gateway-node-b").string();
+        const auto node_config=root/"nodes.csv";
+        {
+            std::ofstream config(node_config);
+            config<<"node-a,127.0.0.1,"<<node_a_port<<"\\n";
+            config<<"node-b,127.0.0.1,"<<node_b_port<<"\\n";
+        }
+        const auto launch_server=[&](const std::string& directory,std::uint16_t port) {
+            const auto port_text=std::to_string(port);
+            const pid_t child=::fork();
+            if(child<0) throw std::runtime_error("fork failed for storage node");
+            if(child==0) {
+                ::execl("./shardkv-server","shardkv-server",directory.c_str(),port_text.c_str(),static_cast<char*>(nullptr));
+                _exit(127);
+            }
+            gateway_children.push_back(child);
+            bool ready=false;
+            for(int attempt=0;attempt<30&&!ready;++attempt) {
+                try { ready=request(port,"PING")=="PONG"; }
+                catch(...) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+            }
+            require(ready,"storage node should become ready");
+        };
+        launch_server(node_a_dir,node_a_port);
+        launch_server(node_b_dir,node_b_port);
+        const auto config_text=node_config.string();
+        const auto gateway_port_text=std::to_string(gateway_port);
+        const pid_t gateway_pid=::fork();
+        if(gateway_pid<0) throw std::runtime_error("fork failed for gateway");
+        if(gateway_pid==0) {
+            ::execl("./shardkv-gateway","shardkv-gateway",config_text.c_str(),
+                    gateway_port_text.c_str(),static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        gateway_children.push_back(gateway_pid);
+        bool gateway_ready=false;
+        for(int attempt=0;attempt<30&&!gateway_ready;++attempt) {
+            try { gateway_ready=request(gateway_port,"PING")=="PONG"; }
+            catch(...) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+        }
+        require(gateway_ready,"gateway should become ready");
+        require(request(gateway_port,"SET customer-77 gateway-value")=="OK",
+                "gateway should route SET to the key owner");
+        require(request(gateway_port,"GET customer-77")=="VALUE gateway-value",
+                "gateway should route GET to the same key owner");
+        require(request(gateway_port,"DELETE customer-77")=="OK",
+                "gateway should route DELETE to the same key owner");
+        require(request(gateway_port,"GET customer-77")=="NOT_FOUND",
+                "gateway should observe the delete on the owner node");
+        for(const auto child:gateway_children) {
+            ::kill(child,SIGTERM);
+            int child_status=0;(void)::waitpid(child,&child_status,0);
+        }
+        gateway_children.clear();
+
         bool unavailable=false;
         try {
             (void)shardkv::replication::send_record({"127.0.0.1",port},3,
@@ -225,6 +308,7 @@ int main() {
         return 0;
     } catch (const std::exception& ex) {
         if(replica_pid>0){::kill(replica_pid,SIGTERM);int status=0;(void)::waitpid(replica_pid,&status,0);}
+        for(const auto child:gateway_children){::kill(child,SIGTERM);int status=0;(void)::waitpid(child,&status,0);}
         std::cerr << "Test failure: " << ex.what() << '\n';
         std::filesystem::remove_all(root);
         return 1;
