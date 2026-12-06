@@ -1,4 +1,5 @@
 #include "shardkv/network/protocol.hpp"
+#include "shardkv/replication/outbox.hpp"
 #include "shardkv/replication/replica_log.hpp"
 #include "shardkv/replication/transport.hpp"
 #include "shardkv/routing/partitioner.hpp"
@@ -106,19 +107,30 @@ int main() {
 
         {
             using shardkv::routing::Node;
-            shardkv::routing::Partitioner router({
-                Node{"node-a","127.0.0.1",7101},
-                Node{"node-b","127.0.0.1",7102},
+            shardkv::routing::Partitioner old_ring({
+                Node{"node-a","127.0.0.1",7101}, Node{"node-b","127.0.0.1",7102},
                 Node{"node-c","127.0.0.1",7103}
             });
-            require(router.size()==3,"partitioner should retain configured nodes");
-            const auto first=router.partition("customer-42");
-            require(first==router.partition("customer-42"),"key routing must be deterministic");
-            require(router.owner("customer-42").id=="node-"+std::string(1,static_cast<char>('a'+first)),
-                    "owner should match the deterministic partition index");
+            shardkv::routing::Partitioner expanded_ring({
+                Node{"node-a","127.0.0.1",7101}, Node{"node-b","127.0.0.1",7102},
+                Node{"node-c","127.0.0.1",7103}, Node{"node-d","127.0.0.1",7104}
+            });
+            require(old_ring.size()==3 && expanded_ring.size()==4,"ring should retain configured nodes");
+            std::size_t unchanged=0;
+            for(int i=0;i<1000;++i) {
+                const auto key="customer-"+std::to_string(i);
+                if(old_ring.owner(key).id==expanded_ring.owner(key).id) ++unchanged;
+            }
+            require(unchanged>650,"adding one node should preserve most existing key owners");
+            require(old_ring.owner("customer-42").id==old_ring.owner("customer-42").id,
+                    "consistent hashing must be deterministic");
             bool rejected=false;
             try { shardkv::routing::Partitioner invalid({}); } catch(const std::invalid_argument&) { rejected=true; }
             require(rejected,"empty node list must be rejected");
+            rejected=false;
+            try { shardkv::routing::Partitioner invalid({Node{"same","127.0.0.1",7101},Node{"same","127.0.0.1",7102}}); }
+            catch(const std::invalid_argument&) { rejected=true; }
+            require(rejected,"duplicate node ids must be rejected");
         }
 
         const auto port=unused_port();
@@ -149,16 +161,37 @@ int main() {
             shardkv::replication::Operation::Put,"gap","value",1);
         require(gap.result==shardkv::replication::ApplyResult::Gap,
                 "TCP follower should reject sequence gaps");
+
+        const auto outbox_path=root/"leader-outbox.wal";
+        {
+            shardkv::replication::LeaderOutbox outbox(outbox_path);
+            require(outbox.append(shardkv::replication::Operation::Put,"over-tcp","network-value")==1,
+                    "outbox should assign the first sequence");
+            require(outbox.append(shardkv::replication::Operation::Put,"backfilled","second-record")==2,
+                    "outbox should assign contiguous sequences");
+            require(outbox.pending_count()==2,"new outbox records should be pending");
+            require(outbox.replicate_pending({"127.0.0.1",port},1)==2,
+                    "outbox should retry the duplicate and backfill the missing record");
+            require(outbox.pending_count()==0 && outbox.acknowledged_sequence()==2,
+                    "outbox should persist its acknowledgement checkpoint");
+        }
+        {
+            shardkv::replication::LeaderOutbox recovered(outbox_path);
+            require(recovered.last_sequence()==2 && recovered.acknowledged_sequence()==2,
+                    "outbox sequence and acknowledgement should survive restart");
+            require(recovered.pending_count()==0,"recovered outbox should have no pending records");
+        }
+
         ::kill(replica_pid,SIGTERM);
         int status=0; (void)::waitpid(replica_pid,&status,0); replica_pid=-1;
-
         {
             shardkv::Engine follower(root/"tcp-node"/"data");
             require(follower.get("over-tcp")=="network-value","TCP replicated value must persist on disk");
+            require(follower.get("backfilled")=="second-record","outbox backfill must reach follower");
         }
         bool unavailable=false;
         try {
-            (void)shardkv::replication::send_record({"127.0.0.1",port},2,
+            (void)shardkv::replication::send_record({"127.0.0.1",port},3,
                 shardkv::replication::Operation::Put,"offline","value",1);
         } catch(const std::runtime_error&) { unavailable=true; }
         require(unavailable,"sender should report unavailable node after retries");

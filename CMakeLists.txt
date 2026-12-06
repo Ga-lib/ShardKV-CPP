@@ -11,6 +11,7 @@ add_library(shardkv
     src/storage/engine.cpp
     src/network/protocol.cpp
     src/replication/replica_log.cpp
+    src/replication/outbox.cpp
     src/replication/transport.cpp
     src/routing/partitioner.cpp
 )
@@ -32,4 +33,10 @@ if(BUILD_TESTING)
     add_executable(shardkv-tests tests/storage_tests.cpp)
     target_link_libraries(shardkv-tests PRIVATE shardkv)
     add_test(NAME shardkv-tests COMMAND shardkv-tests)
+endif()
+
+option(SHARDKV_BUILD_BENCHMARKS "Build the standalone storage benchmark" OFF)
+if(SHARDKV_BUILD_BENCHMARKS)
+    add_executable(shardkv-benchmark benchmarks/kv_benchmark.cpp)
+    target_link_libraries(shardkv-benchmark PRIVATE shardkv)
 endif()
