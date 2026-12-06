@@ -59,6 +59,26 @@ int main() {
             recovered.erase("alpha");
         }
         {
+            const auto tail_dir=root/"torn-wal";
+            {
+                shardkv::Engine engine(tail_dir);
+                engine.put("before-tail","preserved");
+            }
+            {
+                std::ofstream tail(tail_dir/"wal.log",std::ios::binary|std::ios::app);
+                tail.put(static_cast<char>(1));
+            }
+            {
+                shardkv::Engine recovered(tail_dir);
+                require(recovered.get("before-tail")=="preserved","valid WAL prefix should recover after a torn tail");
+                recovered.put("after-tail","new-record");
+            }
+            {
+                shardkv::Engine recovered(tail_dir);
+                require(recovered.get("after-tail")=="new-record","new writes after a torn tail must remain recoverable");
+            }
+        }
+        {
             shardkv::Engine recovered(dir);
             require(!recovered.get("alpha"), "delete should recover");
             const auto parsed = shardkv::parse_command("SET greeting hello world");
