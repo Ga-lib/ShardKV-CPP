@@ -107,7 +107,7 @@ TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Opera
                 if(receive_all(fd,response.data(),response.size()) && std::memcmp(response.data(),"SKA1",4)==0){
                     ::close(fd);
                     const auto code=response[4];
-                    if(code>2) throw std::runtime_error("invalid replica response");
+                    if(code>3) throw std::runtime_error("invalid replica response");
                     return {static_cast<ApplyResult>(code),get64(response.data()+5)};
                 }
             }

@@ -7,11 +7,12 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace shardkv::replication {
 
 enum class Operation : std::uint8_t { Put = 1, Delete = 2 };
-enum class ApplyResult { Applied, Duplicate, Gap };
+enum class ApplyResult { Applied, Duplicate, Gap, Conflict };
 
 // Durable follower-side log. Sequence numbers start at one and must be contiguous.
 // Use a dedicated Engine directory for replica data; this log replays into that Engine.
@@ -35,6 +36,7 @@ private:
     Engine& engine_;
     mutable std::mutex mutex_;
     std::uint64_t last_sequence_{0};
+    std::vector<std::uint32_t> record_checksums_;
 };
 
 } // namespace shardkv::replication

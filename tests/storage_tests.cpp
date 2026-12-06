@@ -131,8 +131,10 @@ int main() {
             using shardkv::replication::Operation;
             require(replica.apply(1, Operation::Put, "replicated", "first") == ApplyResult::Applied,
                     "first replication record should apply");
-            require(replica.apply(1, Operation::Put, "replicated", "ignored") == ApplyResult::Duplicate,
-                    "duplicate sequence should be ignored");
+            require(replica.apply(1, Operation::Put, "replicated", "first") == ApplyResult::Duplicate,
+                    "identical duplicate sequence should be ignored");
+            require(replica.apply(1, Operation::Put, "replicated", "conflicting") == ApplyResult::Conflict,
+                    "reusing a sequence with different data must be rejected");
             require(replica.apply(3, Operation::Put, "gap", "rejected") == ApplyResult::Gap,
                     "out-of-order sequence should be rejected");
             require(replica.apply(2, Operation::Put, "replicated", "second") == ApplyResult::Applied,
@@ -263,6 +265,10 @@ int main() {
             shardkv::replication::Operation::Put,"over-tcp","network-value",1);
         require(duplicate.result==shardkv::replication::ApplyResult::Duplicate,
                 "retry after reconnect should be idempotent");
+        const auto conflict=shardkv::replication::send_record({"127.0.0.1",port},1,
+            shardkv::replication::Operation::Put,"over-tcp","different-value",1);
+        require(conflict.result==shardkv::replication::ApplyResult::Conflict,
+                "TCP follower must reject a conflicting duplicate sequence");
         const auto gap=shardkv::replication::send_record({"127.0.0.1",port},3,
             shardkv::replication::Operation::Put,"gap","value",1);
         require(gap.result==shardkv::replication::ApplyResult::Gap,

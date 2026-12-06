@@ -150,6 +150,8 @@ std::size_t LeaderOutbox::replicate_pending(const Endpoint& endpoint,unsigned re
         const auto reply=send_record(endpoint,record.sequence,record.operation,record.key,record.value,retries);
         if(reply.result==ApplyResult::Gap)
             throw std::runtime_error("follower rejected a sequence gap; outbox delivery paused");
+        if(reply.result==ApplyResult::Conflict)
+            throw std::runtime_error("follower has conflicting data for an already-used sequence");
         if(reply.last_sequence<record.sequence)
             throw std::runtime_error("follower acknowledgement is behind the delivered record");
         persist_ack(record.sequence);

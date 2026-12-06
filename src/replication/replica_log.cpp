@@ -54,9 +54,6 @@ ReplicaLog::ReplicaLog(std::filesystem::path log_path, Engine& engine)
 ApplyResult ReplicaLog::apply(std::uint64_t sequence, Operation operation,
                               std::string_view key, std::string_view value) {
     std::lock_guard lock(mutex_);
-    if (sequence <= last_sequence_) return ApplyResult::Duplicate;
-    if (last_sequence_ == std::numeric_limits<std::uint64_t>::max() ||
-        sequence != last_sequence_ + 1) return ApplyResult::Gap;
     if (key.empty() || key.size() > max_field_size || value.size() > max_field_size)
         throw std::length_error("replication field is empty or exceeds 1 MiB");
     if (operation != Operation::Put && operation != Operation::Delete)
@@ -72,6 +69,16 @@ ApplyResult ReplicaLog::apply(std::uint64_t sequence, Operation operation,
     append_u32(body, static_cast<std::uint32_t>(value.size()));
     body.insert(body.end(), key.begin(), key.end());
     body.insert(body.end(), value.begin(), value.end());
+    const auto checksum = crc32(body.data(), body.size());
+    if (sequence == 0) return ApplyResult::Gap;
+    if (sequence <= last_sequence_) {
+        if (sequence <= record_checksums_.size() &&
+            record_checksums_[static_cast<std::size_t>(sequence - 1)] == checksum)
+            return ApplyResult::Duplicate;
+        return ApplyResult::Conflict;
+    }
+    if (last_sequence_ == std::numeric_limits<std::uint64_t>::max() ||
+        sequence != last_sequence_ + 1) return ApplyResult::Gap;
 
     // Apply to the engine first. If the log append then fails, the leader can
     // retry the same sequence; PUT/DELETE are idempotent and the sequence remains
@@ -87,13 +94,13 @@ ApplyResult ReplicaLog::apply(std::uint64_t sequence, Operation operation,
     append_u32(length, static_cast<std::uint32_t>(body.size()));
     out.write(reinterpret_cast<const char*>(length.data()), 4);
     out.write(reinterpret_cast<const char*>(body.data()), static_cast<std::streamsize>(body.size()));
-    const auto checksum = crc32(body.data(), body.size());
     std::vector<std::uint8_t> crc;
     append_u32(crc, checksum);
     out.write(reinterpret_cast<const char*>(crc.data()), 4);
     out.flush();
     if (!out) throw std::runtime_error("replica log append failed");
     last_sequence_ = sequence;
+    record_checksums_.push_back(checksum);
     return ApplyResult::Applied;
 }
 
@@ -141,7 +148,8 @@ void ReplicaLog::recover() {
             std::filesystem::resize_file(path_, static_cast<std::uintmax_t>(record_start));
             break;
         }
-        if (crc32(body.data(), body.size()) != read_u32(crc_bytes.data()))
+        const auto record_checksum = crc32(body.data(), body.size());
+        if (record_checksum != read_u32(crc_bytes.data()))
             throw std::runtime_error("replica record checksum mismatch");
 
         const auto sequence = read_u64(body.data());
@@ -162,6 +170,7 @@ void ReplicaLog::recover() {
         else throw std::runtime_error("invalid replica operation");
 
         last_sequence_ = sequence;
+        record_checksums_.push_back(record_checksum);
     }
 }
 
