@@ -48,7 +48,7 @@ Each replica node stores its engine data and replication log under the supplied 
 
 ## Durable leader outbox
 
-The `LeaderOutbox` assigns contiguous sequence numbers and appends records to a local log before attempting delivery. Call `replicate_pending(endpoint)` to deliver unacknowledged records in order. If a follower applied a record but its response was lost, retrying the same sequence is safe: the follower returns `DUPLICATE`. A `GAP` response pauses delivery without advancing the acknowledgement checkpoint. The outbox retains acknowledged records; automatic compaction is deliberately not enabled.
+The `LeaderOutbox` assigns contiguous sequence numbers and appends records to a local log before attempting delivery. Call `replicate_pending(endpoint)` to deliver unacknowledged records in order. If a follower applied a record but its response was lost, retrying the same sequence is safe: the follower returns `DUPLICATE`. A `GAP` response pauses delivery without advancing the acknowledgement checkpoint. The outbox retains acknowledged records; automatic compaction is deliberately not enabled. Writes are flushed through C++ streams, but the implementation does not call `fsync`; it is intended to survive process restarts, not to promise power-loss durability.
 
 This provides a durable queue and explicit replay/backfill API. It is not yet wired into the ordinary client server's SET/DELETE path, and it does not provide a background replication thread, leader election, quorum acknowledgements, or consensus.
 
