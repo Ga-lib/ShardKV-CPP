@@ -15,6 +15,7 @@ add_library(shardkv
     src/replication/leader_node.cpp
     src/replication/transport.cpp
     src/routing/partitioner.cpp
+    src/routing/rebalancer.cpp
 )
 target_include_directories(shardkv PUBLIC include)
 target_link_libraries(shardkv PUBLIC Threads::Threads)
@@ -28,6 +29,9 @@ target_link_libraries(shardkv-replica-node PRIVATE shardkv)
 
 add_executable(shardkv-gateway src/network/gateway_main.cpp)
 target_link_libraries(shardkv-gateway PRIVATE shardkv)
+
+add_executable(shardkv-rebalance src/routing/rebalance_main.cpp)
+target_link_libraries(shardkv-rebalance PRIVATE shardkv)
 
 add_executable(shardkv-replicate src/replication/replicate_main.cpp)
 target_link_libraries(shardkv-replicate PRIVATE shardkv)

@@ -6,6 +6,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 #include <cstdint>
 
 namespace shardkv {
@@ -20,6 +22,7 @@ public:
     [[nodiscard]] std::optional<std::string> get(std::string_view key) const;
     bool erase(std::string key);
     void flush();
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> scan() const;
 
 private:
     enum class Op : unsigned char { Put = 1, Delete = 2 };

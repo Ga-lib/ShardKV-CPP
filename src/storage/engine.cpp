@@ -251,6 +251,11 @@ void Engine::recover() {
     }
 }
 
+std::vector<std::pair<std::string,std::string>> Engine::scan() const {
+    std::lock_guard lock(mutex_);
+    return {values_.begin(),values_.end()};
+}
+
 void Engine::flush() {
     std::lock_guard lock(mutex_);
     const auto boundary=std::filesystem::exists(wal_path_)?std::filesystem::file_size(wal_path_):0;
