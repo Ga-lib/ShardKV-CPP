@@ -1,23 +1,20 @@
 # ShardKV-CPP
 
-A compact C++20 learning project for the core ideas behind a distributed key-value storage engine.
-
-ShardKV-CPP currently provides a persistent local key-value engine, an append-only write-ahead log (WAL), sorted-table snapshots, a concurrent TCP text server, and a durable follower-side replication log with sequence checks and replay recovery.
+A compact C++20 learning project exploring storage-engine and distributed-systems fundamentals.
 
 ## Implemented
 
-- **WAL-first local writes:** mutations are appended before the in-memory state changes.
-- **Recovery:** local storage replays valid WAL records on startup.
-- **Snapshots:** flush writes the current ordered state to a temporary file and renames it.
-- **Concurrent TCP clients:** a line-oriented command server handles clients on separate threads.
-- **Follower replication log:** bounded records carry sequence numbers, operation types, payload lengths, and CRC-32 checksums.
-- **Replay protection:** duplicate sequence numbers are ignored; gaps are rejected.
-- **Replica restart recovery:** contiguous replication records replay into a dedicated local Engine. An incomplete trailing frame is truncated to the last valid record.
-- **Tests:** storage persistence, command parsing, duplicate/gap handling, replication replay, and restart recovery.
+- WAL-backed local key/value storage and ordered snapshots.
+- Concurrent line-oriented TCP client server.
+- Durable follower log with contiguous sequence numbers, CRC-32 checksums, bounded records, duplicate detection, and restart replay.
+- Framed TCP replication transport with one request per connection.
+- Retry/reconnect behavior: sender retries connection failures; repeating a sequence is safe because the follower recognizes duplicates.
+- Deterministic key-to-node routing using FNV-1a 64-bit hashing and a configured node list.
+- Automated tests for local persistence, replica replay, TCP replication, duplicate retries, gaps, unavailable nodes, and deterministic routing.
 
 ## Build
 
-Requirements: CMake 3.20+, a C++20 compiler, and POSIX sockets (Linux/macOS).
+Requirements: CMake 3.20+, C++20 compiler, and POSIX sockets (Linux/macOS).
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -25,38 +22,49 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-## Run the local TCP server
+## Local key/value server
 
 ```bash
 ./build/shardkv-server ./data 7000
 nc 127.0.0.1 7000
 ``
 
-Commands: `PING`, `SET key value`, `GET key`, `DELETE key`, and `FLUSH`.
+Commands: `PING`, `SET key value`, `GET key`, `DELETE key`, `FLUSH`.
 
-## Replication log baseline
+## Start a replica node
 
-The follower-side `shardkv::replication::ReplicaLog` accepts ordered records from a future transport layer. Sequence numbers start at one and must be contiguous.
+```bash
+./build/shardkv-replica-node ./replica-data 7101
+``
 
-- A sequence at or below the current sequence returns `Duplicate`.
-- A sequence greater than the next expected sequence returns `Gap`.
-- The next expected sequence is appended and flushed before applying the mutation to the local Engine.
-- Each frame is bounded to 1 MiB per key/value field and protected by CRC-32.
-- Startup verifies checksums and contiguous sequence numbers, replays valid records, and removes an incomplete trailing frame.
+Each replica node stores its engine data and replication log under the supplied directory.
 
-Use a dedicated Engine data directory for each replica. This log is a follower-side persistence primitive, not yet a complete inter-node replication service. TCP replication transport, leader selection, reconnect/backfill, and distributed membership are not implemented.
+## Send a replication record
+
+```bash
+./build/shardkv-replicate 127.0.0.1 7101 1 PUT customer:42 "Ada Lovelace"
+./build/shardkv-replicate 127.0.0.1 7101 2 DELETE customer:42 -
+``
+
+The sender opens a TCP connection per record and retries connection failures. If a response is lost after the follower has committed a record, rerunning the exact same sequence is safe: the follower responds `DUPLICATE`. A `GAP` response means earlier sequence numbers must be delivered first. The transport uses a bounded binary frame with a CRC-32 checksum.
+
+This is a transport and follower persistence baseline. It does not yet provide a durable leader-side outbox, automatic log backfill, leader election, quorum acknowledgements, or consensus.
+
+## Deterministic routing
+
+The `shardkv::routing::Partitioner` accepts an ordered node list. It hashes a key with FNV-1a 64-bit and maps the result to a node index. Every process must use the same node order to obtain the same mapping. This simple modulo scheme can remap many keys when the node count changes; consistent hashing is a future improvement. The current CLI tools do not yet transparently proxy ordinary GET/SET commands through the router.
 
 ## Scope and limitations
 
-This is an educational baseline, not a production database or a consensus system. It does not claim strong consistency, leader election, quorum writes, distributed transactions, sharding, SSTable compaction, authentication, or benchmark performance. The existing client TCP server is separate from the replication log.
+This is an educational system, not a production database. It does not claim strong consistency, leader election, quorum writes, distributed transactions, authentication, or benchmark performance. The TCP server and replication transport are separate programs.
 
-## Roadmap
+## Next milestones
 
-1. Add a framed TCP replication transport and reconnect/backfill behavior.
-2. Add deterministic key-based partition routing across configured nodes.
-3. Add failure-injection and multi-process integration tests.
+1. Add a leader-side durable outbox and automatic missing-sequence backfill.
+2. Add consistent-hash routing and a client gateway that routes key operations.
+3. Add multi-process failure/restart integration tests and operational metrics.
 4. Add sequence-aware snapshots and safe log truncation.
-5. Add reproducible throughput and tail-latency benchmarks.
+5. Add reproducible workload benchmarks.
 
 ## License
 
