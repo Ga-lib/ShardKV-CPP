@@ -82,6 +82,9 @@ int main() {
             require(recovered.get("alpha") == "one", "snapshot value should recover");
             require(recovered.get("space") == "two words", "values with spaces should recover");
             require(recovered.get("after-flush") == "wal-replay", "WAL tail should recover");
+            recovered.flush();
+            require(std::filesystem::file_size(dir/"wal.log")==0,
+                    "second snapshot should truncate only its covered WAL prefix");
             recovered.erase("alpha");
         }
         {
@@ -102,6 +105,9 @@ int main() {
             {
                 shardkv::Engine recovered(tail_dir);
                 require(recovered.get("after-tail")=="new-record","new writes after a torn tail must remain recoverable");
+            recovered.flush();
+            require(std::filesystem::file_size(tail_dir/"wal.log")==0,
+                    "snapshot after torn-tail repair should safely truncate the repaired WAL");
             }
         }
         {
