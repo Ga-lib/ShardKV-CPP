@@ -80,7 +80,24 @@ Start the gateway:
 nc 127.0.0.1 7000
 ```
 
-The gateway routes SET/GET/DELETE by key to the ring owner. PING is answered locally; FLUSH is sent to the node selected by the reserved control key. All gateway processes must share identical node configuration. This is a simple TCP proxy, not a membership service: configuration changes require coordinated restarts, and it does not migrate existing data when ownership changes.
+The gateway routes SET/GET/DELETE by key to the ring owner. PING is answered locally; FLUSH is sent to the node selected by the reserved control key. All gateway processes must share identical node configuration. Configuration changes require coordinated restarts.
+
+### Offline key rebalancing
+
+Stop every storage server before running migration. Create old and new configuration files with rows in the form `id,data-dir,host,port`. Include the same node IDs and data directories for nodes that remain in the cluster:
+
+```text
+# old-nodes.csv
+node-a,./data-a,127.0.0.1,7001
+node-b,./data-b,127.0.0.1,7002
+
+# new-nodes.csv
+node-a,./data-a,127.0.0.1,7001
+node-b,./data-b,127.0.0.1,7002
+node-c,./data-c,127.0.0.1,7003
+```
+
+Run `./build/shardkv-rebalance old-nodes.csv new-nodes.csv`. The tool copies each moved value to its new owner before deleting the old copy. This ordering makes reruns safe after interruption. It is an offline migration utility, not live online rebalancing: servers must remain stopped, and operators must update gateway configuration only after migration completes.
 
 ## Storage durability notes
 
