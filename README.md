@@ -106,7 +106,7 @@ Build with `-DSHARDKV_BUILD_BENCHMARKS=ON`, then run:
 ./build/shardkv-benchmark 50000
 ```
 
-The benchmark reports elapsed time and sequential PUT-plus-snapshot throughput. It is a simple local baseline, not a comparative or statistically rigorous performance claim. Record compiler, build type, CPU, storage device, and run count when publishing results.
+The benchmark runs a configurable concurrent 80% GET / 20% PUT workload against a single local engine. It reports throughput and p50/p95/p99 operation latency, including fsynced WAL writes and a final snapshot. Example: `./build/shardkv-benchmark 100000 4`. This is a single-process local baseline, not a distributed benchmark or a comparative performance claim. Record compiler, build type, CPU, storage device, and run count when publishing results.
 
 ## License
 

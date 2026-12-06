@@ -16,4 +16,4 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - name: Benchmark smoke test
-        run: ./build/shardkv-benchmark 10000
+        run: ./build/shardkv-benchmark 10000 2
