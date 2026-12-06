@@ -33,6 +33,7 @@ public:
     [[nodiscard]] std::uint64_t last_sequence() const;
     [[nodiscard]] std::uint64_t acknowledged_sequence() const;
     [[nodiscard]] std::size_t pending_count() const;
+    [[nodiscard]] std::vector<OutboxRecord> records() const;
 
 private:
     void recover();

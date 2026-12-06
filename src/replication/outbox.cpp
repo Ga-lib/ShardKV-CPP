@@ -161,4 +161,5 @@ std::size_t LeaderOutbox::replicate_pending(const Endpoint& endpoint,unsigned re
 std::uint64_t LeaderOutbox::last_sequence() const {std::lock_guard lock(mutex_);return last_sequence_;}
 std::uint64_t LeaderOutbox::acknowledged_sequence() const {std::lock_guard lock(mutex_);return acknowledged_sequence_;}
 std::size_t LeaderOutbox::pending_count() const {std::lock_guard lock(mutex_);return static_cast<std::size_t>(last_sequence_-acknowledged_sequence_);}
+std::vector<OutboxRecord> LeaderOutbox::records() const {std::lock_guard lock(mutex_);return records_;}
 } // namespace shardkv::replication

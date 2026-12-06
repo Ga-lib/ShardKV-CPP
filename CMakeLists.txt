@@ -12,6 +12,7 @@ add_library(shardkv
     src/network/protocol.cpp
     src/replication/replica_log.cpp
     src/replication/outbox.cpp
+    src/replication/leader_node.cpp
     src/replication/transport.cpp
     src/routing/partitioner.cpp
 )
