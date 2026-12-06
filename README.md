@@ -81,12 +81,13 @@ Snapshots are written to a temporary file and renamed into place. Recovery remov
 
 This is an educational system, not a production database. It does not claim strong consistency, leader election, quorum writes, distributed transactions, authentication, or benchmark performance. The TCP server and replication transport are separate programs.
 
-## Next milestones
+## Remaining engineering work
 
-1. Integrate the leader outbox with client writes and add a managed replication worker.
-2. Add a routing gateway for transparent key-based GET/SET/DELETE proxying.
-3. Add sequence-aware snapshots with safe WAL truncation and fsync semantics.
-4. Add multi-process failure/restart tests and reproducible workload benchmarks.
+1. Integrate the outbox with the ordinary client write path and run a managed replication worker.
+2. Add sequence-aware snapshots, safe WAL truncation, and explicit fsync semantics.
+3. Add data migration/rebalancing when the configured node membership changes.
+4. Expand failure injection, replica restart, and network-partition tests.
+5. Add read/write-mix, latency-percentile, and multi-node benchmarks. The current optional benchmark is only a sequential local PUT-plus-snapshot baseline.
 
 ## Optional benchmark
 
