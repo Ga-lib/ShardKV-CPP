@@ -1,11 +1,14 @@
 #include "shardkv/storage/engine.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -208,7 +211,10 @@ void Engine::write_snapshot(std::uint64_t wal_boundary) {
 }
 
 void Engine::recover() {
-    if(!std::filesystem::exists(wal_path_))return;
+    if(!std::filesystem::exists(wal_path_)) {
+        if(snapshot_wal_boundary_>0) write_snapshot(0);
+        return;
+    }
     const auto wal_size=std::filesystem::file_size(wal_path_);
     if(snapshot_wal_boundary_>wal_size) {
         // A previous flush may have truncated the WAL and crashed before
