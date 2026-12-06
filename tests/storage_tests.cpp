@@ -4,6 +4,7 @@
 #include "shardkv/replication/replica_log.hpp"
 #include "shardkv/replication/transport.hpp"
 #include "shardkv/routing/partitioner.hpp"
+#include "shardkv/routing/rebalancer.hpp"
 #include "shardkv/storage/engine.hpp"
 
 #include <filesystem>
@@ -22,6 +23,8 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <vector>
+#include <memory>
+#include <map>
 
 namespace {
 void require(bool condition, const char* message) {
@@ -187,6 +190,53 @@ int main() {
             try { shardkv::routing::Partitioner invalid({Node{"same","127.0.0.1",7101},Node{"same","127.0.0.1",7102}}); }
             catch(const std::invalid_argument&) { rejected=true; }
             require(rejected,"duplicate node ids must be rejected");
+        }
+
+
+        {
+            using shardkv::routing::Node;
+            using shardkv::routing::StorageNode;
+            const std::vector<StorageNode> old_nodes{
+                {Node{"old-a","127.0.0.1",7201},root/"rebalance-a"},
+                {Node{"old-b","127.0.0.1",7202},root/"rebalance-b"},
+                {Node{"old-c","127.0.0.1",7203},root/"rebalance-c"}
+            };
+            const std::vector<StorageNode> new_nodes{
+                old_nodes[0],old_nodes[1],old_nodes[2],
+                {Node{"new-d","127.0.0.1",7204},root/"rebalance-d"}
+            };
+            shardkv::routing::Partitioner old_ring({old_nodes[0].node,old_nodes[1].node,old_nodes[2].node});
+            shardkv::routing::Partitioner new_ring({new_nodes[0].node,new_nodes[1].node,
+                                                    new_nodes[2].node,new_nodes[3].node});
+            {
+                std::vector<std::unique_ptr<shardkv::Engine>> stores;
+                for(const auto& node:old_nodes)
+                    stores.push_back(std::make_unique<shardkv::Engine>(node.data_directory));
+                for(int i=0;i<500;++i) {
+                    const auto key="rebalance-key-"+std::to_string(i);
+                    const auto value="value-"+std::to_string(i);
+                    const auto& owner=old_ring.owner(key);
+                    for(std::size_t n=0;n<old_nodes.size();++n)
+                        if(old_nodes[n].node.id==owner.id)stores[n]->put(key,value);
+                }
+            }
+            const auto moved=shardkv::routing::rebalance_offline(old_nodes,new_nodes);
+            require(moved>0,"adding a node should move at least some keys");
+            require(shardkv::routing::rebalance_offline(old_nodes,new_nodes)==0,
+                    "re-running offline rebalancing should be idempotent");
+            std::map<std::string,int> copies;
+            for(const auto& node:new_nodes) {
+                shardkv::Engine store(node.data_directory);
+                for(const auto& [key,value]:store.scan()) {
+                    require(new_ring.owner(key).id==node.node.id,
+                            "every migrated key must reside on its new ring owner");
+                    require(value.starts_with("value-"),"migration must preserve values");
+                    ++copies[key];
+                }
+            }
+            require(copies.size()==500,"rebalancing must preserve every key");
+            for(const auto& [key,count]:copies)
+                require(count==1,"rebalancing must leave exactly one copy per key");
         }
 
         const auto port=unused_port();
