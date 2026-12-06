@@ -1,0 +1,48 @@
+#pragma once
+
+#include "shardkv/replication/transport.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace shardkv::replication {
+struct OutboxRecord {
+    std::uint64_t sequence{};
+    Operation operation{Operation::Put};
+    std::string key;
+    std::string value;
+};
+
+// Durable ordered leader-side queue. Records remain on disk after acknowledgement,
+// allowing recovery and safe retries; compaction is intentionally not automatic.
+class LeaderOutbox {
+public:
+    explicit LeaderOutbox(std::filesystem::path path);
+    LeaderOutbox(const LeaderOutbox&) = delete;
+    LeaderOutbox& operator=(const LeaderOutbox&) = delete;
+
+    [[nodiscard]] std::uint64_t append(Operation operation, std::string_view key,
+                                       std::string_view value = {});
+    // Sends every unacknowledged record in sequence order. A GAP response stops
+    // delivery without advancing the checkpoint, so the next call retries safely.
+    std::size_t replicate_pending(const Endpoint& endpoint, unsigned retries = 2);
+    [[nodiscard]] std::uint64_t last_sequence() const;
+    [[nodiscard]] std::uint64_t acknowledged_sequence() const;
+    [[nodiscard]] std::size_t pending_count() const;
+
+private:
+    void recover();
+    void persist_ack(std::uint64_t sequence);
+
+    std::filesystem::path path_;
+    std::filesystem::path ack_path_;
+    mutable std::mutex mutex_;
+    std::vector<OutboxRecord> records_;
+    std::uint64_t last_sequence_{0};
+    std::uint64_t acknowledged_sequence_{0};
+};
+} // namespace shardkv::replication

@@ -98,13 +98,22 @@ void Engine::recover() {
     std::ifstream in(wal_path_, std::ios::binary);
     if (!in) return;
     while (in.peek() != EOF) {
+        const auto record_start = in.tellg();
         const int raw_op = in.get();
         if (raw_op == EOF) break;
         std::string key, value;
-        if (!read_field(in, key)) break; // Ignore an incomplete trailing record.
+        if (!read_field(in, key)) {
+            in.close();
+            std::filesystem::resize_file(wal_path_, static_cast<std::uintmax_t>(record_start));
+            break;
+        }
         const auto op = static_cast<Op>(static_cast<unsigned char>(raw_op));
         if (op == Op::Put) {
-            if (!read_field(in, value)) break;
+            if (!read_field(in, value)) {
+                in.close();
+                std::filesystem::resize_file(wal_path_, static_cast<std::uintmax_t>(record_start));
+                break;
+            }
             values_[std::move(key)] = std::move(value);
         } else if (op == Op::Delete) {
             values_.erase(key);

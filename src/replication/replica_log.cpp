@@ -73,6 +73,13 @@ ApplyResult ReplicaLog::apply(std::uint64_t sequence, Operation operation,
     body.insert(body.end(), key.begin(), key.end());
     body.insert(body.end(), value.begin(), value.end());
 
+    // Apply to the engine first. If the log append then fails, the leader can
+    // retry the same sequence; PUT/DELETE are idempotent and the sequence remains
+    // uncommitted. Logging first could leave a committed sequence whose engine
+    // mutation failed, making later retries look like duplicates.
+    if (operation == Operation::Put) engine_.put(std::string(key), std::string(value));
+    else engine_.erase(std::string(key));
+
     std::ofstream out(path_, std::ios::binary | std::ios::app);
     if (!out) throw std::runtime_error("cannot open replica log");
     out.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
@@ -86,9 +93,6 @@ ApplyResult ReplicaLog::apply(std::uint64_t sequence, Operation operation,
     out.write(reinterpret_cast<const char*>(crc.data()), 4);
     out.flush();
     if (!out) throw std::runtime_error("replica log append failed");
-
-    if (operation == Operation::Put) engine_.put(std::string(key), std::string(value));
-    else engine_.erase(std::string(key));
     last_sequence_ = sequence;
     return ApplyResult::Applied;
 }

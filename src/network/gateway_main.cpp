@@ -1,0 +1,140 @@
+#include "shardkv/network/protocol.hpp"
+#include "shardkv/routing/partitioner.hpp"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <netdb.h>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+using shardkv::routing::Node;
+
+bool send_all(int fd,const std::string& data) {
+    std::size_t sent=0;
+    while(sent<data.size()) {
+        const auto n=::send(fd,data.data()+sent,data.size()-sent,MSG_NOSIGNAL);
+        if(n<=0)return false;
+        sent+=static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+std::string forward(const Node& node,const std::string& command) {
+    addrinfo hints{};hints.ai_family=AF_UNSPEC;hints.ai_socktype=SOCK_STREAM;
+    addrinfo* addresses=nullptr;
+    const auto service=std::to_string(node.port);
+    if(::getaddrinfo(node.host.c_str(),service.c_str(),&hints,&addresses)!=0)
+        throw std::runtime_error("backend name resolution failed");
+    struct Guard {addrinfo* p;~Guard(){if(p)::freeaddrinfo(p);}} guard{addresses};
+    for(auto* a=addresses;a;a=a->ai_next) {
+        const int fd=::socket(a->ai_family,a->ai_socktype,a->ai_protocol);
+        if(fd<0)continue;
+        timeval timeout{3,0};
+        (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+        (void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+        if(::connect(fd,a->ai_addr,a->ai_addrlen)==0&&send_all(fd,command+"\n")) {
+            std::string response;char buffer[1024];
+            while(response.size()<1024*1024) {
+                const auto n=::recv(fd,buffer,sizeof(buffer),0);
+                if(n<=0)break;
+                response.append(buffer,static_cast<std::size_t>(n));
+                const auto newline=response.find('\n');
+                if(newline!=std::string::npos){response.resize(newline);::close(fd);return response;}
+            }
+        }
+        ::close(fd);
+    }
+    throw std::runtime_error("backend unavailable");
+}
+
+void serve(int client,const shardkv::routing::Partitioner& router) {
+    std::string pending;char buffer[4096];
+    while(true) {
+        const auto n=::recv(client,buffer,sizeof(buffer),0);
+        if(n<=0)break;
+        pending.append(buffer,static_cast<std::size_t>(n));
+        if(pending.size()>1024*1024){(void)send_all(client,"ERROR request too large\n");break;}
+        std::size_t pos;
+        while((pos=pending.find('\n'))!=std::string::npos) {
+            auto line=pending.substr(0,pos);pending.erase(0,pos+1);
+            if(!line.empty()&&line.back()=='\r')line.pop_back();
+            std::string response;
+            try {
+                const auto command=shardkv::parse_command(line);
+                if(command.type==shardkv::Command::Type::Invalid) response="ERROR "+command.error;
+                else if(command.type==shardkv::Command::Type::Ping) response="PONG";
+                else {
+                    const Node* node=nullptr;
+                    if(command.type==shardkv::Command::Type::Set||
+                       command.type==shardkv::Command::Type::Get||
+                       command.type==shardkv::Command::Type::Delete)
+                        node=&router.owner(command.key);
+                    else node=&router.owner("shardkv-control");
+                    response=forward(*node,line);
+                }
+            } catch(const std::exception& error) {
+                response=std::string("ERROR ")+error.what();
+            }
+            response.push_back('\n');
+            if(!send_all(client,response)){::close(client);return;}
+        }
+    }
+    ::close(client);
+}
+
+std::vector<Node> read_nodes(const std::string& path) {
+    std::ifstream input(path);
+    if(!input)throw std::runtime_error("cannot open node configuration");
+    std::vector<Node> nodes;std::string line;
+    while(std::getline(input,line)) {
+        if(line.empty()||line[0]=='#')continue;
+        std::istringstream row(line);std::string id,host,port,extra;
+        if(!std::getline(row,id,',')||!std::getline(row,host,',')||
+           !std::getline(row,port)||row>>extra)
+            throw std::runtime_error("invalid node row; expected id,host,port");
+        const auto parsed=std::stoi(port);
+        if(parsed<1||parsed>65535)throw std::runtime_error("node port is out of range");
+        nodes.push_back({id,host,static_cast<std::uint16_t>(parsed)});
+    }
+    return nodes;
+}
+}
+
+int main(int argc,char** argv) {
+    if(argc!=3) {
+        std::cerr<<"usage: shardkv-gateway <nodes.csv> <listen-port>\n";
+        return 2;
+    }
+    const int port=std::atoi(argv[2]);
+    if(port<1||port>65535){std::cerr<<"listen port must be between 1 and 65535\n";return 2;}
+    try {
+        const shardkv::routing::Partitioner router(read_nodes(argv[1]));
+        const int listener=::socket(AF_INET,SOCK_STREAM,0);
+        if(listener<0)throw std::runtime_error("gateway socket creation failed");
+        int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
+        sockaddr_in address{};address.sin_family=AF_INET;address.sin_addr.s_addr=htonl(INADDR_ANY);
+        address.sin_port=htons(static_cast<std::uint16_t>(port));
+        if(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0||
+           ::listen(listener,128)<0){::close(listener);throw std::runtime_error("gateway bind/listen failed");}
+        std::cout<<"ShardKV gateway listening on port "<<port<<std::endl;
+        while(true) {
+            const int client=::accept(listener,nullptr,nullptr);
+            if(client<0){if(errno==EINTR)continue;continue;}
+            std::thread(serve,client,std::cref(router)).detach();
+        }
+    } catch(const std::exception& error) {
+        std::cerr<<"fatal: "<<error.what()<<'\n';return 1;
+    }
+}
