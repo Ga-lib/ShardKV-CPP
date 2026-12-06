@@ -240,6 +240,12 @@ int main() {
             shardkv::replication::ReplicaLog replica(replica_path, follower);
             require(!follower.get("replicated"), "replicated delete should survive restart");
             require(replica.last_sequence() == 3, "delete sequence should survive restart");
+            require(replica.apply(3,shardkv::replication::Operation::Delete,"replicated")==
+                    shardkv::replication::ApplyResult::Duplicate,
+                    "identical duplicate must remain detectable after follower restart");
+            require(replica.apply(3,shardkv::replication::Operation::Put,"replicated","wrong")==
+                    shardkv::replication::ApplyResult::Conflict,
+                    "conflicting duplicate must remain detectable after follower restart");
         }
 
         {
@@ -398,6 +404,10 @@ int main() {
             require(leader.get("normal-write")=="replicated-automatically",
                     "managed leader should serve its local write");
             leader.erase("recovered-local");
+            const auto info=shardkv::execute_command(leader,shardkv::parse_command("INFO"));
+            require(info.find("last_sequence=3")!=std::string::npos&&
+                    info.find("pending=3")!=std::string::npos,
+                    "INFO should expose the managed leader replication backlog");
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             require(leader.pending_replication()>0,
                     "writes should remain queued while the follower is unavailable");
