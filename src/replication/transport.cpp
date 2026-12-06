@@ -1,6 +1,7 @@
 #include "shardkv/replication/transport.hpp"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -51,7 +52,10 @@ void reply(int fd, ApplyResult result, std::uint64_t sequence) {
     for(int i=0;i<8;++i)b[5+i]=static_cast<std::uint8_t>((sequence>>(56-8*i))&255U);
     (void)send_all(fd,b.data(),b.size());
 }
-void handle_client(int fd, ReplicaLog& log) {
+void handle_client(int fd, ReplicaLog& log,std::atomic<std::size_t>& active) {
+    struct Guard { std::atomic<std::size_t>& count; ~Guard(){count.fetch_sub(1);} } guard{active};
+    timeval timeout{10,0};
+    (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::array<std::uint8_t,8> header{};
     if(!receive_all(fd,header.data(),header.size()) || std::memcmp(header.data(),"SKN1",4)!=0){::close(fd);return;}
     const auto length=get32(header.data()+4);
@@ -128,10 +132,17 @@ void run_replica_server(std::uint16_t port,const std::string& data_directory) {
     if(::bind(listener,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))<0 || ::listen(listener,64)<0){
         ::close(listener); throw std::runtime_error(std::string("replica bind/listen failed: ")+std::strerror(errno));
     }
+    std::atomic<std::size_t> active_clients{0};
+    constexpr std::size_t max_clients=128;
     for(;;){
         const int client=::accept(listener,nullptr,nullptr);
         if(client<0){if(errno==EINTR)continue;::close(listener);throw std::runtime_error("replica accept failed");}
-        std::thread(handle_client,client,std::ref(log)).detach();
+        if(active_clients.fetch_add(1)>=max_clients) {
+            active_clients.fetch_sub(1);
+            ::close(client);
+            continue;
+        }
+        std::thread(handle_client,client,std::ref(log),std::ref(active_clients)).detach();
     }
 }
 } // namespace shardkv::replication

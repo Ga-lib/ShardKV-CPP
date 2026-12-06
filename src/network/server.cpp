@@ -2,6 +2,7 @@
 #include "shardkv/replication/leader_node.hpp"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <iostream>
@@ -11,10 +12,14 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <sys/time.h>
 
 namespace {
 void serve_client(int client, shardkv::Engine* engine,
-                  shardkv::replication::LeaderNode* leader) {
+                  shardkv::replication::LeaderNode* leader, std::atomic<std::size_t>& active) {
+    struct Guard { std::atomic<std::size_t>& count; ~Guard(){ count.fetch_sub(1); } } guard{active};
+    timeval timeout{60,0};
+    (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::string pending;
     char buffer[4096];
     while (true) {
@@ -99,6 +104,8 @@ int main(int argc, char** argv) {
         std::cout << "ShardKV listening on port " << port;
         if (leader) std::cout << " with asynchronous follower replication";
         std::cout << std::endl;
+        std::atomic<std::size_t> active_clients{0};
+        constexpr std::size_t max_clients=256;
         while (true) {
             const int client = ::accept(listener, nullptr, nullptr);
             if (client < 0) {
@@ -106,7 +113,14 @@ int main(int argc, char** argv) {
                 std::cerr << "accept failed\n";
                 continue;
             }
-            std::thread(serve_client, client, engine.get(), leader.get()).detach();
+            if(active_clients.fetch_add(1)>=max_clients) {
+                active_clients.fetch_sub(1);
+                const std::string busy="ERROR server busy\\n";
+                (void)::send(client,busy.data(),busy.size(),MSG_NOSIGNAL);
+                ::close(client);
+                continue;
+            }
+            std::thread(serve_client, client, engine.get(), leader.get(),std::ref(active_clients)).detach();
         }
     } catch (const std::exception& ex) {
         std::cerr << "fatal: " << ex.what() << '\n';
