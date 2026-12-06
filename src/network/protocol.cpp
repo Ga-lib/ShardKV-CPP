@@ -54,4 +54,19 @@ std::string execute_command(Engine& engine, const Command& command) {
     }
     return "ERROR invalid command";
 }
+
+std::string execute_command(replication::LeaderNode& leader, const Command& command) {
+    switch (command.type) {
+    case Command::Type::Ping: return "PONG";
+    case Command::Type::Set: leader.put(command.key, command.value); return "OK";
+    case Command::Type::Get: {
+        const auto value = leader.get(command.key);
+        return value ? "VALUE " + *value : "NOT_FOUND";
+    }
+    case Command::Type::Delete: leader.erase(command.key); return "OK";
+    case Command::Type::Flush: leader.flush(); return "OK";
+    case Command::Type::Invalid: return "ERROR " + command.error;
+    }
+    return "ERROR invalid command";
+}
 } // namespace shardkv
