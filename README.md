@@ -75,7 +75,7 @@ The gateway routes SET/GET/DELETE by key to the ring owner. PING is answered loc
 
 ## Storage durability notes
 
-Snapshots are written to a temporary file and renamed into place. The WAL is intentionally retained and replayed on restart; it is not truncated because snapshots do not yet carry a validated WAL sequence boundary. This avoids deleting updates that might be needed during recovery, at the cost of unbounded WAL growth and longer recovery times. Directory/file fsync and power-loss durability guarantees are not yet implemented.
+Snapshots are written to a temporary file and renamed into place. Recovery removes an incomplete trailing WAL record before accepting new writes, preventing a torn tail from hiding later appended records. The WAL is intentionally retained and replayed on restart; it is not truncated because snapshots do not yet carry a validated WAL sequence boundary. This avoids deleting updates that might be needed during recovery, at the cost of unbounded WAL growth and longer recovery times. Directory/file fsync and power-loss durability guarantees are not yet implemented.
 
 ## Scope and limitations
 
@@ -87,6 +87,16 @@ This is an educational system, not a production database. It does not claim stro
 2. Add a routing gateway for transparent key-based GET/SET/DELETE proxying.
 3. Add sequence-aware snapshots with safe WAL truncation and fsync semantics.
 4. Add multi-process failure/restart tests and reproducible workload benchmarks.
+
+## Optional benchmark
+
+Build with `-DSHARDKV_BUILD_BENCHMARKS=ON`, then run:
+
+```bash
+./build/shardkv-benchmark 50000
+```
+
+The benchmark reports elapsed time and sequential PUT-plus-snapshot throughput. It is a simple local baseline, not a comparative or statistically rigorous performance claim. Record compiler, build type, CPU, storage device, and run count when publishing results.
 
 ## License
 
