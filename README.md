@@ -9,8 +9,12 @@ A compact C++20 learning project exploring storage-engine and distributed-system
 - Durable follower log with contiguous sequence numbers, CRC-32 checksums, bounded records, duplicate detection, and restart replay.
 - Framed TCP replication transport with one request per connection.
 - Leader-side durable ordered outbox with automatic sequence assignment, retry-safe acknowledgement checkpoints, and missing-sequence backfill.
-- Consistent-hash key routing with configurable virtual nodes. Adding a node moves only keys whose ring ownership changes, rather than remapping keys through modulo arithmetic.
-- Automated tests for local persistence, replica replay, TCP replication, duplicate retries, gaps, outbox recovery/backfill, and consistent-hash movement.
+- Consistent-hash key routing with configurable virtual nodes and a TCP gateway.
+- Offline, restartable key migration when node membership changes.
+- Checksummed snapshots with WAL boundaries, fsynced WAL writes, and crash recovery.
+- Bounded client connections and receive timeouts for TCP services.
+- Concurrent mixed-workload benchmark with throughput and p50/p95/p99 latency output.
+- Automated tests for local persistence, replica replay, TCP replication, duplicate/conflicting retries, gaps, outbox recovery, follower reconnection, gateway routing, and offline migration.
 
 ## Build
 
@@ -48,7 +52,7 @@ Each replica node stores its engine data and replication log under the supplied 
 
 ## Durable leader outbox
 
-The `LeaderOutbox` assigns contiguous sequence numbers and appends records to a local log before attempting delivery. Call `replicate_pending(endpoint)` to deliver unacknowledged records in order. If a follower applied a record but its response was lost, retrying the same sequence is safe: the follower returns `DUPLICATE`. A `GAP` response pauses delivery without advancing the acknowledgement checkpoint. The outbox retains acknowledged records; automatic compaction is deliberately not enabled. Writes are flushed through C++ streams, but the implementation does not call `fsync`; it is intended to survive process restarts, not to promise power-loss durability.
+The `LeaderOutbox` assigns contiguous sequence numbers and appends records to a local log before attempting delivery. Call `replicate_pending(endpoint)` to deliver unacknowledged records in order. If a follower applied a record but its response was lost, retrying the same sequence is safe: the follower returns `DUPLICATE`. Reusing a sequence with different contents is rejected as a conflict. A `GAP` response pauses delivery without advancing the acknowledgement checkpoint. Outbox records and acknowledgement checkpoints are fsynced before progress is reported. The outbox retains acknowledged records; automatic compaction is deliberately not enabled.
 
 The ordinary client server can enable this path by supplying a follower host and port:
 
@@ -114,11 +118,11 @@ This is an educational system, not a production database. It does not claim stro
 
 ## Remaining engineering work
 
-1. Integrate the outbox with the ordinary client write path and run a managed replication worker.
-2. Add sequence-aware snapshots, safe WAL truncation, and explicit fsync semantics.
-3. Add data migration/rebalancing when the configured node membership changes.
-4. Expand failure injection, replica restart, and network-partition tests.
-5. Add read/write-mix, latency-percentile, and multi-node benchmarks. The current optional benchmark is only a sequential local PUT-plus-snapshot baseline.
+1. Add consensus or an explicit fencing/lease mechanism before supporting automatic leader failover. Until then, keep one manually designated writer per partition.
+2. Add online rebalancing with a safe dual-write or write-freeze handoff; the current migration utility requires every storage server to be stopped.
+3. Add TLS, client authentication, authorization, and a defined threat model before exposing nodes to untrusted networks.
+4. Add multi-host fault injection, physical power-loss testing, and longer-running stress tests.
+5. Add multi-node benchmarks and publish reproducible measurements. The current benchmark covers one process and one local engine only.
 
 ## Optional benchmark
 
