@@ -245,6 +245,7 @@ int main() {
         const auto managed_follower_dir=root/"managed-follower";
         {
             shardkv::replication::LeaderOutbox crash_window(managed_dir/"leader.outbox");
+            (void)crash_window.append(shardkv::replication::Operation::Put,"probe","ready");
             (void)crash_window.append(shardkv::replication::Operation::Put,"recovered-local","from-outbox");
         }
         managed_replica_pid=::fork();
