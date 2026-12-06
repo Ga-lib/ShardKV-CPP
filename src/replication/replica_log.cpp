@@ -148,7 +148,14 @@ void ReplicaLog::recover() {
         std::array<char, 4> magic{};
         if (!read_exact(in, magic.data(), magic.size())) {
             in.close();
-            std::filesystem::resize_file(path_, static_cast<std::uintmax_t>(record_start));
+            const int fd=::open(path_.c_str(),O_WRONLY);
+            if(fd<0) throw std::system_error(errno,std::generic_category(),"open replica log for torn-tail repair");
+            if(::ftruncate(fd,static_cast<off_t>(record_start))<0) {
+                const int saved=errno;::close(fd);
+                throw std::system_error(saved,std::generic_category(),"truncate torn replica log tail");
+            }
+            const int sync_result=::fsync(fd);const int saved=errno;::close(fd);
+            if(sync_result<0) throw std::system_error(saved,std::generic_category(),"fsync repaired replica log");
             break;
         }
         if (magic != kMagic) throw std::runtime_error("invalid replica log magic");
@@ -156,7 +163,14 @@ void ReplicaLog::recover() {
         std::array<std::uint8_t, 4> length_bytes{};
         if (!read_exact(in, reinterpret_cast<char*>(length_bytes.data()), 4)) {
             in.close();
-            std::filesystem::resize_file(path_, static_cast<std::uintmax_t>(record_start));
+            const int fd=::open(path_.c_str(),O_WRONLY);
+            if(fd<0) throw std::system_error(errno,std::generic_category(),"open replica log for torn-tail repair");
+            if(::ftruncate(fd,static_cast<off_t>(record_start))<0) {
+                const int saved=errno;::close(fd);
+                throw std::system_error(saved,std::generic_category(),"truncate torn replica log tail");
+            }
+            const int sync_result=::fsync(fd);const int saved=errno;::close(fd);
+            if(sync_result<0) throw std::system_error(saved,std::generic_category(),"fsync repaired replica log");
             break;
         }
         const auto length = read_u32(length_bytes.data());
@@ -166,13 +180,27 @@ void ReplicaLog::recover() {
         std::vector<std::uint8_t> body(length);
         if (!read_exact(in, reinterpret_cast<char*>(body.data()), body.size())) {
             in.close();
-            std::filesystem::resize_file(path_, static_cast<std::uintmax_t>(record_start));
+            const int fd=::open(path_.c_str(),O_WRONLY);
+            if(fd<0) throw std::system_error(errno,std::generic_category(),"open replica log for torn-tail repair");
+            if(::ftruncate(fd,static_cast<off_t>(record_start))<0) {
+                const int saved=errno;::close(fd);
+                throw std::system_error(saved,std::generic_category(),"truncate torn replica log tail");
+            }
+            const int sync_result=::fsync(fd);const int saved=errno;::close(fd);
+            if(sync_result<0) throw std::system_error(saved,std::generic_category(),"fsync repaired replica log");
             break;
         }
         std::array<std::uint8_t, 4> crc_bytes{};
         if (!read_exact(in, reinterpret_cast<char*>(crc_bytes.data()), 4)) {
             in.close();
-            std::filesystem::resize_file(path_, static_cast<std::uintmax_t>(record_start));
+            const int fd=::open(path_.c_str(),O_WRONLY);
+            if(fd<0) throw std::system_error(errno,std::generic_category(),"open replica log for torn-tail repair");
+            if(::ftruncate(fd,static_cast<off_t>(record_start))<0) {
+                const int saved=errno;::close(fd);
+                throw std::system_error(saved,std::generic_category(),"truncate torn replica log tail");
+            }
+            const int sync_result=::fsync(fd);const int saved=errno;::close(fd);
+            if(sync_result<0) throw std::system_error(saved,std::generic_category(),"fsync repaired replica log");
             break;
         }
         const auto record_checksum = crc32(body.data(), body.size());

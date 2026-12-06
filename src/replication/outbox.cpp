@@ -131,16 +131,52 @@ void LeaderOutbox::recover() {
             if(in.peek()==EOF) break;
             std::array<char,4> magic{};
             in.read(magic.data(),4);
-            if(in.gcount()!=4) {in.close();std::filesystem::resize_file(path_,static_cast<std::uintmax_t>(start));break;}
+            if(in.gcount()!=4) {in.close();
+                const int fd=::open(path_.c_str(),O_WRONLY);
+                if(fd<0) throw std::system_error(errno,std::generic_category(),"open log for torn-tail repair");
+                if(::ftruncate(fd,static_cast<off_t>(start))<0) {
+                    const int saved=errno;::close(fd);
+                    throw std::system_error(saved,std::generic_category(),"truncate torn log tail");
+                }
+                const int sync_result=::fsync(fd);const int saved=errno;::close(fd);
+                if(sync_result<0) throw std::system_error(saved,std::generic_category(),"fsync repaired log");
+                break;}
             if(magic!=kMagic) throw std::runtime_error("invalid leader outbox magic");
             std::uint32_t length=0;
-            if(!get32(in,length)) {in.close();std::filesystem::resize_file(path_,static_cast<std::uintmax_t>(start));break;}
+            if(!get32(in,length)) {in.close();
+                const int fd=::open(path_.c_str(),O_WRONLY);
+                if(fd<0) throw std::system_error(errno,std::generic_category(),"open log for torn-tail repair");
+                if(::ftruncate(fd,static_cast<off_t>(start))<0) {
+                    const int saved=errno;::close(fd);
+                    throw std::system_error(saved,std::generic_category(),"truncate torn log tail");
+                }
+                const int sync_result=::fsync(fd);const int saved=errno;::close(fd);
+                if(sync_result<0) throw std::system_error(saved,std::generic_category(),"fsync repaired log");
+                break;}
             if(length<17||length>2U*kMaxField+17U) throw std::runtime_error("invalid leader outbox record length");
             std::vector<std::uint8_t> body(length);
             in.read(reinterpret_cast<char*>(body.data()),static_cast<std::streamsize>(body.size()));
-            if(static_cast<std::size_t>(in.gcount())!=body.size()) {in.close();std::filesystem::resize_file(path_,static_cast<std::uintmax_t>(start));break;}
+            if(static_cast<std::size_t>(in.gcount())!=body.size()) {in.close();
+                const int fd=::open(path_.c_str(),O_WRONLY);
+                if(fd<0) throw std::system_error(errno,std::generic_category(),"open log for torn-tail repair");
+                if(::ftruncate(fd,static_cast<off_t>(start))<0) {
+                    const int saved=errno;::close(fd);
+                    throw std::system_error(saved,std::generic_category(),"truncate torn log tail");
+                }
+                const int sync_result=::fsync(fd);const int saved=errno;::close(fd);
+                if(sync_result<0) throw std::system_error(saved,std::generic_category(),"fsync repaired log");
+                break;}
             std::uint32_t checksum=0;
-            if(!get32(in,checksum)) {in.close();std::filesystem::resize_file(path_,static_cast<std::uintmax_t>(start));break;}
+            if(!get32(in,checksum)) {in.close();
+                const int fd=::open(path_.c_str(),O_WRONLY);
+                if(fd<0) throw std::system_error(errno,std::generic_category(),"open log for torn-tail repair");
+                if(::ftruncate(fd,static_cast<off_t>(start))<0) {
+                    const int saved=errno;::close(fd);
+                    throw std::system_error(saved,std::generic_category(),"truncate torn log tail");
+                }
+                const int sync_result=::fsync(fd);const int saved=errno;::close(fd);
+                if(sync_result<0) throw std::system_error(saved,std::generic_category(),"fsync repaired log");
+                break;}
             if(crc32(body.data(),body.size())!=checksum) throw std::runtime_error("leader outbox checksum mismatch");
             std::uint64_t seq=0;for(int i=0;i<8;++i)seq=(seq<<8U)|body[i];
             const auto op=static_cast<Operation>(body[8]);

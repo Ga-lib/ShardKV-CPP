@@ -233,9 +233,14 @@ void Engine::recover() {
         std::string key,value;
         if(!read_legacy_field(in,key)) {
             in.close();
-            std::filesystem::resize_file(wal_path_,static_cast<std::uintmax_t>(record_start));
             const int fd=::open(wal_path_.c_str(),O_WRONLY);
-            if(fd>=0){(void)::fsync(fd);::close(fd);}
+            if(fd<0) throw std::system_error(errno,std::generic_category(),"open WAL for torn-tail repair");
+            if(::ftruncate(fd,static_cast<off_t>(record_start))<0) {
+                const int saved=errno;::close(fd);
+                throw std::system_error(saved,std::generic_category(),"truncate torn WAL tail");
+            }
+            const int sync_result=::fsync(fd);const int saved=errno;::close(fd);
+            if(sync_result<0) throw std::system_error(saved,std::generic_category(),"fsync repaired WAL");
             break;
         }
         const auto op=static_cast<Op>(static_cast<unsigned char>(raw_op));
