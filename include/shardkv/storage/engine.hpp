@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <cstdint>
 
 namespace shardkv {
 
@@ -26,12 +27,15 @@ private:
     void recover();
     void append_wal(Op op, std::string_view key, std::string_view value);
     void load_snapshot();
+    void write_snapshot(std::uint64_t wal_boundary);
 
     std::filesystem::path directory_;
     std::filesystem::path wal_path_;
     std::filesystem::path snapshot_path_;
     mutable std::mutex mutex_;
     std::map<std::string, std::string, std::less<>> values_;
+    std::uint64_t snapshot_wal_boundary_{0};
+    bool recovery_required_{false};
 };
 
 } // namespace shardkv
