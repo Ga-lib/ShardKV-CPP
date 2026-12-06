@@ -1,0 +1,169 @@
+#include "shardkv/replication/outbox.hpp"
+
+#include <array>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <system_error>
+
+namespace shardkv::replication {
+namespace {
+constexpr std::array<char, 4> kMagic{'S','K','O','1'};
+constexpr std::uint32_t kMaxField = 1024U * 1024U;
+void put32(std::ostream& out, std::uint32_t value) {
+    for (int shift=24; shift>=0; shift-=8) out.put(static_cast<char>((value >> shift) & 0xffU));
+}
+void put64(std::ostream& out, std::uint64_t value) {
+    for (int shift=56; shift>=0; shift-=8) out.put(static_cast<char>((value >> shift) & 0xffU));
+}
+bool get32(std::istream& in, std::uint32_t& value) {
+    value=0;
+    for(int i=0;i<4;++i){const int c=in.get();if(c==EOF)return false;value=(value<<8U)|static_cast<unsigned char>(c);}
+    return true;
+}
+bool get64(std::istream& in, std::uint64_t& value) {
+    value=0;
+    for(int i=0;i<8;++i){const int c=in.get();if(c==EOF)return false;value=(value<<8U)|static_cast<unsigned char>(c);}
+    return true;
+}
+std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
+    std::uint32_t crc=0xffffffffU;
+    for(std::size_t i=0;i<size;++i){crc^=data[i];for(int b=0;b<8;++b)crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));}
+    return ~crc;
+}
+std::vector<std::uint8_t> body_for(const OutboxRecord& r) {
+    std::vector<std::uint8_t> body;
+    body.reserve(17+r.key.size()+r.value.size());
+    for(int s=56;s>=0;s-=8) body.push_back(static_cast<std::uint8_t>((r.sequence>>s)&0xffU));
+    body.push_back(static_cast<std::uint8_t>(r.operation));
+    for(int s=24;s>=0;s-=8) body.push_back(static_cast<std::uint8_t>((r.key.size()>>s)&0xffU));
+    for(int s=24;s>=0;s-=8) body.push_back(static_cast<std::uint8_t>((r.value.size()>>s)&0xffU));
+    body.insert(body.end(),r.key.begin(),r.key.end());
+    body.insert(body.end(),r.value.begin(),r.value.end());
+    return body;
+}
+std::uint64_t decode_u64(const std::array<unsigned char,8>& b) {
+    std::uint64_t v=0;for(auto c:b)v=(v<<8U)|c;return v;
+}
+}
+
+LeaderOutbox::LeaderOutbox(std::filesystem::path path)
+    : path_(std::move(path)), ack_path_(path_.string()+".ack") {
+    if(!path_.parent_path().empty()) std::filesystem::create_directories(path_.parent_path());
+    recover();
+}
+
+std::uint64_t LeaderOutbox::append(Operation operation,std::string_view key,std::string_view value) {
+    std::lock_guard lock(mutex_);
+    if(key.empty()||key.size()>kMaxField||value.size()>kMaxField)
+        throw std::length_error("outbox key/value must be within 1 MiB and key cannot be empty");
+    if(operation!=Operation::Put&&operation!=Operation::Delete)
+        throw std::invalid_argument("unknown outbox operation");
+    if(operation==Operation::Delete&&!value.empty())
+        throw std::invalid_argument("DELETE outbox record cannot contain a value");
+    if(last_sequence_==std::numeric_limits<std::uint64_t>::max())
+        throw std::overflow_error("outbox sequence exhausted");
+    OutboxRecord record{last_sequence_+1,operation,std::string(key),std::string(value)};
+    const auto body=body_for(record);
+    std::ofstream out(path_,std::ios::binary|std::ios::app);
+    if(!out) throw std::runtime_error("cannot open leader outbox");
+    out.write(kMagic.data(),4);
+    put32(out,static_cast<std::uint32_t>(body.size()));
+    out.write(reinterpret_cast<const char*>(body.data()),static_cast<std::streamsize>(body.size()));
+    put32(out,crc32(body.data(),body.size()));
+    out.flush();
+    if(!out) throw std::runtime_error("leader outbox append failed");
+    records_.push_back(std::move(record));
+    ++last_sequence_;
+    return last_sequence_;
+}
+
+void LeaderOutbox::persist_ack(std::uint64_t sequence) {
+    const auto temp=ack_path_.string()+".tmp";
+    {
+        std::ofstream out(temp,std::ios::binary|std::ios::trunc);
+        if(!out) throw std::runtime_error("cannot create outbox acknowledgement checkpoint");
+        out.write("SKA1",4);
+        put64(out,sequence);
+        std::array<std::uint8_t,8> bytes{};
+        for(int i=0;i<8;++i) bytes[i]=static_cast<std::uint8_t>((sequence>>(56-8*i))&0xffU);
+        put32(out,crc32(bytes.data(),bytes.size()));
+        out.flush();
+        if(!out) throw std::runtime_error("outbox acknowledgement checkpoint write failed");
+    }
+    std::error_code ec;
+    std::filesystem::rename(temp,ack_path_,ec);
+    if(ec) throw std::filesystem::filesystem_error("outbox acknowledgement rename failed",temp,ack_path_,ec);
+    acknowledged_sequence_=sequence;
+}
+
+void LeaderOutbox::recover() {
+    if(std::filesystem::exists(path_)) {
+        std::ifstream in(path_,std::ios::binary);
+        if(!in) throw std::runtime_error("cannot read leader outbox");
+        while(true) {
+            const auto start=in.tellg();
+            if(in.peek()==EOF) break;
+            std::array<char,4> magic{};
+            in.read(magic.data(),4);
+            if(in.gcount()!=4) {in.close();std::filesystem::resize_file(path_,static_cast<std::uintmax_t>(start));break;}
+            if(magic!=kMagic) throw std::runtime_error("invalid leader outbox magic");
+            std::uint32_t length=0;
+            if(!get32(in,length)) {in.close();std::filesystem::resize_file(path_,static_cast<std::uintmax_t>(start));break;}
+            if(length<17||length>2U*kMaxField+17U) throw std::runtime_error("invalid leader outbox record length");
+            std::vector<std::uint8_t> body(length);
+            in.read(reinterpret_cast<char*>(body.data()),static_cast<std::streamsize>(body.size()));
+            if(static_cast<std::size_t>(in.gcount())!=body.size()) {in.close();std::filesystem::resize_file(path_,static_cast<std::uintmax_t>(start));break;}
+            std::uint32_t checksum=0;
+            if(!get32(in,checksum)) {in.close();std::filesystem::resize_file(path_,static_cast<std::uintmax_t>(start));break;}
+            if(crc32(body.data(),body.size())!=checksum) throw std::runtime_error("leader outbox checksum mismatch");
+            std::uint64_t seq=0;for(int i=0;i<8;++i)seq=(seq<<8U)|body[i];
+            const auto op=static_cast<Operation>(body[8]);
+            std::uint32_t key_size=0,value_size=0;
+            for(int i=9;i<13;++i)key_size=(key_size<<8U)|body[i];
+            for(int i=13;i<17;++i)value_size=(value_size<<8U)|body[i];
+            if(key_size==0||key_size>kMaxField||value_size>kMaxField||
+               static_cast<std::uint64_t>(17)+key_size+value_size!=body.size()||
+               (op!=Operation::Put&&op!=Operation::Delete)||(op==Operation::Delete&&value_size!=0)||
+               seq!=last_sequence_+1)
+                throw std::runtime_error("invalid or non-contiguous leader outbox record");
+            const auto* p=reinterpret_cast<const char*>(body.data()+17);
+            records_.push_back({seq,op,std::string(p,key_size),std::string(p+key_size,value_size)});
+            last_sequence_=seq;
+        }
+    }
+    if(std::filesystem::exists(ack_path_)) {
+        std::ifstream in(ack_path_,std::ios::binary);
+        std::array<char,4> magic{};std::array<unsigned char,8> seq_bytes{};std::uint32_t checksum=0;
+        in.read(magic.data(),4);
+        in.read(reinterpret_cast<char*>(seq_bytes.data()),8);
+        if(!in||magic!=std::array<char,4>{'S','K','A','1'}||!get32(in,checksum))
+            throw std::runtime_error("invalid outbox acknowledgement checkpoint");
+        if(crc32(seq_bytes.data(),seq_bytes.size())!=checksum)
+            throw std::runtime_error("outbox acknowledgement checksum mismatch");
+        acknowledged_sequence_=decode_u64(seq_bytes);
+        if(acknowledged_sequence_>last_sequence_)
+            throw std::runtime_error("outbox acknowledgement is ahead of its log");
+    }
+}
+
+std::size_t LeaderOutbox::replicate_pending(const Endpoint& endpoint,unsigned retries) {
+    std::lock_guard lock(mutex_);
+    std::size_t delivered=0;
+    for(const auto& record:records_) {
+        if(record.sequence<=acknowledged_sequence_) continue;
+        const auto reply=send_record(endpoint,record.sequence,record.operation,record.key,record.value,retries);
+        if(reply.result==ApplyResult::Gap)
+            throw std::runtime_error("follower rejected a sequence gap; outbox delivery paused");
+        if(reply.last_sequence<record.sequence)
+            throw std::runtime_error("follower acknowledgement is behind the delivered record");
+        persist_ack(record.sequence);
+        ++delivered;
+    }
+    return delivered;
+}
+
+std::uint64_t LeaderOutbox::last_sequence() const {std::lock_guard lock(mutex_);return last_sequence_;}
+std::uint64_t LeaderOutbox::acknowledged_sequence() const {std::lock_guard lock(mutex_);return acknowledged_sequence_;}
+std::size_t LeaderOutbox::pending_count() const {std::lock_guard lock(mutex_);return static_cast<std::size_t>(last_sequence_-acknowledged_sequence_);}
+} // namespace shardkv::replication
