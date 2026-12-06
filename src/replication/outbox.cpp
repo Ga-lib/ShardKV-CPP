@@ -66,6 +66,7 @@ LeaderOutbox::LeaderOutbox(std::filesystem::path path)
 
 std::uint64_t LeaderOutbox::append(Operation operation,std::string_view key,std::string_view value) {
     std::lock_guard lock(mutex_);
+    if(append_failed_) throw std::runtime_error("leader outbox requires restart after an append failure");
     if(key.empty()||key.size()>kMaxField||value.size()>kMaxField)
         throw std::length_error("outbox key/value must be within 1 MiB and key cannot be empty");
     if(operation!=Operation::Put&&operation!=Operation::Delete)
@@ -78,16 +79,21 @@ std::uint64_t LeaderOutbox::append(Operation operation,std::string_view key,std:
     const auto body=body_for(record);
     std::ofstream out(path_,std::ios::binary|std::ios::app);
     if(!out) throw std::runtime_error("cannot open leader outbox");
-    out.write(kMagic.data(),4);
-    put32(out,static_cast<std::uint32_t>(body.size()));
-    out.write(reinterpret_cast<const char*>(body.data()),static_cast<std::streamsize>(body.size()));
-    put32(out,crc32(body.data(),body.size()));
-    out.flush();
-    if(!out) throw std::runtime_error("leader outbox append failed");
-    out.close();
-    if(!out) throw std::runtime_error("leader outbox close failed");
-    sync_file(path_);
-    sync_directory(path_);
+    try {
+        out.write(kMagic.data(),4);
+        put32(out,static_cast<std::uint32_t>(body.size()));
+        out.write(reinterpret_cast<const char*>(body.data()),static_cast<std::streamsize>(body.size()));
+        put32(out,crc32(body.data(),body.size()));
+        out.flush();
+        if(!out) throw std::runtime_error("leader outbox append failed");
+        out.close();
+        if(!out) throw std::runtime_error("leader outbox close failed");
+        sync_file(path_);
+        sync_directory(path_);
+    } catch(...) {
+        append_failed_=true;
+        throw;
+    }
     records_.push_back(std::move(record));
     ++last_sequence_;
     return last_sequence_;

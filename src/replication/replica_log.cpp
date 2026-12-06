@@ -71,6 +71,7 @@ ReplicaLog::ReplicaLog(std::filesystem::path log_path, Engine& engine)
 ApplyResult ReplicaLog::apply(std::uint64_t sequence, Operation operation,
                               std::string_view key, std::string_view value) {
     std::lock_guard lock(mutex_);
+    if (append_failed_) throw std::runtime_error("replica log requires restart after an append failure");
     if (key.empty() || key.size() > max_field_size || value.size() > max_field_size)
         throw std::length_error("replication field is empty or exceeds 1 MiB");
     if (operation != Operation::Put && operation != Operation::Delete)
@@ -106,20 +107,25 @@ ApplyResult ReplicaLog::apply(std::uint64_t sequence, Operation operation,
 
     std::ofstream out(path_, std::ios::binary | std::ios::app);
     if (!out) throw std::runtime_error("cannot open replica log");
-    out.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
-    std::vector<std::uint8_t> length;
-    append_u32(length, static_cast<std::uint32_t>(body.size()));
-    out.write(reinterpret_cast<const char*>(length.data()), 4);
-    out.write(reinterpret_cast<const char*>(body.data()), static_cast<std::streamsize>(body.size()));
-    std::vector<std::uint8_t> crc;
-    append_u32(crc, checksum);
-    out.write(reinterpret_cast<const char*>(crc.data()), 4);
-    out.flush();
-    if (!out) throw std::runtime_error("replica log append failed");
-    out.close();
-    if (!out) throw std::runtime_error("replica log close failed");
-    sync_file(path_);
-    sync_directory(path_);
+    try {
+        out.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
+        std::vector<std::uint8_t> length;
+        append_u32(length, static_cast<std::uint32_t>(body.size()));
+        out.write(reinterpret_cast<const char*>(length.data()), 4);
+        out.write(reinterpret_cast<const char*>(body.data()), static_cast<std::streamsize>(body.size()));
+        std::vector<std::uint8_t> crc;
+        append_u32(crc, checksum);
+        out.write(reinterpret_cast<const char*>(crc.data()), 4);
+        out.flush();
+        if (!out) throw std::runtime_error("replica log append failed");
+        out.close();
+        if (!out) throw std::runtime_error("replica log close failed");
+        sync_file(path_);
+        sync_directory(path_);
+    } catch(...) {
+        append_failed_=true;
+        throw;
+    }
     last_sequence_ = sequence;
     record_checksums_.push_back(checksum);
     return ApplyResult::Applied;

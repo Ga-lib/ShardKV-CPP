@@ -45,5 +45,6 @@ private:
     std::vector<OutboxRecord> records_;
     std::uint64_t last_sequence_{0};
     std::uint64_t acknowledged_sequence_{0};
+    bool append_failed_{false};
 };
 } // namespace shardkv::replication

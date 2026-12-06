@@ -137,8 +137,10 @@ void Engine::append_wal(Op op,std::string_view key,std::string_view value) {
     const int sync_result=written?::fsync(fd):-1;
     const int saved=errno;
     ::close(fd);
-    if(!written||sync_result<0)
-        throw std::system_error(saved,std::generic_category(),"append/fsync WAL");
+    if(!written||sync_result<0) {
+        recovery_required_=true;
+        throw std::system_error(saved,std::generic_category(),"append/fsync WAL; restart required");
+    }
 }
 
 void Engine::put(std::string key,std::string value) {

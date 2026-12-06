@@ -37,6 +37,7 @@ private:
     mutable std::mutex mutex_;
     std::uint64_t last_sequence_{0};
     std::vector<std::uint32_t> record_checksums_;
+    bool append_failed_{false};
 };
 
 } // namespace shardkv::replication
