@@ -251,25 +251,8 @@ int main() {
         const auto managed_follower_dir=root/"managed-follower";
         {
             shardkv::replication::LeaderOutbox crash_window(managed_dir/"leader.outbox");
-            (void)crash_window.append(shardkv::replication::Operation::Put,"probe","ready");
             (void)crash_window.append(shardkv::replication::Operation::Put,"recovered-local","from-outbox");
         }
-        managed_replica_pid=::fork();
-        if(managed_replica_pid<0) throw std::runtime_error("fork failed for managed replication test");
-        if(managed_replica_pid==0) {
-            try { shardkv::replication::run_replica_server(managed_port,managed_follower_dir.string()); }
-            catch(...) {}
-            _exit(0);
-        }
-        bool managed_ready=false;
-        for(int attempt=0;attempt<30&&!managed_ready;++attempt) {
-            try {
-                (void)shardkv::replication::send_record({"127.0.0.1",managed_port},1,
-                    shardkv::replication::Operation::Put,"probe","ready",0);
-                managed_ready=true;
-            } catch(...) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
-        }
-        require(managed_ready,"managed follower should become ready");
         {
             shardkv::replication::LeaderNode leader(managed_dir,{"127.0.0.1",managed_port},
                                                      std::chrono::milliseconds(50));
@@ -279,11 +262,22 @@ int main() {
             require(leader.get("normal-write")=="replicated-automatically",
                     "managed leader should serve its local write");
             leader.erase("recovered-local");
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            require(leader.pending_replication()>0,
+                    "writes should remain queued while the follower is unavailable");
+
+            managed_replica_pid=::fork();
+            if(managed_replica_pid<0) throw std::runtime_error("fork failed for managed replication test");
+            if(managed_replica_pid==0) {
+                try { shardkv::replication::run_replica_server(managed_port,managed_follower_dir.string()); }
+                catch(...) {}
+                _exit(0);
+            }
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
             while(leader.pending_replication()!=0&&std::chrono::steady_clock::now()<deadline)
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             require(leader.pending_replication()==0,
-                    "background worker should replicate and acknowledge all queued writes");
+                    "background worker should reconnect and deliver queued writes after follower recovery");
         }
         ::kill(managed_replica_pid,SIGTERM);
         { int status=0; (void)::waitpid(managed_replica_pid,&status,0); }
