@@ -26,6 +26,8 @@ public:
     [[nodiscard]] std::optional<std::string> get(std::string_view key) const;
     void flush();
     [[nodiscard]] std::size_t pending_replication() const;
+    [[nodiscard]] std::uint64_t last_sequence() const;
+    [[nodiscard]] std::uint64_t acknowledged_sequence() const;
 
 private:
     void recover_local_state();

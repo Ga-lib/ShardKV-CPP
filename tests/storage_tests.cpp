@@ -199,6 +199,8 @@ int main() {
             require(parsed.value == "hello world", "SET parser should preserve value");
             require(shardkv::execute_command(recovered, shardkv::parse_command("PING")) == "PONG",
                     "PING should return PONG");
+            require(shardkv::execute_command(recovered, shardkv::parse_command("INFO")) ==
+                    "INFO replication=disabled","INFO should report when replication is disabled");
         }
 
         const auto replica_path = replica_dir / "replica.wal";

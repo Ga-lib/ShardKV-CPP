@@ -29,7 +29,7 @@ ctest --test-dir build --output-on-failure
 nc 127.0.0.1 7000
 ```
 
-Commands: `PING`, `SET key value`, `GET key`, `DELETE key`, `FLUSH`.
+Commands: `PING`, `SET key value`, `GET key`, `DELETE key`, `FLUSH`, `INFO`. INFO reports the replication sequence and pending count when a follower is configured.
 
 ## Start a replica node
 

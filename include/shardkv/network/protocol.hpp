@@ -8,7 +8,7 @@
 namespace shardkv {
 
 struct Command {
-    enum class Type { Ping, Set, Get, Delete, Flush, Invalid } type{Type::Invalid};
+    enum class Type { Ping, Set, Get, Delete, Flush, Info, Invalid } type{Type::Invalid};
     std::string key;
     std::string value;
     std::string error;

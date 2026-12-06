@@ -26,12 +26,15 @@ Command parse_command(std::string_view line) {
         if (!(input >> command.key)) command.error = "DELETE requires key";
     } else if (verb == "FLUSH") {
         command.type = Command::Type::Flush;
+    } else if (verb == "INFO") {
+        command.type = Command::Type::Info;
     } else {
         command.error = "unknown command";
     }
     if (command.error.empty() && input >> std::ws && !input.eof()) {
         if (command.type == Command::Type::Get || command.type == Command::Type::Delete ||
-            command.type == Command::Type::Ping || command.type == Command::Type::Flush) {
+            command.type == Command::Type::Ping || command.type == Command::Type::Flush ||
+            command.type == Command::Type::Info) {
             command.type = Command::Type::Invalid;
             command.error = "too many arguments";
         }
@@ -50,6 +53,7 @@ std::string execute_command(Engine& engine, const Command& command) {
     }
     case Command::Type::Delete: engine.erase(command.key); return "OK";
     case Command::Type::Flush: engine.flush(); return "OK";
+    case Command::Type::Info: return "INFO replication=disabled";
     case Command::Type::Invalid: return "ERROR " + command.error;
     }
     return "ERROR invalid command";
@@ -65,6 +69,10 @@ std::string execute_command(replication::LeaderNode& leader, const Command& comm
     }
     case Command::Type::Delete: leader.erase(command.key); return "OK";
     case Command::Type::Flush: leader.flush(); return "OK";
+    case Command::Type::Info:
+        return "INFO last_sequence=" + std::to_string(leader.last_sequence()) +
+               " acknowledged_sequence=" + std::to_string(leader.acknowledged_sequence()) +
+               " pending=" + std::to_string(leader.pending_replication());
     case Command::Type::Invalid: return "ERROR " + command.error;
     }
     return "ERROR invalid command";

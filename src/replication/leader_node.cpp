@@ -72,6 +72,8 @@ void LeaderNode::flush() {
 std::size_t LeaderNode::pending_replication() const {
     return outbox_.pending_count();
 }
+std::uint64_t LeaderNode::last_sequence() const { return outbox_.last_sequence(); }
+std::uint64_t LeaderNode::acknowledged_sequence() const { return outbox_.acknowledged_sequence(); }
 
 void LeaderNode::replication_loop() {
     std::unique_lock lock(worker_mutex_);
