@@ -52,9 +52,26 @@ The `LeaderOutbox` assigns contiguous sequence numbers and appends records to a 
 
 This provides a durable queue and explicit replay/backfill API. It is not yet wired into the ordinary client server's SET/DELETE path, and it does not provide a background replication thread, leader election, quorum acknowledgements, or consensus.
 
-## Consistent-hash routing
+## Consistent-hash routing and gateway
 
-The `shardkv::routing::Partitioner` builds a consistent-hash ring with configurable virtual nodes (128 by default). Node IDs must be unique. Every process must use the same node IDs and virtual-node count to produce the same ownership mapping. The current client server does not yet proxy ordinary GET/SET commands through this ring.
+The `shardkv::routing::Partitioner` builds a consistent-hash ring with configurable virtual nodes (128 by default). Node IDs must be unique. Every process must use the same node IDs and virtual-node count to produce the same ownership mapping.
+
+Create a node list with one `id,host,port` row per storage server:
+
+```text
+node-a,127.0.0.1,7001
+node-b,127.0.0.1,7002
+node-c,127.0.0.1,7003
+```
+
+Start the gateway:
+
+```bash
+./build/shardkv-gateway ./nodes.csv 7000
+nc 127.0.0.1 7000
+```
+
+The gateway routes SET/GET/DELETE by key to the ring owner. PING is answered locally; FLUSH is sent to the node selected by the reserved control key. All gateway processes must share identical node configuration. This is a simple TCP proxy, not a membership service: configuration changes require coordinated restarts, and it does not migrate existing data when ownership changes.
 
 ## Storage durability notes
 

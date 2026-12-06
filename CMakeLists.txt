@@ -25,6 +25,9 @@ target_link_libraries(shardkv-server PRIVATE shardkv)
 add_executable(shardkv-replica-node src/replication/replica_server_main.cpp)
 target_link_libraries(shardkv-replica-node PRIVATE shardkv)
 
+add_executable(shardkv-gateway src/network/gateway_main.cpp)
+target_link_libraries(shardkv-gateway PRIVATE shardkv)
+
 add_executable(shardkv-replicate src/replication/replicate_main.cpp)
 target_link_libraries(shardkv-replicate PRIVATE shardkv)
 
