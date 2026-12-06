@@ -2,16 +2,18 @@
 
 A compact C++20 learning project for the core ideas behind a distributed key-value storage engine.
 
-ShardKV-CPP currently provides a persistent local key-value engine, an append-only write-ahead log (WAL), sorted-table (SSTable) snapshots, crash recovery, and a concurrent TCP text server. The repository is structured so replication and sharding can be added as later milestones; those features are not represented as complete in this first version.
+ShardKV-CPP currently provides a persistent local key-value engine, an append-only write-ahead log (WAL), sorted-table snapshots, a concurrent TCP text server, and a durable follower-side replication log with sequence checks and replay recovery.
 
-## Implemented in this version
+## Implemented
 
-- **WAL-first writes:** mutations are appended to the log before the in-memory state changes.
-- **Recovery:** the engine replays valid WAL records on startup and ignores an incomplete trailing record.
-- **SSTable snapshots:** flush writes the current ordered state to a temporary file and atomically renames it.
-- **Concurrent TCP clients:** a small line-oriented server handles clients on separate threads.
-- **Simple protocol:** `SET key value`, `GET key`, `DELETE key`, `FLUSH`, and `PING`.
-- **Tests:** storage persistence/recovery and basic command parsing.
+- **WAL-first local writes:** mutations are appended before the in-memory state changes.
+- **Recovery:** local storage replays valid WAL records on startup.
+- **Snapshots:** flush writes the current ordered state to a temporary file and renames it.
+- **Concurrent TCP clients:** a line-oriented command server handles clients on separate threads.
+- **Follower replication log:** bounded records carry sequence numbers, operation types, payload lengths, and CRC-32 checksums.
+- **Replay protection:** duplicate sequence numbers are ignored; gaps are rejected.
+- **Replica restart recovery:** contiguous replication records replay into a dedicated local Engine. An incomplete trailing frame is truncated to the last valid record.
+- **Tests:** storage persistence, command parsing, duplicate/gap handling, replication replay, and restart recovery.
 
 ## Build
 
@@ -23,62 +25,38 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-## Run
-
-Start the server:
+## Run the local TCP server
 
 ```bash
 ./build/shardkv-server ./data 7000
-```
-
-Connect with netcat:
-
-```bash
 nc 127.0.0.1 7000
-PING
-SET language cpp
-GET language
-DELETE language
-FLUSH
-```
+``
 
-Each command is one newline-terminated request. Responses are newline-terminated. Values may contain spaces; keys may not.
+Commands: `PING`, `SET key value`, `GET key`, `DELETE key`, and `FLUSH`.
 
-## Storage layout
+## Replication log baseline
 
-The data directory contains:
+The follower-side `shardkv::replication::ReplicaLog` accepts ordered records from a future transport layer. Sequence numbers start at one and must be contiguous.
 
-- `wal.log`: append-only records used for recovery.
-- `snapshot.sst`: sorted key/value snapshot written by `FLUSH`.
+- A sequence at or below the current sequence returns `Duplicate`.
+- A sequence greater than the next expected sequence returns `Gap`.
+- The next expected sequence is appended and flushed before applying the mutation to the local Engine.
+- Each frame is bounded to 1 MiB per key/value field and protected by CRC-32.
+- Startup verifies checksums and contiguous sequence numbers, replays valid records, and removes an incomplete trailing frame.
 
-The initial implementation keeps the latest state in memory and writes a complete sorted snapshot. It is intentionally a small educational baseline, not a production LSM-tree: it does not yet implement leveled compaction, bloom filters, checksums, replication, consensus, sharding, or network authentication.
+Use a dedicated Engine data directory for each replica. This log is a follower-side persistence primitive, not yet a complete inter-node replication service. TCP replication transport, leader selection, reconnect/backfill, and distributed membership are not implemented.
 
-## Protocol
+## Scope and limitations
 
-| Request | Response |
-|---|---|
-| `PING` | `PONG` |
-| `SET key value` | `OK` |
-| `GET key` | `VALUE value` or `NOT_FOUND` |
-| `DELETE key` | `OK` |
-| `FLUSH` | `OK` |
-| Invalid request | `ERROR message` |
-
-## Engineering notes
-
-- WAL records are length-prefixed and include an operation byte.
-- A write is acknowledged only after its WAL record has been flushed.
-- Snapshot replacement uses a temporary file followed by rename.
-- The server is a simple thread-per-connection implementation intended for experimentation, not high-throughput deployment.
+This is an educational baseline, not a production database or a consensus system. It does not claim strong consistency, leader election, quorum writes, distributed transactions, sharding, SSTable compaction, authentication, or benchmark performance. The existing client TCP server is separate from the replication log.
 
 ## Roadmap
 
-1. Add record checksums and configurable WAL sync policies.
-2. Replace the single snapshot with immutable SSTable generations.
-3. Add a background compaction worker and tombstone retention.
-4. Add a replication protocol with sequence numbers and replay protection.
-5. Add partition routing and failure-injection tests.
-6. Benchmark throughput and tail latency with reproducible workloads.
+1. Add a framed TCP replication transport and reconnect/backfill behavior.
+2. Add deterministic key-based partition routing across configured nodes.
+3. Add failure-injection and multi-process integration tests.
+4. Add sequence-aware snapshots and safe log truncation.
+5. Add reproducible throughput and tail-latency benchmarks.
 
 ## License
 
