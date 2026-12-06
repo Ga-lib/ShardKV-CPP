@@ -1,5 +1,6 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/replication/outbox.hpp"
+#include "shardkv/replication/leader_node.hpp"
 #include "shardkv/replication/replica_log.hpp"
 #include "shardkv/replication/transport.hpp"
 #include "shardkv/routing/partitioner.hpp"
@@ -65,6 +66,7 @@ int main() {
     const auto replica_dir = root / "replica";
     std::filesystem::remove_all(root);
     pid_t replica_pid=-1;
+    pid_t managed_replica_pid=-1;
     std::vector<pid_t> gateway_children;
     try {
         {
@@ -237,6 +239,56 @@ int main() {
             require(follower.get("over-tcp")=="network-value","TCP replicated value must persist on disk");
             require(follower.get("backfilled")=="second-record","outbox backfill must reach follower");
         }
+
+        const auto managed_port=unused_port();
+        const auto managed_dir=root/"managed-leader";
+        const auto managed_follower_dir=root/"managed-follower";
+        {
+            shardkv::replication::LeaderOutbox crash_window(managed_dir/"leader.outbox");
+            (void)crash_window.append(shardkv::replication::Operation::Put,"recovered-local","from-outbox");
+        }
+        managed_replica_pid=::fork();
+        if(managed_replica_pid<0) throw std::runtime_error("fork failed for managed replication test");
+        if(managed_replica_pid==0) {
+            try { shardkv::replication::run_replica_server(managed_port,managed_follower_dir.string()); }
+            catch(...) {}
+            _exit(0);
+        }
+        bool managed_ready=false;
+        for(int attempt=0;attempt<30&&!managed_ready;++attempt) {
+            try {
+                (void)shardkv::replication::send_record({"127.0.0.1",managed_port},1,
+                    shardkv::replication::Operation::Put,"probe","ready",0);
+                managed_ready=true;
+            } catch(...) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+        }
+        require(managed_ready,"managed follower should become ready");
+        {
+            shardkv::replication::LeaderNode leader(managed_dir,{"127.0.0.1",managed_port},
+                                                     std::chrono::milliseconds(50));
+            require(leader.get("recovered-local")=="from-outbox",
+                    "leader should repair local engine from outbox after a crash window");
+            leader.put("normal-write","replicated-automatically");
+            require(leader.get("normal-write")=="replicated-automatically",
+                    "managed leader should serve its local write");
+            leader.erase("recovered-local");
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+            while(leader.pending_replication()!=0&&std::chrono::steady_clock::now()<deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            require(leader.pending_replication()==0,
+                    "background worker should replicate and acknowledge all queued writes");
+        }
+        ::kill(managed_replica_pid,SIGTERM);
+        { int status=0; (void)::waitpid(managed_replica_pid,&status,0); }
+        managed_replica_pid=-1;
+        {
+            shardkv::Engine follower(managed_follower_dir/"data");
+            require(follower.get("normal-write")=="replicated-automatically",
+                    "ordinary leader writes should reach the follower");
+            require(!follower.get("recovered-local"),
+                    "leader deletes should reach the follower");
+        }
+
         const auto node_a_port=unused_port();
         const auto node_b_port=unused_port();
         const auto gateway_port=unused_port();
@@ -308,6 +360,7 @@ int main() {
         return 0;
     } catch (const std::exception& ex) {
         if(replica_pid>0){::kill(replica_pid,SIGTERM);int status=0;(void)::waitpid(replica_pid,&status,0);}
+        if(managed_replica_pid>0){::kill(managed_replica_pid,SIGTERM);int status=0;(void)::waitpid(managed_replica_pid,&status,0);}
         for(const auto child:gateway_children){::kill(child,SIGTERM);int status=0;(void)::waitpid(child,&status,0);}
         std::cerr << "Test failure: " << ex.what() << '\n';
         std::filesystem::remove_all(root);

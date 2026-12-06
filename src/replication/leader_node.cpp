@@ -76,7 +76,7 @@ std::size_t LeaderNode::pending_replication() const {
 void LeaderNode::replication_loop() {
     std::unique_lock lock(worker_mutex_);
     while (!stopping_) {
-        worker_cv_.wait_for(lock, retry_interval_, [this] { return stopping_; });
+        worker_cv_.wait_for(lock, retry_interval_);
         if (stopping_) break;
         lock.unlock();
         try {

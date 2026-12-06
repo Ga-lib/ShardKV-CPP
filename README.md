@@ -50,7 +50,16 @@ Each replica node stores its engine data and replication log under the supplied 
 
 The `LeaderOutbox` assigns contiguous sequence numbers and appends records to a local log before attempting delivery. Call `replicate_pending(endpoint)` to deliver unacknowledged records in order. If a follower applied a record but its response was lost, retrying the same sequence is safe: the follower returns `DUPLICATE`. A `GAP` response pauses delivery without advancing the acknowledgement checkpoint. The outbox retains acknowledged records; automatic compaction is deliberately not enabled. Writes are flushed through C++ streams, but the implementation does not call `fsync`; it is intended to survive process restarts, not to promise power-loss durability.
 
-This provides a durable queue and explicit replay/backfill API. It is not yet wired into the ordinary client server's SET/DELETE path, and it does not provide a background replication thread, leader election, quorum acknowledgements, or consensus.
+The ordinary client server can enable this path by supplying a follower host and port:
+
+```bash
+./build/shardkv-replica-node ./follower-data 7101
+./build/shardkv-server ./leader-data 7000 127.0.0.1 7101
+```
+
+With the optional follower endpoint configured, SET/DELETE append to the leader outbox, update the local engine, and are delivered by a managed background retry worker. On startup, the leader reconciles each key's latest outbox state into its local engine before starting delivery. Replication is asynchronous: a successful client response confirms the local write path, not follower acknowledgement. Writes continue locally while the follower is unavailable, and pending records retry when connectivity returns.
+
+The outbox still has no automatic compaction and uses stream flushes rather than `fsync`. This path does not provide leader election, quorum acknowledgements, or consensus.
 
 ## Consistent-hash routing and gateway
 
