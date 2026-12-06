@@ -90,6 +90,84 @@ int main() {
                     "second snapshot should truncate only its covered WAL prefix");
             recovered.erase("alpha");
         }
+
+        {
+            const auto legacy_dir=root/"legacy-snapshot";
+            std::filesystem::create_directories(legacy_dir);
+            {
+                std::ofstream out(legacy_dir/"snapshot.sst",std::ios::binary);
+                const auto write_u32=[&](std::uint32_t value) {
+                    for(int shift=24;shift>=0;shift-=8)out.put(static_cast<char>((value>>shift)&0xffU));
+                };
+                const auto write_field=[&](const std::string& value) {
+                    write_u32(static_cast<std::uint32_t>(value.size()));
+                    out.write(value.data(),static_cast<std::streamsize>(value.size()));
+                };
+                write_field("legacy-key");write_field("legacy-value");
+            }
+            shardkv::Engine legacy(legacy_dir);
+            require(legacy.get("legacy-key")=="legacy-value",
+                    "new engine must continue reading the original snapshot format");
+        }
+        {
+            const auto boundary_dir=root/"snapshot-boundary";
+            std::filesystem::create_directories(boundary_dir);
+            const auto append_u32=[](std::vector<std::uint8_t>& bytes,std::uint32_t value) {
+                for(int shift=24;shift>=0;shift-=8)bytes.push_back(static_cast<std::uint8_t>((value>>shift)&0xffU));
+            };
+            const auto append_u64=[](std::vector<std::uint8_t>& bytes,std::uint64_t value) {
+                for(int shift=56;shift>=0;shift-=8)bytes.push_back(static_cast<std::uint8_t>((value>>shift)&0xffU));
+            };
+            const auto append_field=[&](std::vector<std::uint8_t>& bytes,const std::string& value) {
+                append_u32(bytes,static_cast<std::uint32_t>(value.size()));
+                bytes.insert(bytes.end(),value.begin(),value.end());
+            };
+            const auto checksum=[](const std::vector<std::uint8_t>& bytes) {
+                std::uint32_t crc=0xffffffffU;
+                for(const auto byte:bytes) {
+                    crc^=byte;
+                    for(int bit=0;bit<8;++bit)
+                        crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));
+                }
+                return ~crc;
+            };
+            const auto make_put=[&](const std::string& key,const std::string& value) {
+                std::vector<std::uint8_t> record{1};
+                append_field(record,key);append_field(record,value);
+                return record;
+            };
+            const auto covered=make_put("snapshot-key","snapshot-value");
+            const auto tail=make_put("tail-key","tail-value");
+            std::vector<std::uint8_t> wal=covered;
+            wal.insert(wal.end(),tail.begin(),tail.end());
+            {
+                std::ofstream out(boundary_dir/"wal.log",std::ios::binary);
+                out.write(reinterpret_cast<const char*>(wal.data()),static_cast<std::streamsize>(wal.size()));
+            }
+            std::vector<std::uint8_t> snapshot{'S','K','S','1'};
+            append_u64(snapshot,covered.size());
+            append_field(snapshot,"snapshot-key");append_field(snapshot,"snapshot-value");
+            append_u32(snapshot,checksum(snapshot));
+            {
+                std::ofstream out(boundary_dir/"snapshot.sst",std::ios::binary);
+                out.write(reinterpret_cast<const char*>(snapshot.data()),static_cast<std::streamsize>(snapshot.size()));
+            }
+            {
+                shardkv::Engine recovered(boundary_dir);
+                require(recovered.get("snapshot-key")=="snapshot-value",
+                        "snapshot boundary must skip WAL records already covered by snapshot");
+                require(recovered.get("tail-key")=="tail-value",
+                        "snapshot boundary must replay WAL records after the snapshot");
+                recovered.put("post-recovery","still-recoverable");
+            }
+            {
+                shardkv::Engine recovered(boundary_dir);
+                require(recovered.get("tail-key")=="tail-value"&&
+                        recovered.get("post-recovery")=="still-recoverable",
+                        "new WAL writes after a pre-truncation crash must survive another restart");
+            }
+        }
+
         {
             const auto tail_dir=root/"torn-wal";
             {
