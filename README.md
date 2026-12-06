@@ -84,7 +84,7 @@ The gateway routes SET/GET/DELETE by key to the ring owner. PING is answered loc
 
 ## Storage durability notes
 
-Snapshots are written to a temporary file and renamed into place. Recovery removes an incomplete trailing WAL record before accepting new writes, preventing a torn tail from hiding later appended records. The WAL is intentionally retained and replayed on restart; it is not truncated because snapshots do not yet carry a validated WAL sequence boundary. This avoids deleting updates that might be needed during recovery, at the cost of unbounded WAL growth and longer recovery times. Directory/file fsync and power-loss durability guarantees are not yet implemented.
+Snapshots use a versioned checksummed format with a WAL byte boundary. A flush fsyncs the snapshot, atomically renames it, fsyncs the directory, truncates the WAL, fsyncs the truncated WAL, and publishes a zero boundary. Recovery skips only the WAL prefix already represented by the snapshot. If the process stops between truncation and publishing the zero boundary, startup detects the missing/truncated WAL and repairs the boundary before accepting writes. Each WAL append is fsynced before the in-memory state changes. The original length-prefixed snapshot format remains readable.
 
 ## Scope and limitations
 
