@@ -103,6 +103,11 @@ Run `./build/shardkv-rebalance old-nodes.csv new-nodes.csv`. The tool copies eac
 
 Snapshots use a versioned checksummed format with a WAL byte boundary. A flush fsyncs the snapshot, atomically renames it, fsyncs the directory, truncates the WAL, fsyncs the truncated WAL, and publishes a zero boundary. Recovery skips only the WAL prefix already represented by the snapshot. If the process stops between truncation and publishing the zero boundary, startup detects the missing/truncated WAL and repairs the boundary before accepting writes. Each WAL append is fsynced before the in-memory state changes. The original length-prefixed snapshot format remains readable.
 
+## Design documentation
+
+- [Architecture and consistency model](docs/architecture.md)
+- [Failure model and operational limits](docs/failure-model.md)
+
 ## Scope and limitations
 
 This is an educational system, not a production database. It does not claim strong consistency, leader election, quorum writes, distributed transactions, authentication, or benchmark performance. The TCP server and replication transport are separate programs.
