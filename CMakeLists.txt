@@ -11,6 +11,8 @@ add_library(shardkv
     src/storage/engine.cpp
     src/network/protocol.cpp
     src/replication/replica_log.cpp
+    src/replication/transport.cpp
+    src/routing/partitioner.cpp
 )
 target_include_directories(shardkv PUBLIC include)
 target_link_libraries(shardkv PUBLIC Threads::Threads)
@@ -18,6 +20,12 @@ target_compile_options(shardkv PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(shardkv-server src/network/server.cpp)
 target_link_libraries(shardkv-server PRIVATE shardkv)
+
+add_executable(shardkv-replica-node src/replication/replica_server_main.cpp)
+target_link_libraries(shardkv-replica-node PRIVATE shardkv)
+
+add_executable(shardkv-replicate src/replication/replicate_main.cpp)
+target_link_libraries(shardkv-replicate PRIVATE shardkv)
 
 include(CTest)
 if(BUILD_TESTING)
