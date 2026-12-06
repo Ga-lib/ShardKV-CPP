@@ -10,6 +10,7 @@ find_package(Threads REQUIRED)
 add_library(shardkv
     src/storage/engine.cpp
     src/network/protocol.cpp
+    src/replication/replica_log.cpp
 )
 target_include_directories(shardkv PUBLIC include)
 target_link_libraries(shardkv PUBLIC Threads::Threads)
