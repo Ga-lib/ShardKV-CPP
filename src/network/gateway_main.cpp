@@ -140,7 +140,7 @@ int main(int argc,char** argv) {
             if(client<0){if(errno==EINTR)continue;continue;}
             if(active_clients.fetch_add(1)>=max_clients) {
                 active_clients.fetch_sub(1);
-                (void)send_all(client,"ERROR gateway busy\\n");
+                (void)send_all(client,"ERROR gateway busy\n");
                 ::close(client);
                 continue;
             }

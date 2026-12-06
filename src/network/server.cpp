@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
             }
             if(active_clients.fetch_add(1)>=max_clients) {
                 active_clients.fetch_sub(1);
-                const std::string busy="ERROR server busy\\n";
+                const std::string busy="ERROR server busy\n";
                 (void)::send(client,busy.data(),busy.size(),MSG_NOSIGNAL);
                 ::close(client);
                 continue;
