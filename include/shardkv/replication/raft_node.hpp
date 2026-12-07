@@ -8,6 +8,7 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -70,7 +71,7 @@ private:
     mutable std::mutex mutex_;
     RaftRole role_{RaftRole::Follower};
     std::uint64_t election_term_{0};
-    std::unordered_set<std::string> votes_;
+    std::set<std::string> votes_;
     std::optional<std::string> leader_id_;
     std::atomic<std::uint64_t> activity_generation_{0};
 };
