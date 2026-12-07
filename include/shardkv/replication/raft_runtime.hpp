@@ -34,6 +34,9 @@ public:
     [[nodiscard]] std::uint64_t propose(std::string command,
                                         std::chrono::milliseconds timeout = std::chrono::seconds(5));
     [[nodiscard]] bool is_leader() const;
+    [[nodiscard]] std::uint64_t current_term() const;
+    [[nodiscard]] std::uint64_t commit_index() const;
+    [[nodiscard]] std::uint64_t last_applied() const;
     [[nodiscard]] std::uint16_t listen_port() const noexcept;
 private:
     void run();

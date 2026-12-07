@@ -62,6 +62,9 @@ std::uint64_t RaftClusterRuntime::propose(std::string command,std::chrono::milli
     throw std::runtime_error("Raft leadership lost before proposal committed");
 }
 bool RaftClusterRuntime::is_leader()const{return node_.role()==RaftRole::Leader;}
+std::uint64_t RaftClusterRuntime::current_term()const{return node_.current_term();}
+std::uint64_t RaftClusterRuntime::commit_index()const{return progress_.commit_index();}
+std::uint64_t RaftClusterRuntime::last_applied()const{return state_machine_.last_applied();}
 std::uint16_t RaftClusterRuntime::listen_port()const noexcept{return rpc_server_->port();}
 void RaftClusterRuntime::apply_committed(){
     const auto committed=progress_.commit_index();

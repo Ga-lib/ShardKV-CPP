@@ -18,6 +18,8 @@
 #include <stdexcept>
 #include <string>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <utility>
 #include <thread>
 #include <unistd.h>
 #include <vector>
