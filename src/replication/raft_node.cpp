@@ -33,10 +33,11 @@ std::uint64_t RaftNode::begin_election() {
     leader_id_.reset();
     votes_.clear();
     votes_.insert(node_id_);
-    if (votes_.size() >= peers_.size() / 2 + 1 + (peers_.size() % 2 == 0 ? 0 : 0)) {
-        // Cluster size is peers + self; majority is floor(N/2) + 1.
-        const auto quorum = (peers_.size() + 1) / 2 + 1;
-        if (votes_.size() >= quorum) role_ = RaftRole::Leader;
+    // Cluster size is peers plus this node; quorum is floor(N/2) + 1.
+    const auto quorum = (peers_.size() + 1) / 2 + 1;
+    if (votes_.size() >= quorum) {
+        role_ = RaftRole::Leader;
+        leader_id_ = node_id_;
     }
     return election_term_;
 }
@@ -96,16 +97,6 @@ AppendEntriesResponse RaftNode::handle_append_entries(const AppendEntriesRequest
         leader_id_.reset();
     }
     return response;
-}
-
-void RaftNode::become_follower(std::uint64_t term,
-                               std::optional<std::string> leader) {
-    const auto current = metadata_.state().current_term;
-    if (term > current) metadata_.persist(term, std::nullopt);
-    role_ = RaftRole::Follower;
-    election_term_ = term;
-    votes_.clear();
-    leader_id_ = std::move(leader);
 }
 
 RaftRole RaftNode::role() const { std::lock_guard lock(mutex_); return role_; }

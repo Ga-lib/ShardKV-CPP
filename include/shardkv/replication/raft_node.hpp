@@ -46,9 +46,6 @@ public:
     [[nodiscard]] std::size_t quorum_size() const;
 
 private:
-    void become_follower(std::uint64_t term,
-                         std::optional<std::string> leader);
-
     std::string node_id_;
     std::unordered_set<std::string> peers_;
     RaftMetadataStore& metadata_;
