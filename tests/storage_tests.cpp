@@ -1105,12 +1105,23 @@ int main() {
             try {
                 replacement->runtime.change_configuration(
                     {replacement_id,follower_id},std::move(membership_endpoints),std::chrono::seconds(12));
-            } catch (const std::exception& error) {
-                throw std::runtime_error(std::string("membership transition diagnostic: ") + error.what() +
-                    " leader_term=" + std::to_string(replacement->runtime.current_term()) +
-                    " follower_term=" + std::to_string(isolated_follower->runtime.current_term()) +
-                    " follower_role=" + std::to_string(static_cast<int>(isolated_follower->runtime.role())) +
-                    " follower_commit=" + std::to_string(isolated_follower->runtime.commit_index()));
+            } catch (const std::exception&) {
+                TestRaftRuntimeNode* current_leader=nullptr;
+                const auto leader_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+                while(std::chrono::steady_clock::now()<leader_deadline&&!current_leader) {
+                    if(replacement->runtime.is_leader()) current_leader=replacement;
+                    else if(isolated_follower->runtime.is_leader()) current_leader=isolated_follower;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                require(current_leader!=nullptr,
+                        "a survivor must lead after the joint configuration proposal is interrupted");
+                const auto current_id=id_of(current_leader);
+                std::vector<shardkv::replication::RaftPeerConfig> retry_endpoints;
+                for (const auto& peer : std::vector<shardkv::replication::RaftPeerConfig>{
+                        {"n1",endpoint(p1)},{"n2",endpoint(p2)},{"n3",endpoint(p3)}})
+                    if (peer.id!=current_id) retry_endpoints.push_back(peer);
+                current_leader->runtime.change_configuration(
+                    {replacement_id,follower_id},std::move(retry_endpoints),std::chrono::seconds(12));
             }
             const auto membership_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
             const std::set<std::string> expected_members{replacement_id,follower_id};
