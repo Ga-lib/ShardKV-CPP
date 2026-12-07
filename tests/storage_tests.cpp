@@ -620,9 +620,15 @@ int main() {
             while(std::chrono::steady_clock::now()<snapshot_catchup_deadline &&
                   initial_follower->engine.get("snapshot-key")!="snapshot-value")
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            require(initial_follower->engine.get("snapshot-key")=="snapshot-value"&&
-                    initial_follower->log.base_index()==snapshot.last_included_index,
-                    "lagging follower must install the leader snapshot and compact its old log");
+            if(initial_follower->engine.get("snapshot-key")!="snapshot-value"||
+               initial_follower->log.base_index()!=snapshot.last_included_index) {
+                throw std::runtime_error("snapshot catch-up failed: snapshot="+std::to_string(snapshot.last_included_index)+
+                    " follower_base="+std::to_string(initial_follower->log.base_index())+
+                    " follower_last="+std::to_string(initial_follower->log.last_index())+
+                    " follower_commit="+std::to_string(initial_follower->runtime.commit_index())+
+                    " follower_applied="+std::to_string(initial_follower->runtime.last_applied())+
+                    " key_present="+std::to_string(initial_follower->engine.get("snapshot-key").has_value()));
+            }
             require(shardkv::execute_command(leader->runtime,leader->engine,
                     shardkv::parse_command("SET after-snapshot replicated"))=="OK",
                     "leader must append new entries after snapshot transfer");
