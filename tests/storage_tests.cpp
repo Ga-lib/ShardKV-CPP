@@ -422,6 +422,19 @@ void test_snapshot_restores_voter_configuration(const std::filesystem::path& roo
                 recovered.last_applied()==2,
                 "snapshot installation must restore keyspace and applied index with membership");
     }
+    {
+        shardkv::Engine engine(destination/"engine");
+        RaftCommitIndexStore applied(destination/"applied.bin");
+        RaftConfigurationStore configurations(destination/"configuration.bin");
+        RaftSnapshotStore snapshots(destination/"snapshot.bin");
+        // A crash may leave lastApplied at the snapshot boundary while the
+        // membership metadata is missing or stale.
+        configurations.persist(RaftConfiguration({"a","b","c"}));
+        RaftStateMachine recovered(engine,applied,snapshots,configurations);
+        require(configurations.configuration().phase()==RaftConfiguration::Phase::Joint &&
+                configurations.configuration().contains("d"),
+                "snapshot at the applied boundary must repair stale voter metadata on restart");
+    }
 }
 void test_committed_raft_configuration_log_entry(const std::filesystem::path& root) {
     using namespace shardkv::replication;
