@@ -1,6 +1,7 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/replication/outbox.hpp"
 #include "shardkv/replication/raft_metadata.hpp"
+#include "shardkv/replication/request_vote.hpp"
 #include "shardkv/replication/leader_node.hpp"
 #include "shardkv/replication/replica_log.hpp"
 #include "shardkv/replication/transport.hpp"
@@ -85,6 +86,47 @@ int main() {
     pid_t managed_replica_pid=-1;
     std::vector<pid_t> gateway_children;
     try {
+        {
+            using namespace shardkv::replication;
+            const auto vote_path = root / "raft" / "request-vote.bin";
+            RaftMetadataStore metadata(vote_path);
+            RequestVoteHandler handler(metadata);
+
+            auto response = handler.handle({1, "candidate-a", 4, 2}, 4, 2);
+            require(response.term == 1 && response.vote_granted,
+                    "up-to-date candidate should receive the first vote in a term");
+            response = handler.handle({1, "candidate-b", 5, 2}, 4, 2);
+            require(!response.vote_granted && response.term == 1,
+                    "node must not grant a second vote in the same term");
+
+            response = handler.handle({1, "candidate-a", 3, 2}, 4, 2);
+            require(!response.vote_granted,
+                    "candidate with a shorter log must not receive a vote");
+            response = handler.handle({1, "candidate-a", 1, 3}, 4, 2);
+            require(response.vote_granted,
+                    "higher last-log term makes a candidate log more up-to-date");
+
+            response = handler.handle({2, "candidate-old-log", 1, 1}, 4, 2);
+            require(!response.vote_granted && response.term == 2,
+                    "higher request term must be persisted even when its log is stale");
+            require(metadata.state().current_term == 2 && !metadata.state().voted_for,
+                    "higher term must clear the previous term vote durably");
+
+            response = handler.handle({1, "candidate-a", 99, 99}, 4, 2);
+            require(!response.vote_granted && response.term == 2,
+                    "stale-term vote requests must be rejected");
+
+            response = handler.handle({2, "candidate-c", 4, 2}, 4, 2);
+            require(response.vote_granted,
+                    "node may vote in the new term after rejecting a stale log");
+            {
+                RaftMetadataStore recovered(vote_path);
+                require(recovered.state().current_term == 2 &&
+                        recovered.state().voted_for == std::string("candidate-c"),
+                        "granted RequestVote must survive restart");
+            }
+        }
+
         {
             const auto raft_path = root / "raft" / "state.bin";
             {

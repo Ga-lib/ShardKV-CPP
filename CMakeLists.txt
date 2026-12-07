@@ -13,6 +13,7 @@ add_library(shardkv
     src/replication/replica_log.cpp
     src/replication/outbox.cpp
     src/replication/raft_metadata.cpp
+    src/replication/request_vote.cpp
     src/replication/leader_node.cpp
     src/replication/transport.cpp
     src/routing/partitioner.cpp
