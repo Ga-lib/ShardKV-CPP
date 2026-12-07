@@ -1,7 +1,7 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/replication/outbox.hpp"
 #include "shardkv/replication/raft_metadata.hpp"
-#include "shardkv/replication/raft_configuration.hpp"
+#include "shardkv/replication/raft_configuration.hpp"\n#include "shardkv/replication/raft_configuration_entry.hpp"
 #include "shardkv/replication/request_vote.hpp"
 #include "shardkv/replication/raft_node.hpp"
 #include "shardkv/replication/raft_runtime.hpp"
@@ -272,6 +272,36 @@ void test_raft_configuration_durability(const std::filesystem::path& root) {
     catch(const std::runtime_error&) { corruption_rejected=true; }
     require(corruption_rejected,"corrupt durable Raft configuration must be rejected");
 }
+void test_committed_raft_configuration_log_entry(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    std::filesystem::create_directories(root);
+    Engine engine(root/"engine");
+    RaftCommitIndexStore applied(root/"applied.bin");
+    RaftConfigurationStore configurations(root/"configuration.bin");
+    RaftLog log(root/"raft.log");
+    RaftStateMachine machine(engine,applied,configurations);
+    RaftConfiguration joint({"a","b","c"});
+    joint.begin_joint({"a","c","d"});
+    const auto encoded=RaftConfigurationLogEntry::encode(joint);
+    const auto decoded=RaftConfigurationLogEntry::decode(encoded);
+    require(decoded&&decoded->phase()==RaftConfiguration::Phase::Joint&&decoded->members()==joint.members(),
+            "configuration log entry must round-trip joint voter sets");
+    log.replace_suffix(1,{{1,encoded},{1,"SET config-safe value"}});
+    require(machine.apply_committed(log,2)==2,"committed configuration and KV entries must both advance applied index");
+    require(configurations.configuration().phase()==RaftConfiguration::Phase::Joint,
+            "configuration must become durable only through committed log application");
+    require(engine.get("config-safe")==std::optional<std::string>("value"),
+            "configuration log entry must not be executed as a KV command");
+    auto corrupt=encoded;corrupt.back()^=0x01;
+    bool checksum_rejected=false;
+    try{(void)RaftConfigurationLogEntry::decode(corrupt);}catch(const std::runtime_error&){checksum_rejected=true;}
+    require(checksum_rejected,"corrupt configuration log entry must be rejected");
+    {
+        RaftConfigurationStore recovered(root/"configuration.bin");
+        require(recovered.configuration().phase()==RaftConfiguration::Phase::Joint,
+                "applied configuration log entry must survive restart");
+    }
+}
 void test_resumable_snapshot_staging(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto path=root/"resumable-snapshot.bin";
@@ -334,7 +364,7 @@ int main() {
     try {
         test_raft_joint_configuration();
         test_raft_joint_election_quorum(root);
-        test_raft_configuration_durability(root/"raft-config-test");
+        test_raft_configuration_durability(root/"raft-config-test");\n        test_committed_raft_configuration_log_entry(root/"raft-config-entry-test");
         test_joint_consensus_commit_quorum(root/"raft-joint-quorum-test");
         test_resumable_snapshot_staging(root/"raft-transfer-test");
         {

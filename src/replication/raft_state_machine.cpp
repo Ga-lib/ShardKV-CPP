@@ -1,4 +1,4 @@
-#include "shardkv/replication/raft_state_machine.hpp"
+#include "shardkv/replication/raft_state_machine.hpp"\n#include "shardkv/replication/raft_configuration_entry.hpp"
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -35,7 +35,7 @@ std::vector<std::pair<std::string,std::string>> decode_state(const std::vector<s
     return values;
 }
 }
-RaftStateMachine::RaftStateMachine(Engine& engine,RaftCommitIndexStore& applied_index,RaftSnapshotStore& snapshots)
+RaftStateMachine::RaftStateMachine(Engine& engine,RaftCommitIndexStore& applied_index,RaftConfigurationStore& configurations)\n    :engine_(engine),applied_index_(applied_index),configurations_(&configurations) {}\nRaftStateMachine::RaftStateMachine(Engine& engine,RaftCommitIndexStore& applied_index,RaftSnapshotStore& snapshots)
     :engine_(engine),applied_index_(applied_index) {
     const auto snapshot=snapshots.load();
     if(snapshot&&snapshot->last_included_index>applied_index_.value())restore_snapshot(*snapshot,snapshots);
@@ -76,7 +76,7 @@ std::uint64_t RaftStateMachine::apply_committed(const RaftLog& log,std::uint64_t
     std::uint64_t count=0;
     for(std::uint64_t index=applied+1;index<=commit_index;++index) {
         const auto entry=log.entries_from(index).front();
-        apply_command(entry.command); applied_index_.persist(index); ++count;
+        if(RaftConfigurationLogEntry::is_entry(entry.command)) {\n            if(!configurations_)throw std::runtime_error("committed Raft configuration entry requires a configuration store");\n            const auto configuration=RaftConfigurationLogEntry::decode(entry.command);\n            if(!configuration)throw std::runtime_error("invalid committed Raft configuration entry");\n            configurations_->persist(*configuration);\n        } else {\n            apply_command(entry.command);\n        }\n        applied_index_.persist(index); ++count;
     }
     return count;
 }
