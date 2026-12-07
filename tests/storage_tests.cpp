@@ -88,6 +88,12 @@ std::uint16_t unused_port() {
     const auto port=ntohs(addr.sin_port); ::close(fd); return port;
 }
 struct TestRaftRuntimeNode {
+    static shardkv::replication::RaftConfigurationStore& bootstrap_configuration(
+        shardkv::replication::RaftConfigurationStore& store,
+        const std::optional<shardkv::replication::RaftConfiguration>& configuration) {
+        if (configuration) store.persist(*configuration);
+        return store;
+    }
     shardkv::Engine engine;
     shardkv::replication::RaftMetadataStore metadata;
     shardkv::replication::RaftLog log;
@@ -104,7 +110,8 @@ struct TestRaftRuntimeNode {
     TestRaftRuntimeNode(const std::filesystem::path& dir, std::string id,
                         std::vector<std::string> peer_ids,
                         std::vector<shardkv::replication::RaftPeerConfig> peers,
-                        std::uint16_t port, std::size_t snapshot_threshold = 4096)
+                        std::uint16_t port, std::size_t snapshot_threshold = 4096,
+                        std::optional<shardkv::replication::RaftConfiguration> bootstrap = std::nullopt)
         : engine(dir / "engine"), metadata(dir / "metadata.bin"), log(dir / "raft.log"),
           commit(dir / "commit.bin"), applied(dir / "applied.bin"),
           snapshots(dir / "snapshot.bin"), transfers(dir / "snapshot.bin"),
@@ -244,6 +251,49 @@ void test_runtime_activates_committed_configuration(const std::filesystem::path&
             "runtime must activate committed joint membership when the new endpoint is registered");
     require(node.progress.quorum_size()==4,
             "runtime replication progress must adopt the joint dual-majority quorum");
+}
+void test_end_to_end_joint_membership_change(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto a_port=unused_port(),b_port=unused_port(),c_port=unused_port(),d_port=unused_port();
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    TestRaftRuntimeNode a(root/"membership-a","a",{"b","c"},
+        {{"b",endpoint(b_port)},{"c",endpoint(c_port)},{"d",endpoint(d_port)}},unused_port());
+    TestRaftRuntimeNode b(root/"membership-b","b",{"a","c"},
+        {{"a",endpoint(a_port)},{"c",endpoint(c_port)},{"d",endpoint(d_port)}},unused_port());
+    TestRaftRuntimeNode c(root/"membership-c","c",{"a","b"},
+        {{"a",endpoint(a_port)},{"b",endpoint(b_port)},{"d",endpoint(d_port)}},unused_port());
+    TestRaftRuntimeNode d(root/"membership-d","d",{"a","b","c"},
+        {{"a",endpoint(a_port)},{"b",endpoint(b_port)},{"c",endpoint(c_port)}},unused_port(),
+        4096,RaftConfiguration({"a","b","c"}));
+    a.runtime.start(); b.runtime.start(); c.runtime.start(); d.runtime.start();
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    TestRaftRuntimeNode* leader=nullptr;
+    while(std::chrono::steady_clock::now()<deadline&&!leader) {
+        if(a.runtime.is_leader()) leader=&a;
+        else if(b.runtime.is_leader()) leader=&b;
+        else if(c.runtime.is_leader()) leader=&c;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    require(leader!=nullptr,"three-voter cluster must elect a leader before membership change");
+    const auto leader_id=leader==&a?std::string("a"):(leader==&b?std::string("b"):std::string("c"));
+    std::vector<RaftPeerConfig> endpoints;
+    for(const auto& item:std::vector<RaftPeerConfig>{
+        {"a",endpoint(a_port)},{"b",endpoint(b_port)},
+        {"c",endpoint(c_port)},{"d",endpoint(d_port)}})
+        if(item.id!=leader_id) endpoints.push_back(item);
+    leader->runtime.change_configuration({"a","b","d"},std::move(endpoints),std::chrono::seconds(15));
+    const auto convergence_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    const std::set<std::string> expected{"a","b","d"};
+    while(std::chrono::steady_clock::now()<convergence_deadline) {
+        const auto matches=[&](const RaftConfigurationStore& store) {
+            const auto config=store.configuration();
+            return config.phase()==RaftConfiguration::Phase::Stable&&config.members()==expected;
+        };
+        if(matches(a.configurations)&&matches(b.configurations)&&
+           matches(c.configurations)&&matches(d.configurations)) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    require(false,"all voters must converge on the committed stable membership after joint consensus");
 }
 void test_raft_runtime_endpoint_reconfiguration(const std::filesystem::path& root) {
     using namespace shardkv::replication;
@@ -432,6 +482,9 @@ int main() {
         test_raft_joint_election_quorum(root);
         test_raft_configuration_durability(root/"raft-config-test");
         test_committed_raft_configuration_log_entry(root/"raft-config-entry-test");
+        test_snapshot_restores_voter_configuration(root/"raft-snapshot-config-test");
+        test_runtime_activates_committed_configuration(root/"raft-runtime-config-test");
+        test_end_to_end_joint_membership_change(root/"raft-membership-change-test");
         test_snapshot_restores_voter_configuration(root/"raft-snapshot-config-test");
         test_joint_consensus_commit_quorum(root/"raft-joint-quorum-test");
         test_resumable_snapshot_staging(root/"raft-transfer-test");
