@@ -791,15 +791,18 @@ int main() {
             node.record_vote_response("node-b", {1, true});
             require(node.role() == RaftRole::Leader && node.leader_id() == std::string("node-a"),
                     "candidate must become leader after receiving a majority");
-            require(node.observe_leader_contact("node-b", 1) &&
-                    node.role() == RaftRole::Follower &&
-                    node.leader_id() == std::string("node-b"),
-                    "same-term leader contact must force a candidate or leader to step down");
-            require(!node.observe_leader_contact("node-b", 0),
-                    "zero-term leader contact must be rejected");
             node.record_vote_response("node-b", {1, true});
             require(node.role() == RaftRole::Leader,
                     "duplicate vote responses must not change the election result");
+            require(node.observe_leader_contact("node-b", 1) &&
+                    node.role() == RaftRole::Follower &&
+                    node.leader_id() == std::string("node-b"),
+                    "same-term leader contact must force a leader to step down");
+            bool invalid_contact_rejected = false;
+            try { (void)node.observe_leader_contact("node-b", 0); }
+            catch (const std::invalid_argument&) { invalid_contact_rejected = true; }
+            require(invalid_contact_rejected,
+                    "zero-term leader contact must be rejected");
             bool unknown_peer_rejected = false;
             try { node.record_vote_response("node-x", {1, true}); }
             catch (const std::invalid_argument&) { unknown_peer_rejected = true; }
