@@ -111,8 +111,13 @@ void RaftClusterRuntime::replicate_round(){
         try{
             const auto response=send_append_entries(peer.endpoint,request);
             if(response.term>term){node_.record_vote_response(peer.id,{response.term,false});return;}
-            if(response.success)progress_.record_success(peer.id,response.match_index);
-            else progress_.record_failure(peer.id,response.match_index+1);
+            if(response.success) {
+                progress_.record_success(peer.id,response.match_index);
+                (void)progress_.advance_commit();
+                apply_committed();
+            } else {
+                progress_.record_failure(peer.id,response.match_index+1);
+            }
         }catch(const std::exception&){/* retain progress and retry on next heartbeat */}
     }
     if(node_.role()==RaftRole::Leader){(void)progress_.advance_commit();apply_committed();}
