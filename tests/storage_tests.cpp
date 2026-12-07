@@ -2,6 +2,8 @@
 #include "shardkv/replication/outbox.hpp"
 #include "shardkv/replication/raft_metadata.hpp"
 #include "shardkv/replication/request_vote.hpp"
+#include "shardkv/replication/raft_log.hpp"
+#include "shardkv/replication/append_entries.hpp"
 #include "shardkv/replication/leader_node.hpp"
 #include "shardkv/replication/replica_log.hpp"
 #include "shardkv/replication/transport.hpp"
@@ -86,6 +88,57 @@ int main() {
     pid_t managed_replica_pid=-1;
     std::vector<pid_t> gateway_children;
     try {
+        {
+            using namespace shardkv::replication;
+            const auto log_path=root/"raft"/"append-log.bin";
+            const auto metadata_path=root/"raft"/"append-meta.bin";
+            {
+                RaftMetadataStore metadata(metadata_path);
+                RaftLog log(log_path);
+                AppendEntriesHandler handler(metadata,log);
+                auto response=handler.handle({1,"leader-a",0,0,{{1,"SET a 1"},{1,"SET b 2"}},1});
+                require(response.success&&response.term==1&&response.match_index==2,
+                        "AppendEntries should append a valid initial leader suffix");
+                require(log.last_index()==2&&log.last_term()==1,
+                        "Raft log should expose its durable last index and term");
+                require(handler.commit_index()==1,
+                        "follower commit index must advance only to leaderCommit and local last index");
+                response=handler.handle({1,"leader-a",1,1,{{1,"SET b 2"},{2,"SET c 3"}},3});
+                require(response.success&&log.last_index()==3&&log.last_term()==2,
+                        "matching entries should be retained and new suffix appended");
+                response=handler.handle({1,"leader-a",1,99,{},3});
+                require(!response.success,
+                        "AppendEntries must reject a mismatched previous-log term");
+                response=handler.handle({1,"leader-a",4,2,{},3});
+                require(!response.success,
+                        "AppendEntries must reject a previous-log index beyond local end");
+                response=handler.handle({0,"stale-leader",0,0,{},3});
+                require(!response.success&&response.term==1,
+                        "AppendEntries must reject stale leader terms");
+                response=handler.handle({2,"leader-b",1,1,{{2,"SET b replacement"}},3});
+                require(response.success&&log.last_index()==2&&log.last_term()==2,
+                        "conflicting suffix must be truncated and replaced");
+                require(handler.commit_index()==2,
+                        "commit index must never exceed the resulting local log end");
+            }
+            {
+                RaftLog recovered(log_path);
+                require(recovered.last_index()==2&&recovered.term_at(2)==2,
+                        "Raft log suffix replacement must survive restart");
+                require(recovered.entries_from(2).front().command=="SET b replacement",
+                        "recovered replacement entry must preserve command bytes");
+            }
+            const auto damaged=root/"raft"/"damaged-log.bin";
+            std::filesystem::copy_file(log_path,damaged);
+            {
+                std::fstream file(damaged,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(12);char byte{};file.get(byte);file.seekp(12);file.put(static_cast<char>(byte^1));
+            }
+            bool rejected=false;
+            try { RaftLog corrupt(damaged); } catch(const std::runtime_error&) { rejected=true; }
+            require(rejected,"Raft log recovery must reject checksum corruption");
+        }
+
         {
             using namespace shardkv::replication;
             const auto vote_path = root / "raft" / "request-vote.bin";
