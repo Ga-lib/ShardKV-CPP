@@ -4,6 +4,8 @@
 #include "shardkv/replication/raft_rpc.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
 #include <chrono>
+#include <atomic>
+#include <optional>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -31,6 +33,7 @@ public:
     RaftClusterRuntime& operator=(const RaftClusterRuntime&) = delete;
     void start();
     void stop() noexcept;
+    [[nodiscard]] std::optional<std::string> linearizable_get(const std::string& key, std::chrono::milliseconds timeout = std::chrono::seconds(5));
     [[nodiscard]] std::uint64_t propose(std::string command,
                                         std::chrono::milliseconds timeout = std::chrono::seconds(5));
     [[nodiscard]] bool is_leader() const;
@@ -42,7 +45,8 @@ public:
 private:
     void run();
     void campaign();
-    void replicate_round();
+    [[nodiscard]] std::size_t replicate_round();
+    void activate_leadership(std::uint64_t term);
     void apply_committed();
 
     std::string node_id_;
@@ -57,6 +61,8 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     std::mutex proposal_mutex_;
+    std::mutex replication_mutex_;
+    std::atomic<std::uint64_t> leadership_barrier_index_{0};
     bool stopping_{false};
     bool started_{false};
     std::thread thread_;

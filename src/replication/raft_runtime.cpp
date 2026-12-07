@@ -47,6 +47,31 @@ void RaftClusterRuntime::stop()noexcept{
     rpc_server_->stop();
     std::lock_guard lock(mutex_);started_=false;
 }
+std::optional<std::string> RaftClusterRuntime::linearizable_get(const std::string& key,
+                                                                         std::chrono::milliseconds timeout) {
+    if(key.empty() || timeout<=std::chrono::milliseconds::zero())
+        throw std::invalid_argument("invalid linearizable read key or timeout");
+    { std::lock_guard lock(mutex_); if(!started_||stopping_) throw std::runtime_error("Raft runtime is not running"); }
+    if(!is_leader()) throw std::runtime_error("this Raft node is not the leader");
+    const auto term=node_.current_term();
+    const auto barrier=leadership_barrier_index_.load();
+    if(barrier==0) throw std::runtime_error("leader has not established its current-term commit barrier");
+    const auto deadline=std::chrono::steady_clock::now()+timeout;
+    while(progress_.commit_index()<barrier) {
+        if(std::chrono::steady_clock::now()>=deadline)
+            throw std::runtime_error("linearizable read timed out waiting for leader commit barrier");
+        (void)replicate_round();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if(!is_leader()||node_.current_term()!=term)
+            throw std::runtime_error("leadership lost while establishing read barrier");
+    }
+    const auto acknowledgements=replicate_round();
+    if(!is_leader()||node_.current_term()!=term)
+        throw std::runtime_error("leadership lost during linearizable read");
+    if(acknowledgements<progress_.quorum_size())
+        throw std::runtime_error("linearizable read could not confirm a quorum");
+    return state_machine_.get(key);
+}
 std::uint64_t RaftClusterRuntime::propose(std::string command,std::chrono::milliseconds timeout){
     if(command.empty()||command.size()>1024U*1024U||timeout<=std::chrono::milliseconds::zero())
         throw std::invalid_argument("invalid Raft proposal or timeout");
@@ -78,10 +103,17 @@ void RaftClusterRuntime::apply_committed(){
     if(committed>state_machine_.last_applied())(void)state_machine_.apply_committed(log_,committed);
     wake_.notify_all();
 }
+void RaftClusterRuntime::activate_leadership(std::uint64_t term){
+    progress_.become_leader(term);
+    const auto index=log_.last_index()+1;
+    log_.replace_suffix(index,{{term,"NOOP"}});
+    leadership_barrier_index_.store(index);
+    wake_.notify_all();
+}
 void RaftClusterRuntime::campaign(){
     const auto term=node_.begin_election();
     election_timer_.reset();
-    if(node_.role()==RaftRole::Leader){progress_.become_leader(term);return;}
+    if(node_.role()==RaftRole::Leader){activate_leadership(term);return;}
     const RequestVoteRequest request{term,node_id_,log_.last_index(),log_.last_term()};
     for(const auto&peer:peers_){
         try{
@@ -90,12 +122,14 @@ void RaftClusterRuntime::campaign(){
         }catch(const std::exception&){/* unreachable peer: election continues */}
         if(node_.role()!=RaftRole::Candidate)break;
     }
-    if(node_.role()==RaftRole::Leader){progress_.become_leader(term);apply_committed();}
+    if(node_.role()==RaftRole::Leader){activate_leadership(term);apply_committed();}
 }
-void RaftClusterRuntime::replicate_round(){
+std::size_t RaftClusterRuntime::replicate_round(){
+    std::lock_guard replication_lock(replication_mutex_);
+    std::size_t acknowledgements=1;
     const auto term=node_.current_term();
     for(const auto&peer:peers_){
-        if(node_.role()!=RaftRole::Leader||node_.current_term()!=term)return;
+        if(node_.role()!=RaftRole::Leader||node_.current_term()!=term)return acknowledgements;
         auto next=progress_.next_index(peer.id);
         const auto last=log_.last_index();
         if(next>last+1){progress_.record_failure(peer.id,last+1);next=last+1;}
@@ -109,8 +143,9 @@ void RaftClusterRuntime::replicate_round(){
         }
         try{
             const auto response=send_append_entries(peer.endpoint,request);
-            if(response.term>term){node_.record_vote_response(peer.id,{response.term,false});return;}
+            if(response.term>term){node_.record_vote_response(peer.id,{response.term,false});return acknowledgements;}
             if(response.success) {
+                ++acknowledgements;
                 progress_.record_success(peer.id,response.match_index);
                 (void)progress_.advance_commit();
                 apply_committed();
@@ -120,6 +155,7 @@ void RaftClusterRuntime::replicate_round(){
         }catch(const std::exception&){/* retain progress and retry on next heartbeat */}
     }
     if(node_.role()==RaftRole::Leader){(void)progress_.advance_commit();apply_committed();}
+    return acknowledgements;
 }
 void RaftClusterRuntime::run(){
     election_timer_.reset();

@@ -29,8 +29,7 @@
 - Membership is fixed at startup. There is no dynamic membership change protocol or joint-consensus transition.
 - The Raft log has durable checksummed records and suffix replacement, but no Raft snapshot installation or log compaction. Long-running clusters can accumulate log data.
 - Election, RPC, heartbeat, replication, and quorum commit are implemented in the experimental `shardkv-raft-node` runtime. Tests cover three-node election, quorum writes, and a replacement leader after stopping the original leader. They do not constitute a formal Raft proof or exhaustive partition/packet-loss testing.
-- Client writes sent to followers are rejected; there is no automatic leader redirect or discovery protocol.
-- GET reads local state. Follower reads may lag, and leader reads do not use a ReadIndex/lease barrier, so they are not guaranteed linearizable during partitions or leadership transitions.
+- Client requests sent to followers are rejected; there is no automatic leader redirect or discovery protocol. Leader GET requests first require a committed current-term no-op and then a fresh quorum confirmation before reading. The read fails closed without a majority.
 - The older `shardkv-server` plus `LeaderOutbox` mode remains asynchronous single-writer replication. It does not provide Raft quorum semantics.
 - Raft RPC uses bounded, checksummed TCP frames but has no TLS, peer authentication, client authentication, or authorization. Do not expose it to untrusted networks.
 - No distributed transactions, multi-key atomicity, cross-shard ordering, online rebalancing, or dual-write membership handoff.

@@ -49,7 +49,7 @@ std::string execute_command(Engine& engine, const Command& command) {
     case Command::Type::Ping: return "PONG";
     case Command::Type::Set: engine.put(command.key, command.value); return "OK";
     case Command::Type::Get: {
-        const auto value = engine.get(command.key);
+        const auto value = runtime.linearizable_get(command.key);
         return value ? "VALUE " + *value : "NOT_FOUND";
     }
     case Command::Type::Delete: engine.erase(command.key); return "OK";

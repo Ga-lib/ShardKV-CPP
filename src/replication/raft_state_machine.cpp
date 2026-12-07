@@ -6,6 +6,7 @@
 namespace shardkv::replication {
 
 void RaftStateMachine::validate_command(std::string_view command) {
+    if (command == "NOOP") return;
     constexpr std::string_view set_prefix = "SET ";
     constexpr std::string_view delete_prefix = "DELETE ";
     if (command.starts_with(set_prefix)) {

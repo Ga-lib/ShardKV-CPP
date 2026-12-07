@@ -389,6 +389,8 @@ int main() {
             require(shardkv::execute_command(leader->runtime,leader->engine,
                     shardkv::parse_command("SET cluster replicated"))=="OK",
                     "client SET must return only after durable quorum commit");
+            require(leader->runtime.linearizable_get("cluster").value_or("")=="replicated",
+                    "leader linearizable read must return committed state after quorum confirmation");
             const auto replication_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
             while(std::chrono::steady_clock::now()<replication_deadline &&
                   !(n1.engine.get("cluster")=="replicated"&&
