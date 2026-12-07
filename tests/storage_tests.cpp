@@ -528,7 +528,8 @@ int main() {
         test_committed_raft_configuration_log_entry(root/"raft-config-entry-test");
         test_replay_committed_configuration_after_restart(root);
         test_snapshot_restores_voter_configuration(root/"raft-snapshot-config-test");
-        test_follower_activates_configuration_on_append_entries(root);\n        test_runtime_activates_committed_configuration(root/"raft-runtime-config-test");
+        test_follower_activates_configuration_on_append_entries(root);
+        test_runtime_activates_committed_configuration(root/"raft-runtime-config-test");
 
         test_joint_consensus_commit_quorum(root/"raft-joint-quorum-test");
         test_resumable_snapshot_staging(root/"raft-transfer-test");
