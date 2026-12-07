@@ -1,0 +1,27 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+
+namespace shardkv::replication {
+
+// Crash-safe durable Raft commit index. The value is monotonic and checksummed.
+class RaftCommitIndexStore {
+public:
+    explicit RaftCommitIndexStore(std::filesystem::path path);
+    RaftCommitIndexStore(const RaftCommitIndexStore&) = delete;
+    RaftCommitIndexStore& operator=(const RaftCommitIndexStore&) = delete;
+
+    [[nodiscard]] std::uint64_t value() const;
+    void persist(std::uint64_t commit_index);
+
+private:
+    void recover();
+
+    std::filesystem::path path_;
+    mutable std::mutex mutex_;
+    std::uint64_t value_{0};
+};
+
+} // namespace shardkv::replication

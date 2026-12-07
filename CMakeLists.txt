@@ -15,6 +15,7 @@ add_library(shardkv
     src/replication/raft_metadata.cpp
     src/replication/request_vote.cpp
     src/replication/raft_log.cpp
+    src/replication/raft_commit_index.cpp
     src/replication/append_entries.cpp
     src/replication/leader_node.cpp
     src/replication/transport.cpp

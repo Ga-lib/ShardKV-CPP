@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shardkv/replication/raft_log.hpp"
+#include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/raft_metadata.hpp"
 
 #include <cstdint>
@@ -29,6 +30,8 @@ class AppendEntriesHandler {
 public:
     AppendEntriesHandler(RaftMetadataStore& metadata, RaftLog& log)
         : metadata_(metadata), log_(log) {}
+    AppendEntriesHandler(RaftMetadataStore& metadata, RaftLog& log,
+                         RaftCommitIndexStore& commit_index);
 
     [[nodiscard]] AppendEntriesResponse handle(const AppendEntriesRequest& request);
     [[nodiscard]] std::uint64_t commit_index() const;
@@ -38,6 +41,7 @@ private:
     RaftLog& log_;
     mutable std::mutex mutex_;
     std::uint64_t commit_index_{0};
+    RaftCommitIndexStore* durable_commit_index_{nullptr};
 };
 
 } // namespace shardkv::replication

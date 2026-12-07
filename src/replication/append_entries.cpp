@@ -4,7 +4,18 @@
 #include <limits>
 #include <stdexcept>
 
+
+
 namespace shardkv::replication {
+
+AppendEntriesHandler::AppendEntriesHandler(RaftMetadataStore& metadata, RaftLog& log,
+                                           RaftCommitIndexStore& commit_index)
+    : metadata_(metadata), log_(log), commit_index_(commit_index.value()),
+      durable_commit_index_(&commit_index) {
+    if (commit_index_ > log_.last_index())
+        throw std::runtime_error("durable Raft commit index exceeds the recovered log");
+}
+
 
 AppendEntriesResponse AppendEntriesHandler::handle(const AppendEntriesRequest& request) {
     std::lock_guard lock(mutex_);
@@ -52,7 +63,10 @@ AppendEntriesResponse AppendEntriesHandler::handle(const AppendEntriesRequest& r
     }
 
     const auto matched=request.prev_log_index+request.entries.size();
-    commit_index_=std::max(commit_index_,std::min(request.leader_commit,log_.last_index()));
+    const auto next_commit = std::max(commit_index_, std::min(request.leader_commit, log_.last_index()));
+    if (durable_commit_index_ && next_commit > commit_index_)
+        durable_commit_index_->persist(next_commit);
+    commit_index_ = next_commit;
     return {state.current_term,true,matched};
 }
 

@@ -3,6 +3,7 @@
 #include "shardkv/replication/raft_metadata.hpp"
 #include "shardkv/replication/request_vote.hpp"
 #include "shardkv/replication/raft_log.hpp"
+#include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/append_entries.hpp"
 #include "shardkv/replication/leader_node.hpp"
 #include "shardkv/replication/replica_log.hpp"
@@ -92,10 +93,12 @@ int main() {
             using namespace shardkv::replication;
             const auto log_path=root/"raft"/"append-log.bin";
             const auto metadata_path=root/"raft"/"append-meta.bin";
+            const auto commit_path=root/"raft"/"append-commit.bin";
             {
                 RaftMetadataStore metadata(metadata_path);
                 RaftLog log(log_path);
-                AppendEntriesHandler handler(metadata,log);
+                RaftCommitIndexStore commit_index(commit_path);
+                AppendEntriesHandler handler(metadata,log,commit_index);
                 auto response=handler.handle({1,"leader-a",0,0,{{1,"SET a 1"},{1,"SET b 2"}},1});
                 require(response.success&&response.term==1&&response.match_index==2,
                         "AppendEntries should append a valid initial leader suffix");
@@ -133,6 +136,29 @@ int main() {
                 require(recovered.entries_from(2).front().command=="SET b replacement",
                         "recovered replacement entry must preserve command bytes");
             }
+            {
+                RaftMetadataStore metadata(metadata_path);
+                RaftLog log(log_path);
+                RaftCommitIndexStore commit_index(commit_path);
+                AppendEntriesHandler recovered(metadata, log, commit_index);
+                require(recovered.commit_index() == 2,
+                        "follower commit index must survive handler and process restart");
+                bool rollback_rejected = false;
+                try { commit_index.persist(1); }
+                catch (const std::invalid_argument&) { rollback_rejected = true; }
+                require(rollback_rejected, "durable Raft commit index must reject rollback");
+            }
+            const auto damaged_commit=root/"raft"/"damaged-commit.bin";
+            std::filesystem::copy_file(commit_path, damaged_commit);
+            {
+                std::fstream file(damaged_commit, std::ios::binary | std::ios::in | std::ios::out);
+                file.seekg(7); char byte{}; file.get(byte); file.seekp(7);
+                file.put(static_cast<char>(byte ^ 1));
+            }
+            bool bad_commit_rejected = false;
+            try { RaftCommitIndexStore corrupt(damaged_commit); }
+            catch (const std::runtime_error&) { bad_commit_rejected = true; }
+            require(bad_commit_rejected, "Raft commit index recovery must reject checksum corruption");
             const auto damaged=root/"raft"/"damaged-log.bin";
             std::filesystem::copy_file(log_path,damaged);
             {
