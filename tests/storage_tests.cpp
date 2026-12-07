@@ -411,6 +411,7 @@ void test_committed_raft_configuration_log_entry(const std::filesystem::path& ro
     RaftConfigurationStore configurations(root/"configuration.bin");
     RaftLog log(root/"raft.log");
     RaftStateMachine machine(engine,applied,configurations);
+    configurations.persist(RaftConfiguration({"a","b","c"}));
     RaftConfiguration joint({"a","b","c"});
     joint.begin_joint({"a","c","d"});
     const auto encoded=RaftConfigurationLogEntry::encode(joint);

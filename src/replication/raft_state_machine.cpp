@@ -109,6 +109,23 @@ std::uint64_t RaftStateMachine::apply_committed(const RaftLog& log,std::uint64_t
             if(!configurations_)throw std::runtime_error("committed Raft configuration entry requires a configuration store");
             const auto configuration=RaftConfigurationLogEntry::decode(entry.command);
             if(!configuration)throw std::runtime_error("invalid committed Raft configuration entry");
+            if (configurations_->initialized()) {
+                const auto current = configurations_->configuration();
+                const bool same = current.phase()==configuration->phase() &&
+                    current.old_members()==configuration->old_members() &&
+                    current.new_members()==configuration->new_members();
+                bool valid_transition = same;
+                if (current.phase()==RaftConfiguration::Phase::Stable) {
+                    if (configuration->phase()==RaftConfiguration::Phase::Joint)
+                        valid_transition = valid_transition ||
+                            current.old_members()==configuration->old_members();
+                } else if (configuration->phase()==RaftConfiguration::Phase::Stable) {
+                    valid_transition = valid_transition ||
+                        current.new_members()==configuration->old_members();
+                }
+                if (!valid_transition)
+                    throw std::runtime_error("committed Raft configuration violates joint-consensus transition order");
+            }
             configurations_->persist(*configuration);
         } else {
             apply_command(entry.command);

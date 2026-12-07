@@ -137,6 +137,10 @@ RaftConfiguration RaftConfigurationStore::configuration() const {
     if(!configuration_)throw std::runtime_error("Raft configuration has not been initialized");
     return *configuration_;
 }
+bool RaftConfigurationStore::initialized() const {
+    std::lock_guard lock(mutex_);
+    return configuration_.has_value();
+}
 void RaftConfigurationStore::persist(const RaftConfiguration& config) {
     const auto bytes=encode_configuration(config);
     std::lock_guard lock(mutex_);

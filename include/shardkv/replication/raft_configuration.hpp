@@ -49,6 +49,7 @@ public:
     RaftConfigurationStore& operator=(const RaftConfigurationStore&) = delete;
 
     [[nodiscard]] RaftConfiguration configuration() const;
+    [[nodiscard]] bool initialized() const;
     void persist(const RaftConfiguration& configuration);
 
 private:
