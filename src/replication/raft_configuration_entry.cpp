@@ -37,7 +37,7 @@ std::string RaftConfigurationLogEntry::encode(const RaftConfiguration& config) {
     };
     append(config.old_members());append(config.new_members());
     put32(bytes,crc32(bytes.data(),bytes.size()));
-    if(bytes.size()>max_bytes)throw std::length_error("Raft configuration log entry exceeds 2 MiB");
+    if(bytes.size()>max_bytes)throw std::length_error("Raft configuration log entry exceeds 1 MiB");
     return {reinterpret_cast<const char*>(bytes.data()),bytes.size()};
 }
 std::optional<RaftConfiguration> RaftConfigurationLogEntry::decode(std::string_view command) {
@@ -58,8 +58,8 @@ std::optional<RaftConfiguration> RaftConfigurationLogEntry::decode(std::string_v
     const auto read_members=[&](std::uint32_t count){
         std::vector<std::string> members;members.reserve(count);
         for(std::uint32_t i=0;i<count;++i){
-            const auto length=get32(command,offset);
-            if(length==0||length>1024||length>command.size()-4-offset)
+            const auto length=get32(payload,offset);
+            if(length==0||length>1024||length>payload.size()-offset)
                 throw std::runtime_error("invalid Raft configuration log member length");
             members.emplace_back(payload.substr(offset,length));offset+=length;
         }
