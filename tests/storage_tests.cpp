@@ -294,6 +294,46 @@ void test_raft_configuration_durability(const std::filesystem::path& root) {
     catch(const std::runtime_error&) { corruption_rejected=true; }
     require(corruption_rejected,"corrupt durable Raft configuration must be rejected");
 }
+void test_snapshot_restores_voter_configuration(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto source=root/"snapshot-config-source";
+    const auto destination=root/"snapshot-config-destination";
+    std::filesystem::create_directories(source);
+    std::filesystem::create_directories(destination);
+    RaftSnapshot snapshot;
+    {
+        shardkv::Engine engine(source/"engine");
+        RaftCommitIndexStore applied(source/"applied.bin");
+        RaftConfigurationStore configurations(source/"configuration.bin");
+        RaftLog log(source/"raft.log");
+        RaftStateMachine machine(engine,applied,configurations);
+        RaftConfiguration stable({"a","b","c"});
+        configurations.persist(stable);
+        auto joint=stable;
+        joint.begin_joint({"a","c","d"});
+        log.replace_suffix(1,{{1,RaftConfigurationLogEntry::encode(joint)},
+                              {1,"SET snapshot-key snapshot-value"}});
+        require(machine.apply_committed(log,2)==2,
+                "source node must apply voter transition before snapshotting");
+        RaftSnapshotStore store(source/"snapshot.bin");
+        snapshot=machine.create_snapshot(log,store);
+    }
+    {
+        shardkv::Engine engine(destination/"engine");
+        RaftCommitIndexStore applied(destination/"applied.bin");
+        RaftConfigurationStore configurations(destination/"configuration.bin");
+        RaftSnapshotStore snapshots(destination/"snapshot.bin");
+        snapshots.persist(snapshot);
+        RaftStateMachine recovered(engine,applied,snapshots,configurations);
+        const auto restored=configurations.configuration();
+        require(restored.phase()==RaftConfiguration::Phase::Joint&&
+                restored.members()==std::set<std::string>({"a","b","c","d"}),
+                "snapshot installation must restore the committed joint voter configuration");
+        require(engine.get("snapshot-key")==std::optional<std::string>("snapshot-value")&&
+                recovered.last_applied()==2,
+                "snapshot installation must restore keyspace and applied index with membership");
+    }
+}
 void test_committed_raft_configuration_log_entry(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     std::filesystem::create_directories(root);
@@ -388,6 +428,7 @@ int main() {
         test_raft_joint_election_quorum(root);
         test_raft_configuration_durability(root/"raft-config-test");
         test_committed_raft_configuration_log_entry(root/"raft-config-entry-test");
+        test_snapshot_restores_voter_configuration(root/"raft-snapshot-config-test");
         test_joint_consensus_commit_quorum(root/"raft-joint-quorum-test");
         test_resumable_snapshot_staging(root/"raft-transfer-test");
         {
