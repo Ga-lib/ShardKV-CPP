@@ -115,7 +115,7 @@ int main() {
                 require(!response.success,
                         "AppendEntries must reject a previous-log index beyond local end");
                 response=handler.handle({1,"stale-leader",0,0,{},3});
-                require(!response.success&&response.term==1,
+                require(!response.success&&response.term==2,
                         "AppendEntries must reject stale leader terms");
                 response=handler.handle({3,"leader-b",1,1,{{2,"SET b replacement"}},3});
                 require(response.success&&log.last_index()==2&&log.last_term()==2,
