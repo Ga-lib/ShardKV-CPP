@@ -410,9 +410,14 @@ int main() {
             auto* replacement=survivors[0]->runtime.is_leader()?survivors[0]:survivors[1];
             require(replacement->runtime.propose("SET failover recovered",std::chrono::seconds(4))==2,
                     "replacement leader must commit writes with the surviving majority");
+            const auto failover_apply_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+            while(std::chrono::steady_clock::now()<failover_apply_deadline &&
+                  !(survivors[0]->engine.get("failover")=="recovered"&&
+                    survivors[1]->engine.get("failover")=="recovered"))
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
             require(survivors[0]->engine.get("failover")=="recovered"&&
                     survivors[1]->engine.get("failover")=="recovered",
-                    "post-failover committed write must reach both surviving nodes");
+                    "post-failover committed write must eventually apply on both survivors");
             n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
         }
 
