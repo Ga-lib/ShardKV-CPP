@@ -3,6 +3,9 @@
 ## Covered by tests
 
 - Raft persistent metadata starts at term zero, survives restart, enforces monotonic terms and one vote per term, and rejects truncated or checksum-corrupt state.
+- Raft log entries are checksummed and survive restart; suffix replacement is atomically published.
+- RequestVote rejects stale terms and stale candidate logs, grants at most one vote per term, and persists granted votes.
+- AppendEntries validates previous-log index/term, rejects stale leaders, reconciles conflicting uncommitted suffixes, and protects committed entries.
 
 - Process restart and WAL replay.
 - Exclusive advisory lock prevents two Engine instances from opening the same data directory concurrently; the lock is released on clean close and automatically by the OS after process exit.
@@ -21,7 +24,9 @@
 
 ## Not guaranteed
 
-- The Raft metadata file is only persistent protocol state. There is still no RequestVote/AppendEntries protocol, quorum commit, consensus, leader election, distributed fencing token, or split-brain prevention. The directory lock protects only one local data directory; it is not a distributed leader lock.
+- Raft RequestVote and AppendEntries currently exist as in-process handlers only. They are not transported between nodes or integrated with the production write path.
+- Commit index is currently in-memory in the AppendEntries handler; durable commit-index recovery and applying committed log entries to the Engine are not implemented.
+- There is no election timer/campaign loop, quorum-based leader promotion, leader lease, distributed fencing token, or split-brain prevention. The directory lock protects only one local data directory; it is not a distributed leader lock.
 - No automatic failover or promotion of a follower.
 - No online rebalancing or dual-write handoff during membership changes.
 - No distributed transactions, multi-key atomicity, or cross-shard ordering.

@@ -14,7 +14,7 @@ The gateway and each server must use matching node IDs and virtual-node counts. 
 
 ## Raft metadata groundwork
 
-`RaftMetadataStore` durably records `currentTerm` and `votedFor` in a checksummed, atomically replaced file. It fsyncs the temporary file before rename and fsyncs the parent directory after publication. Terms cannot move backwards, and a persisted vote cannot be changed or cleared within the same term. This is only the persistent-state portion of Raft; no election or quorum protocol is wired into the running nodes yet.
+`RaftMetadataStore` durably records `currentTerm` and `votedFor` in a checksummed, atomically replaced file. It fsyncs the temporary file before rename and fsyncs the parent directory after publication. Terms cannot move backwards, and a persisted vote cannot be changed or cleared within the same term. The protocol groundwork now also includes a durable, checksummed `RaftLog` and unit-level `RequestVoteHandler` / `AppendEntriesHandler` implementations. RequestVote enforces term, vote-once, and candidate-log freshness rules. AppendEntries checks the previous index/term, reconciles conflicting uncommitted suffixes, refuses to overwrite committed entries, and advances an in-memory follower commit index up to `min(leaderCommit, lastLogIndex)`. These components are not yet exposed over the network or connected to the existing client write path. Commit-index persistence, applying committed commands to the Engine, leader election timers, quorum tracking, and failover are still missing.
 
 ## Write path
 
