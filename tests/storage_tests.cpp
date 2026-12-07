@@ -3,6 +3,7 @@
 #include "shardkv/replication/raft_metadata.hpp"
 #include "shardkv/replication/request_vote.hpp"
 #include "shardkv/replication/raft_node.hpp"
+#include "shardkv/replication/raft_runtime.hpp"
 #include "shardkv/replication/raft_election_timer.hpp"
 #include "shardkv/replication/raft_replication_progress.hpp"
 #include "shardkv/replication/raft_log.hpp"
@@ -82,6 +83,30 @@ std::uint16_t unused_port() {
     if(::getsockname(fd,reinterpret_cast<sockaddr*>(&addr),&size)<0){::close(fd);throw std::runtime_error("getsockname failed");}
     const auto port=ntohs(addr.sin_port); ::close(fd); return port;
 }
+struct TestRaftRuntimeNode {
+    shardkv::Engine engine;
+    shardkv::replication::RaftMetadataStore metadata;
+    shardkv::replication::RaftLog log;
+    shardkv::replication::RaftCommitIndexStore commit;
+    shardkv::replication::RaftCommitIndexStore applied;
+    shardkv::replication::RaftStateMachine machine;
+    shardkv::replication::AppendEntriesHandler append;
+    shardkv::replication::RaftNode node;
+    shardkv::replication::RaftReplicationProgress progress;
+    shardkv::replication::RaftClusterRuntime runtime;
+    TestRaftRuntimeNode(const std::filesystem::path& dir, std::string id,
+                        std::vector<std::string> peer_ids,
+                        std::vector<shardkv::replication::RaftPeerConfig> peers,
+                        std::uint16_t port)
+        : engine(dir / "engine"), metadata(dir / "metadata.bin"), log(dir / "raft.log"),
+          commit(dir / "commit.bin"), applied(dir / "applied.bin"),
+          machine(engine, applied), append(metadata, log, commit, machine),
+          node(id, peer_ids, metadata, log, append),
+          progress(id, peer_ids, log, commit),
+          runtime(std::move(id), std::move(peers), port, node, log, progress, machine,
+                  std::chrono::milliseconds(120), std::chrono::milliseconds(240),
+                  std::chrono::milliseconds(25)) {}
+};
 }
 
 int main() {
@@ -337,6 +362,52 @@ int main() {
             require(progress.advance_commit()==3,
                     "additional follower acknowledgement must not roll back a durable commit");
             require(commit.value()==3,"leader commit index must be durable");
+        }
+
+        {
+            using namespace shardkv::replication;
+            const auto p1=unused_port(),p2=unused_port(),p3=unused_port();
+            const auto endpoint=[](std::uint16_t p){return RaftEndpoint{"127.0.0.1",p};};
+            TestRaftRuntimeNode n1(root/"cluster-n1","n1",{"n2","n3"},
+                {{"n2",endpoint(p2)},{"n3",endpoint(p3)}},p1);
+            TestRaftRuntimeNode n2(root/"cluster-n2","n2",{"n1","n3"},
+                {{"n1",endpoint(p1)},{"n3",endpoint(p3)}},p2);
+            TestRaftRuntimeNode n3(root/"cluster-n3","n3",{"n1","n2"},
+                {{"n1",endpoint(p1)},{"n2",endpoint(p2)}},p3);
+            n1.runtime.start();n2.runtime.start();n3.runtime.start();
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            while(std::chrono::steady_clock::now()<deadline &&
+                  static_cast<int>(n1.runtime.is_leader())+
+                  static_cast<int>(n2.runtime.is_leader())+
+                  static_cast<int>(n3.runtime.is_leader())!=1)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            require(static_cast<int>(n1.runtime.is_leader())+
+                    static_cast<int>(n2.runtime.is_leader())+
+                    static_cast<int>(n3.runtime.is_leader())==1,
+                    "three-node cluster must elect exactly one leader");
+            TestRaftRuntimeNode* leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
+            require(leader->runtime.propose("SET cluster replicated",std::chrono::seconds(4))==1,
+                    "leader proposal must return after durable quorum commit");
+            require(n1.engine.get("cluster")=="replicated"&&
+                    n2.engine.get("cluster")=="replicated"&&
+                    n3.engine.get("cluster")=="replicated",
+                    "committed Raft write must be applied on all three nodes");
+            leader->runtime.stop();
+            TestRaftRuntimeNode* survivors[2];std::size_t count=0;
+            for(auto* candidate:{&n1,&n2,&n3})if(candidate!=leader)survivors[count++]=candidate;
+            const auto failover_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(6);
+            while(std::chrono::steady_clock::now()<failover_deadline &&
+                  !(survivors[0]->runtime.is_leader()||survivors[1]->runtime.is_leader()))
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            require(survivors[0]->runtime.is_leader()!=survivors[1]->runtime.is_leader(),
+                    "remaining majority must elect exactly one replacement leader");
+            auto* replacement=survivors[0]->runtime.is_leader()?survivors[0]:survivors[1];
+            require(replacement->runtime.propose("SET failover recovered",std::chrono::seconds(4))==2,
+                    "replacement leader must commit writes with the surviving majority");
+            require(survivors[0]->engine.get("failover")=="recovered"&&
+                    survivors[1]->engine.get("failover")=="recovered",
+                    "post-failover committed write must reach both surviving nodes");
+            n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
         }
 
         {

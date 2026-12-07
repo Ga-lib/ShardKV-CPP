@@ -23,8 +23,6 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
            p.endpoint.host.empty()||p.endpoint.port==0)
             throw std::invalid_argument("invalid or duplicate Raft peer configuration");
     }
-    if(ids.size()+1!=node_.quorum_size()*2-1 && ids.size()+1==0)
-        throw std::logic_error("invalid Raft membership");
 }
 RaftClusterRuntime::~RaftClusterRuntime(){stop();}
 void RaftClusterRuntime::start(){
