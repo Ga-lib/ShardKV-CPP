@@ -114,6 +114,38 @@ std::uint64_t RaftClusterRuntime::current_term()const{return node_.current_term(
 std::uint64_t RaftClusterRuntime::commit_index()const{return progress_.commit_index();}
 std::uint64_t RaftClusterRuntime::last_applied()const{return state_machine_.last_applied();}
 std::uint16_t RaftClusterRuntime::listen_port()const noexcept{return rpc_server_->port();}
+std::size_t RaftClusterRuntime::peer_count()const{
+    std::lock_guard lock(peers_mutex_);
+    return peers_.size();
+}
+void RaftClusterRuntime::apply_committed_configuration(
+    const RaftConfiguration& configuration,std::vector<RaftPeerConfig> peers){
+    std::unordered_map<std::string,RaftEndpoint> endpoints;
+    for(const auto& peer:peers){
+        if(peer.id.empty()||peer.id==node_id_||peer.endpoint.host.empty()||peer.endpoint.port==0||
+           !endpoints.emplace(peer.id,peer.endpoint).second)
+            throw std::invalid_argument("invalid or duplicate reconfigured Raft peer endpoint");
+    }
+    auto expected=configuration.members();
+    expected.erase(node_id_);
+    if(endpoints.size()!=expected.size())
+        throw std::invalid_argument("reconfigured endpoints must cover every remote voter exactly once");
+    for(const auto& id:expected)
+        if(!endpoints.contains(id))
+            throw std::invalid_argument("reconfigured endpoints omit a configured voter");
+    std::lock_guard replication_lock(replication_mutex_);
+    {
+        std::lock_guard state_lock(mutex_);
+        if(stopping_)throw std::runtime_error("cannot reconfigure a stopping Raft runtime");
+    }
+    node_.set_configuration(configuration);
+    progress_.set_configuration(configuration);
+    {
+        std::lock_guard peers_lock(peers_mutex_);
+        peers_=std::move(peers);
+    }
+    wake_.notify_all();
+}
 void RaftClusterRuntime::apply_committed(){
     const auto committed=progress_.commit_index();
     if(committed>state_machine_.last_applied())(void)state_machine_.apply_committed(log_,committed);
@@ -206,7 +238,9 @@ void RaftClusterRuntime::campaign(){
     election_timer_.reset();
     if(node_.role()==RaftRole::Leader){activate_leadership(term);return;}
     const RequestVoteRequest request{term,node_id_,log_.last_index(),log_.last_term()};
-    for(const auto&peer:peers_){
+    std::vector<RaftPeerConfig> peers;
+    {std::lock_guard peers_lock(peers_mutex_);peers=peers_;}
+    for(const auto&peer:peers){
         try{
             const auto response=send_request_vote(peer.endpoint,request);
             node_.record_vote_response(peer.id,response);
@@ -220,7 +254,9 @@ std::size_t RaftClusterRuntime::replicate_round(){
     reap_snapshot_transfers();
     std::size_t acknowledgements=1;
     const auto term=node_.current_term();
-    for(const auto&peer:peers_){
+    std::vector<RaftPeerConfig> peers;
+    {std::lock_guard peers_lock(peers_mutex_);peers=peers_;}
+    for(const auto&peer:peers){
         if(node_.role()!=RaftRole::Leader||node_.current_term()!=term)return acknowledgements;
         auto next=progress_.next_index(peer.id);
         const auto last=log_.last_index();

@@ -219,6 +219,25 @@ void test_raft_joint_election_quorum(const std::filesystem::path& root) {
             "removed voters must not receive votes after final configuration");
 }
 
+void test_raft_runtime_endpoint_reconfiguration(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto p1=unused_port(),p2=unused_port(),p3=unused_port();
+    const auto endpoint=[](std::uint16_t p){return RaftEndpoint{"127.0.0.1",p};};
+    TestRaftRuntimeNode node(root/"raft-reconfigure","a",{"b","c"},
+        {{"b",endpoint(p2)},{"c",endpoint(p3)}},p1);
+    RaftConfiguration joint({"a","b","c"});
+    joint.begin_joint({"a","c","d"});
+    node.runtime.apply_committed_configuration(joint,{{"b",endpoint(p2)},{"c",endpoint(p3)},{"d",endpoint(unused_port())}});
+    require(node.runtime.peer_count()==3&&node.node.is_configured_peer("d"),
+            "runtime must install endpoints for the complete joint voter union");
+    require(!node.node.is_configured_peer("e"),
+            "runtime must not retain endpoints outside the active voter union");
+    RaftConfiguration finalized({"a","c","d"});
+    node.runtime.apply_committed_configuration(finalized,{{"c",endpoint(p3)},{"d",endpoint(unused_port())}});
+    require(node.runtime.peer_count()==2&&!node.node.is_configured_peer("b")&&node.node.is_configured_peer("d"),
+            "runtime must drop removed voter endpoints after finalization");
+}
+
 void test_raft_configuration_durability(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto path=root/"raft-configuration.bin";

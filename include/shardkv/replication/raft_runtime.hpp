@@ -48,6 +48,10 @@ public:
     [[nodiscard]] std::uint64_t commit_index() const;
     [[nodiscard]] std::uint64_t last_applied() const;
     [[nodiscard]] std::uint16_t listen_port() const noexcept;
+    // Replace voter endpoints after the matching configuration is committed.
+    void apply_committed_configuration(const RaftConfiguration& configuration,
+                                      std::vector<RaftPeerConfig> peers);
+    [[nodiscard]] std::size_t peer_count() const;
 private:
     void run();
     void campaign();
@@ -83,6 +87,7 @@ private:
     std::condition_variable wake_;
     std::mutex proposal_mutex_;
     std::mutex replication_mutex_;
+    mutable std::mutex peers_mutex_;
     std::mutex snapshot_workers_mutex_;
     std::unordered_map<std::string,std::shared_ptr<SnapshotTransferTask>> snapshot_workers_;
     std::atomic<std::uint64_t> leadership_barrier_index_{0};
