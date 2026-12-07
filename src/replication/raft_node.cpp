@@ -106,6 +106,20 @@ AppendEntriesResponse RaftNode::handle_append_entries(const AppendEntriesRequest
     return response;
 }
 
+InstallSnapshotResponse RaftNode::handle_install_snapshot(const InstallSnapshotRequest& request,
+                                                          RaftSnapshotStore& snapshots) {
+    std::lock_guard lock(mutex_);
+    if(!peers_.contains(request.leader_id))
+        throw std::invalid_argument("InstallSnapshot leader is outside configured membership");
+    const auto current=metadata_.state().current_term;
+    if(request.term<current)return {current,false,request.snapshot.last_included_index};
+    if(request.term>current)metadata_.persist(request.term,std::nullopt);
+    const auto response=append_entries_.install_snapshot(request,snapshots);
+    role_=RaftRole::Follower;election_term_=response.term;votes_.clear();leader_id_=request.leader_id;
+    activity_generation_.fetch_add(1);
+    return response;
+}
+
 RaftRole RaftNode::role() const { std::lock_guard lock(mutex_); return role_; }
 std::uint64_t RaftNode::current_term() const {
     std::lock_guard lock(mutex_);
