@@ -15,7 +15,7 @@ A compact C++20 learning project exploring storage-engine and distributed-system
 - Fixed-size TCP worker pools with bounded pending queues, receive timeouts, and SIGINT/SIGTERM shutdown handling.
 - Integration checks that storage, gateway, and replica processes exit cleanly after SIGTERM.
 - Concurrent mixed-workload benchmark with throughput and p50/p95/p99 latency output.
-- Durable, checksummed Raft snapshots with state-machine export/restore, SKL2 log compaction, bounded InstallSnapshot RPC, durable resumable snapshot staging primitives, follower recovery, and automatic leader-side snapshot scheduling (default threshold: 4,096 retained entries).
+- Durable, checksummed Raft snapshots with state-machine export/restore, SKL2 log compaction, and automatic leader-side snapshot scheduling (default threshold: 4,096 retained entries). Lagging followers receive snapshots through bounded 1 MiB chunks over Begin/Chunk/Finish RPCs; each acknowledged offset is fsynced and resumes after receiver restart, with whole-snapshot CRC verification before installation. Snapshot state is capped at 256 MiB.
 - A fixed-membership Raft runtime with randomized elections, bounded RequestVote/AppendEntries TCP RPCs, heartbeats, log catch-up, quorum commit, and a quorum-gated client write path.
 - Automated tests for local persistence, replica replay, TCP replication, Raft elections, three-node quorum writes, leader failover, gateway routing, and offline migration.
 
