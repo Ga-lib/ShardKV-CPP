@@ -1,5 +1,6 @@
 #include "shardkv/replication/raft_commit_index.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <fstream>
@@ -9,6 +10,7 @@
 #include <vector>
 #include <fcntl.h>
 #include <unistd.h>
+#include <utility>
 
 namespace shardkv::replication {
 namespace {
