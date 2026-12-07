@@ -225,6 +225,26 @@ int main() {
 
         {
             using namespace shardkv::replication;
+            const auto install_root=root/"raft-install-receiver";
+            shardkv::Engine recovered_engine(install_root/"engine");
+            RaftMetadataStore recovered_metadata(install_root/"metadata.bin");
+            RaftLog recovered_log(install_root/"raft.log");
+            RaftCommitIndexStore recovered_commit(install_root/"commit.bin");
+            RaftCommitIndexStore recovered_applied(install_root/"applied.bin");
+            RaftSnapshotStore recovered_snapshots(install_root/"snapshot.bin");
+            RaftStateMachine recovered_machine(recovered_engine,recovered_applied,recovered_snapshots);
+            AppendEntriesHandler recovered_append(recovered_metadata,recovered_log,recovered_commit,recovered_machine);
+            require(recovered_engine.get("alpha")=="value"&&!recovered_engine.get("stale"),
+                    "installed snapshot keyspace must survive follower restart");
+            require(recovered_log.base_index()==2&&recovered_log.base_term()==2&&
+                    recovered_log.last_index()==3&&recovered_commit.value()==2&&recovered_applied.value()==2,
+                    "snapshot boundary, commit index, and applied index must recover consistently");
+            require(recovered_log.entries_from(3).front().command=="SET suffix retained",
+                    "follower restart must retain the log suffix after the installed snapshot");
+        }
+
+        {
+            using namespace shardkv::replication;
             const auto compact_path=root/"raft-compact"/"raft.log";
             {
                 RaftLog log(compact_path);
