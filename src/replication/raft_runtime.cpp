@@ -1,11 +1,23 @@
 #include "shardkv/replication/raft_runtime.hpp"
 #include <algorithm>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
 #include <utility>
 
 namespace shardkv::replication {
+namespace {
+std::uint32_t snapshot_crc32(const std::vector<std::uint8_t>& bytes) {
+    std::uint32_t crc=0xffffffffU;
+    for(const auto byte:bytes){crc^=byte;for(int i=0;i<8;++i)crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));}
+    return ~crc;
+}
+std::string snapshot_transfer_id(std::uint64_t term,const RaftSnapshot& snapshot,std::uint32_t checksum) {
+    std::ostringstream out;out<<"raft-"<<term<<"-"<<snapshot.last_included_index<<"-"<<std::hex<<checksum;return out.str();
+}
+}
 RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig> peers,
                                        std::uint16_t port,RaftNode& node,RaftLog& log,
                                        RaftReplicationProgress& progress,RaftStateMachine& machine,
@@ -13,10 +25,10 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
                                        std::chrono::milliseconds election_min,
                                        std::chrono::milliseconds election_max,
                                        std::chrono::milliseconds heartbeat,
-                                       std::size_t snapshot_threshold)
+                                       std::size_t snapshot_threshold, RaftSnapshotTransferStore* transfers)
     : node_id_(std::move(id)),peers_(std::move(peers)),node_(node),log_(log),
-      progress_(progress),state_machine_(machine),snapshots_(snapshots),snapshot_threshold_(snapshot_threshold),election_timer_(election_min,election_max),
-      heartbeat_(heartbeat),rpc_server_(std::make_unique<RaftRpcServer>(port,node_,snapshots_)) {
+      progress_(progress),state_machine_(machine),snapshots_(snapshots),transfers_(transfers),snapshot_threshold_(snapshot_threshold),election_timer_(election_min,election_max),
+      heartbeat_(heartbeat),rpc_server_(std::make_unique<RaftRpcServer>(port,node_,snapshots_,transfers_)) {
     if(node_id_.empty()||heartbeat_<=std::chrono::milliseconds::zero()||snapshot_threshold_==0)
         throw std::invalid_argument("invalid Raft runtime identity or heartbeat interval");
     std::unordered_set<std::string> ids;
@@ -151,10 +163,34 @@ std::size_t RaftClusterRuntime::replicate_round(){
         if(next<=log_.base_index()) {
             const auto snapshot=snapshots_.load();
             if(!snapshot||snapshot->last_included_index<log_.base_index())continue;
-            const auto installed=send_install_snapshot(peer.endpoint,{term,node_id_,*snapshot});
-            if(installed.term>term){node_.record_vote_response(peer.id,{installed.term,false});return acknowledgements;}
-            if(!installed.success||installed.last_included_index!=snapshot->last_included_index)continue;
-            progress_.record_success(peer.id,installed.last_included_index);
+            if(transfers_) {
+                const auto checksum=snapshot_crc32(snapshot->state);
+                const auto transfer_id=snapshot_transfer_id(term,*snapshot,checksum);
+                SnapshotTransferStatus descriptor{transfer_id,snapshot->last_included_index,
+                    snapshot->last_included_term,static_cast<std::uint64_t>(snapshot->state.size()),0,checksum};
+                const auto begun=send_begin_snapshot(peer.endpoint,term,node_id_,descriptor);
+                if(begun.term>term){node_.record_vote_response(peer.id,{begun.term,false});return acknowledgements;}
+                if(!begun.success||begun.durable_offset>descriptor.total_bytes)continue;
+                std::uint64_t offset=begun.durable_offset;
+                while(offset<descriptor.total_bytes) {
+                    const auto count=std::min<std::uint64_t>(RaftSnapshotTransferStore::max_chunk_bytes,descriptor.total_bytes-offset);
+                    const auto chunk=std::span<const std::uint8_t>(snapshot->state.data()+static_cast<std::ptrdiff_t>(offset),static_cast<std::size_t>(count));
+                    const auto ack=send_snapshot_chunk(peer.endpoint,term,node_id_,transfer_id,offset,chunk);
+                    if(ack.term>term){node_.record_vote_response(peer.id,{ack.term,false});return acknowledgements;}
+                    if(!ack.success||ack.durable_offset!=offset+count)throw std::runtime_error("follower did not durably acknowledge snapshot chunk");
+                    offset=ack.durable_offset;
+                    if(node_.role()!=RaftRole::Leader||node_.current_term()!=term)return acknowledgements;
+                }
+                const auto finished=send_finish_snapshot(peer.endpoint,term,node_id_,transfer_id);
+                if(finished.term>term){node_.record_vote_response(peer.id,{finished.term,false});return acknowledgements;}
+                if(!finished.success||finished.last_included_index!=snapshot->last_included_index)continue;
+                progress_.record_success(peer.id,finished.last_included_index);
+            } else {
+                const auto installed=send_install_snapshot(peer.endpoint,{term,node_id_,*snapshot});
+                if(installed.term>term){node_.record_vote_response(peer.id,{installed.term,false});return acknowledgements;}
+                if(!installed.success||installed.last_included_index!=snapshot->last_included_index)continue;
+                progress_.record_success(peer.id,installed.last_included_index);
+            }
             ++acknowledgements;peer_acknowledged=true;
             next=progress_.next_index(peer.id);
         }

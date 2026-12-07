@@ -2,6 +2,7 @@
 #include "shardkv/replication/raft_election_timer.hpp"
 #include "shardkv/replication/raft_replication_progress.hpp"
 #include "shardkv/replication/raft_rpc.hpp"
+#include "shardkv/replication/raft_snapshot_transfer.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
 #include <chrono>
 #include <atomic>
@@ -29,7 +30,8 @@ public:
                        std::chrono::milliseconds election_min = std::chrono::milliseconds(250),
                        std::chrono::milliseconds election_max = std::chrono::milliseconds(500),
                        std::chrono::milliseconds heartbeat = std::chrono::milliseconds(50),
-                       std::size_t snapshot_threshold = 4096);
+                       std::size_t snapshot_threshold = 4096,
+                       RaftSnapshotTransferStore* transfers = nullptr);
     ~RaftClusterRuntime();
     RaftClusterRuntime(const RaftClusterRuntime&) = delete;
     RaftClusterRuntime& operator=(const RaftClusterRuntime&) = delete;
@@ -60,6 +62,7 @@ private:
     RaftReplicationProgress& progress_;
     RaftStateMachine& state_machine_;
     RaftSnapshotStore& snapshots_;
+    RaftSnapshotTransferStore* transfers_;
     const std::size_t snapshot_threshold_;
     std::mutex snapshot_mutex_;
     RaftElectionTimer election_timer_;

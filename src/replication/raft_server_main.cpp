@@ -6,6 +6,7 @@
 #include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
 #include "shardkv/replication/raft_snapshot.hpp"
+#include "shardkv/replication/raft_snapshot_transfer.hpp"
 #include "shardkv/replication/append_entries.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
@@ -74,6 +75,7 @@ int main(int argc,char**argv){
         shardkv::replication::RaftCommitIndexStore commit(directory/"commit-index.bin");
         shardkv::replication::RaftCommitIndexStore applied(directory/"last-applied.bin");
         shardkv::replication::RaftSnapshotStore snapshots(directory/"raft-snapshot.bin");
+        shardkv::replication::RaftSnapshotTransferStore transfers(directory/"raft-snapshot.bin");
         if (const auto snapshot = snapshots.load()) {
             const auto index=snapshot->last_included_index;
             if(index==log.base_index()&&snapshot->last_included_term!=log.base_term())
@@ -88,7 +90,8 @@ int main(int argc,char**argv){
         shardkv::replication::AppendEntriesHandler append(metadata,log,commit,machine);
         shardkv::replication::RaftNode node(node_id,peer_ids,metadata,log,append);
         shardkv::replication::RaftReplicationProgress progress(node_id,peer_ids,log,commit);
-        shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots);
+        shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots,
+            std::chrono::milliseconds(250),std::chrono::milliseconds(500),std::chrono::milliseconds(50),4096,&transfers);
         shardkv::network::install_shutdown_handlers();runtime.start();
         const int listener=::socket(AF_INET,SOCK_STREAM,0);if(listener<0)throw std::runtime_error("client socket creation failed");
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
