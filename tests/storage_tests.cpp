@@ -3,6 +3,8 @@
 #include "shardkv/replication/raft_metadata.hpp"
 #include "shardkv/replication/request_vote.hpp"
 #include "shardkv/replication/raft_node.hpp"
+#include "shardkv/replication/raft_election_timer.hpp"
+#include "shardkv/replication/raft_replication_progress.hpp"
 #include "shardkv/replication/raft_log.hpp"
 #include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
@@ -307,6 +309,34 @@ int main() {
                         recovered.state().voted_for == std::string("candidate-c"),
                         "granted RequestVote must survive restart");
             }
+        }
+
+        {
+            using namespace shardkv::replication;
+            const auto now=RaftElectionTimer::Clock::time_point{};
+            RaftElectionTimer timer(std::chrono::milliseconds(100),
+                                    std::chrono::milliseconds(200),42);
+            timer.reset(now);
+            require(!timer.expired(now+std::chrono::milliseconds(99)),
+                    "randomized election timer must not expire before its minimum");
+            require(timer.expired(now+std::chrono::milliseconds(200)),
+                    "randomized election timer must expire by its maximum");
+            const auto progress_dir=root/"raft-progress";
+            std::filesystem::create_directories(progress_dir);
+            RaftLog log(progress_dir/"log.bin");
+            RaftCommitIndexStore commit(progress_dir/"commit.bin");
+            log.replace_suffix(1,{{1,"SET x one"},{2,"SET x two"},{2,"SET y three"}});
+            RaftReplicationProgress progress("n1",{"n2","n3"},log,commit);
+            progress.become_leader(2);
+            require(progress.next_index("n2")==4,
+                    "new leader must initialize peer nextIndex after local log end");
+            progress.record_success("n2",3);
+            require(progress.advance_commit()==0,
+                    "one follower acknowledgement must not commit without a majority");
+            progress.record_success("n3",2);
+            require(progress.advance_commit()==3,
+                    "majority replication may commit the highest current-term entry");
+            require(commit.value()==3,"leader commit index must be durable");
         }
 
         {
