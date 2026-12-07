@@ -44,6 +44,8 @@ std::uint64_t RaftNode::begin_election() {
 
 RequestVoteResponse RaftNode::handle_request_vote(const RequestVoteRequest& request) {
     std::lock_guard lock(mutex_);
+    if (!peers_.contains(request.candidate_id))
+        throw std::invalid_argument("RequestVote candidate is outside configured membership");
     const auto before = metadata_.state().current_term;
     const auto response = request_vote_.handle(request, log_.last_index(), log_.last_term());
     if (response.vote_granted) activity_generation_.fetch_add(1);
@@ -85,6 +87,8 @@ void RaftNode::record_vote_response(const std::string& peer_id,
 
 AppendEntriesResponse RaftNode::handle_append_entries(const AppendEntriesRequest& request) {
     std::lock_guard lock(mutex_);
+    if (!peers_.contains(request.leader_id))
+        throw std::invalid_argument("AppendEntries leader is outside configured membership");
     const auto current = metadata_.state().current_term;
     const auto response = append_entries_.handle(request);
     if (request.term >= current && response.term == request.term) {

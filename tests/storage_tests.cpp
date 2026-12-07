@@ -449,6 +449,16 @@ int main() {
             catch (const std::invalid_argument&) { unknown_peer_rejected = true; }
             require(unknown_peer_rejected,
                     "votes from peers outside configured membership must be rejected");
+            bool unknown_candidate_rejected = false;
+            try { (void)node.handle_request_vote({3, "node-x", 0, 0}); }
+            catch (const std::invalid_argument&) { unknown_candidate_rejected = true; }
+            require(unknown_candidate_rejected,
+                    "RequestVote from an unconfigured candidate must be rejected");
+            bool unknown_leader_rejected = false;
+            try { (void)node.handle_append_entries({3, "node-x", 0, 0, {}, 0}); }
+            catch (const std::invalid_argument&) { unknown_leader_rejected = true; }
+            require(unknown_leader_rejected,
+                    "AppendEntries from an unconfigured leader must be rejected");
             node.record_vote_response("node-c", {2, false});
             require(node.role() == RaftRole::Follower && node.current_term() == 2,
                     "a higher-term response must durably step the leader down");

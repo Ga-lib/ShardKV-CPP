@@ -26,6 +26,8 @@ AppendEntriesHandler::AppendEntriesHandler(RaftMetadataStore& metadata, RaftLog&
 
 AppendEntriesResponse AppendEntriesHandler::handle(const AppendEntriesRequest& request) {
     std::lock_guard lock(mutex_);
+    if(request.term==0)
+        throw std::invalid_argument("Raft AppendEntries term must be positive");
     if(request.leader_id.empty()||request.leader_id.size()>1024)
         throw std::invalid_argument("Raft leader ID must contain 1 to 1024 bytes");
     if(request.entries.size()>1024)
