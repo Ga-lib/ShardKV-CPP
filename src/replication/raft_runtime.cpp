@@ -443,7 +443,7 @@ void RaftClusterRuntime::run(){
             const auto generation=node_.activity_generation();
             if(generation!=observed){
                 if (node_id_=="n3" && node_.current_term()<=4)
-                    std::clog << "[raft-debug] n3 activity generation " << observed << " -> " << generation << '\\n';
+                    std::clog << "[raft-debug] n3 activity generation " << observed << " -> " << generation << '\n';
                 observed=generation;election_timer_.reset(now);
             }
             if(node_.role()==RaftRole::Leader){
