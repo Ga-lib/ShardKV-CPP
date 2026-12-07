@@ -1,5 +1,6 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/replication/leader_node.hpp"
+#include "shardkv/network/server_runtime.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <memory>
 #include <netinet/in.h>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -16,9 +18,8 @@
 
 namespace {
 void serve_client(int client, shardkv::Engine* engine,
-                  shardkv::replication::LeaderNode* leader, std::atomic<std::size_t>& active) {
-    struct Guard { std::atomic<std::size_t>& count; ~Guard(){ count.fetch_sub(1); } } guard{active};
-    timeval timeout{60,0};
+                  shardkv::replication::LeaderNode* leader) {
+    timeval timeout{2,0};
     (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::string pending;
     char buffer[4096];
@@ -104,24 +105,37 @@ int main(int argc, char** argv) {
         std::cout << "ShardKV listening on port " << port;
         if (leader) std::cout << " with asynchronous follower replication";
         std::cout << std::endl;
-        std::atomic<std::size_t> active_clients{0};
-        constexpr std::size_t max_clients=256;
-        while (true) {
-            const int client = ::accept(listener, nullptr, nullptr);
-            if (client < 0) {
-                if (errno == EINTR) continue;
-                std::cerr << "accept failed\n";
+        shardkv::network::install_shutdown_handlers();
+        shardkv::network::TcpWorkerPool workers(16,240,[&](int client) {
+            serve_client(client,engine.get(),leader.get());
+        });
+        while(!shardkv::network::shutdown_requested) {
+            pollfd ready{listener,POLLIN,0};
+            const int result=::poll(&ready,1,200);
+            if(result<0) {
+                if(errno==EINTR) continue;
+                const auto failure=errno; ::close(listener);
+                throw std::runtime_error(std::string("server poll failed: ")+std::strerror(failure));
+            }
+            if(result==0) continue;
+            if(!(ready.revents&POLLIN)) {
+                if(ready.revents&(POLLERR|POLLHUP|POLLNVAL)) break;
                 continue;
             }
-            if(active_clients.fetch_add(1)>=max_clients) {
-                active_clients.fetch_sub(1);
-                const std::string busy="ERROR server busy\n";
+            const int client=::accept(listener,nullptr,nullptr);
+            if(client<0) {
+                if(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK) continue;
+                const auto failure=errno; ::close(listener);
+                throw std::runtime_error(std::string("server accept failed: ")+std::strerror(failure));
+            }
+            if(!workers.submit(client)) {
+                const std::string busy="ERROR server busy\\n";
                 (void)::send(client,busy.data(),busy.size(),MSG_NOSIGNAL);
                 ::close(client);
-                continue;
             }
-            std::thread(serve_client, client, engine.get(), leader.get(),std::ref(active_clients)).detach();
         }
+        ::close(listener);
+        workers.stop();
     } catch (const std::exception& ex) {
         std::cerr << "fatal: " << ex.what() << '\n';
         return 1;

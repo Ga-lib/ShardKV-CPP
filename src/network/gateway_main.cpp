@@ -1,5 +1,6 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/routing/partitioner.hpp"
+#include "shardkv/network/server_runtime.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <functional>
 #include <iostream>
 #include <netdb.h>
+#include <poll.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -60,9 +62,8 @@ std::string forward(const Node& node,const std::string& command) {
     throw std::runtime_error("backend unavailable");
 }
 
-void serve(int client,const shardkv::routing::Partitioner& router,std::atomic<std::size_t>& active) {
-    struct Guard { std::atomic<std::size_t>& count; ~Guard(){count.fetch_sub(1);} } guard{active};
-    timeval timeout{60,0};
+void serve(int client,const shardkv::routing::Partitioner& router) {
+    timeval timeout{2,0};
     (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::string pending;char buffer[4096];
     while(true) {
@@ -133,19 +134,36 @@ int main(int argc,char** argv) {
         if(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0||
            ::listen(listener,128)<0){::close(listener);throw std::runtime_error("gateway bind/listen failed");}
         std::cout<<"ShardKV gateway listening on port "<<port<<std::endl;
-        std::atomic<std::size_t> active_clients{0};
-        constexpr std::size_t max_clients=256;
-        while(true) {
-            const int client=::accept(listener,nullptr,nullptr);
-            if(client<0){if(errno==EINTR)continue;continue;}
-            if(active_clients.fetch_add(1)>=max_clients) {
-                active_clients.fetch_sub(1);
-                (void)send_all(client,"ERROR gateway busy\n");
-                ::close(client);
+        shardkv::network::install_shutdown_handlers();
+        shardkv::network::TcpWorkerPool workers(16,240,[&router](int client) {
+            serve(client,router);
+        });
+        while(!shardkv::network::shutdown_requested) {
+            pollfd ready{listener,POLLIN,0};
+            const int result=::poll(&ready,1,200);
+            if(result<0) {
+                if(errno==EINTR) continue;
+                const auto failure=errno; ::close(listener);
+                throw std::runtime_error(std::string("gateway poll failed: ")+std::strerror(failure));
+            }
+            if(result==0) continue;
+            if(!(ready.revents&POLLIN)) {
+                if(ready.revents&(POLLERR|POLLHUP|POLLNVAL)) break;
                 continue;
             }
-            std::thread(serve,client,std::cref(router),std::ref(active_clients)).detach();
+            const int client=::accept(listener,nullptr,nullptr);
+            if(client<0) {
+                if(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK) continue;
+                const auto failure=errno; ::close(listener);
+                throw std::runtime_error(std::string("gateway accept failed: ")+std::strerror(failure));
+            }
+            if(!workers.submit(client)) {
+                (void)send_all(client,"ERROR gateway busy\\n");
+                ::close(client);
+            }
         }
+        ::close(listener);
+        workers.stop();
     } catch(const std::exception& error) {
         std::cerr<<"fatal: "<<error.what()<<'\n';return 1;
     }
