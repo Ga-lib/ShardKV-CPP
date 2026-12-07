@@ -5,7 +5,7 @@
 - Raft persistent metadata starts at term zero, survives restart, enforces monotonic terms and one vote per term, and rejects truncated or checksum-corrupt state.
 - Raft log entries are checksummed and survive restart; suffix replacement is atomically published.
 - RequestVote rejects stale terms and stale candidate logs, grants at most one vote per term, and persists granted votes.
-- AppendEntries validates previous-log index/term, rejects stale leaders, reconciles conflicting uncommitted suffixes, and protects committed entries.
+- AppendEntries validates previous-log index/term, rejects stale leaders, reconciles conflicting uncommitted suffixes, protects committed entries, and can apply its durable committed prefix to the Engine.\n- RaftNode role transitions persist self-votes, require a majority before leader promotion, and step down on higher-term responses.
 
 - Process restart and WAL replay.
 - Exclusive advisory lock prevents two Engine instances from opening the same data directory concurrently; the lock is released on clean close and automatically by the OS after process exit.

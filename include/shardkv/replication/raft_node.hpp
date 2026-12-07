@@ -1,0 +1,65 @@
+#pragma once
+
+#include "shardkv/replication/append_entries.hpp"
+#include "shardkv/replication/request_vote.hpp"
+
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace shardkv::replication {
+
+enum class RaftRole { Follower, Candidate, Leader };
+
+// Deterministic Raft role/election core for a fixed, configured membership.
+// The embedding server is responsible for election timers and RPC transport.
+class RaftNode {
+public:
+    RaftNode(std::string node_id, std::vector<std::string> peers,
+             RaftMetadataStore& metadata, RaftLog& log,
+             AppendEntriesHandler& append_entries);
+
+    // Starts a new election term and durably votes for this node.
+    // A single-node cluster becomes leader immediately.
+    [[nodiscard]] std::uint64_t begin_election();
+
+    // Handles an inbound RequestVote using this node's durable log state.
+    [[nodiscard]] RequestVoteResponse handle_request_vote(
+        const RequestVoteRequest& request);
+
+    // Records one configured peer's election response. Higher terms force
+    // an immediate durable step-down. Duplicate peer responses count once.
+    void record_vote_response(const std::string& peer_id,
+                              const RequestVoteResponse& response);
+
+    // Valid-term AppendEntries establishes the sender as leader and makes
+    // this node a follower, even when log matching requires a retry.
+    [[nodiscard]] AppendEntriesResponse handle_append_entries(
+        const AppendEntriesRequest& request);
+
+    [[nodiscard]] RaftRole role() const;
+    [[nodiscard]] std::uint64_t current_term() const;
+    [[nodiscard]] std::optional<std::string> leader_id() const;
+    [[nodiscard]] std::size_t quorum_size() const;
+
+private:
+    void become_follower(std::uint64_t term,
+                         std::optional<std::string> leader);
+
+    std::string node_id_;
+    std::unordered_set<std::string> peers_;
+    RaftMetadataStore& metadata_;
+    RaftLog& log_;
+    AppendEntriesHandler& append_entries_;
+    RequestVoteHandler request_vote_;
+    mutable std::mutex mutex_;
+    RaftRole role_{RaftRole::Follower};
+    std::uint64_t election_term_{0};
+    std::unordered_set<std::string> votes_;
+    std::optional<std::string> leader_id_;
+};
+
+} // namespace shardkv::replication

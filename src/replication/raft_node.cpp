@@ -1,0 +1,124 @@
+#include "shardkv/replication/raft_node.hpp"
+
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace shardkv::replication {
+
+RaftNode::RaftNode(std::string node_id, std::vector<std::string> peers,
+                   RaftMetadataStore& metadata, RaftLog& log,
+                   AppendEntriesHandler& append_entries)
+    : node_id_(std::move(node_id)), metadata_(metadata), log_(log),
+      append_entries_(append_entries), request_vote_(metadata_) {
+    if (node_id_.empty() || node_id_.size() > 1024)
+        throw std::invalid_argument("Raft node ID must contain 1 to 1024 bytes");
+    for (auto& peer : peers) {
+        if (peer.empty() || peer.size() > 1024 || peer == node_id_)
+            throw std::invalid_argument("invalid Raft peer ID");
+        if (!peers_.insert(std::move(peer)).second)
+            throw std::invalid_argument("duplicate Raft peer ID");
+    }
+}
+
+std::uint64_t RaftNode::begin_election() {
+    std::lock_guard lock(mutex_);
+    const auto current = metadata_.state().current_term;
+    if (current == std::numeric_limits<std::uint64_t>::max())
+        throw std::overflow_error("Raft term counter exhausted");
+    election_term_ = current + 1;
+    // The self-vote is fsynced before this node can count it.
+    metadata_.persist(election_term_, node_id_);
+    role_ = RaftRole::Candidate;
+    leader_id_.reset();
+    votes_.clear();
+    votes_.insert(node_id_);
+    if (votes_.size() >= peers_.size() / 2 + 1 + (peers_.size() % 2 == 0 ? 0 : 0)) {
+        // Cluster size is peers + self; majority is floor(N/2) + 1.
+        const auto quorum = (peers_.size() + 1) / 2 + 1;
+        if (votes_.size() >= quorum) role_ = RaftRole::Leader;
+    }
+    return election_term_;
+}
+
+RequestVoteResponse RaftNode::handle_request_vote(const RequestVoteRequest& request) {
+    std::lock_guard lock(mutex_);
+    const auto before = metadata_.state().current_term;
+    const auto response = request_vote_.handle(request, log_.last_index(), log_.last_term());
+    if (response.term > before) {
+        role_ = RaftRole::Follower;
+        election_term_ = response.term;
+        votes_.clear();
+        leader_id_.reset();
+    }
+    return response;
+}
+
+void RaftNode::record_vote_response(const std::string& peer_id,
+                                    const RequestVoteResponse& response) {
+    std::lock_guard lock(mutex_);
+    if (!peers_.contains(peer_id))
+        throw std::invalid_argument("vote response came from an unconfigured peer");
+    const auto current = metadata_.state().current_term;
+    if (response.term > current) {
+        metadata_.persist(response.term, std::nullopt);
+        role_ = RaftRole::Follower;
+        election_term_ = response.term;
+        votes_.clear();
+        leader_id_.reset();
+        return;
+    }
+    if (role_ != RaftRole::Candidate || response.term != election_term_ ||
+        response.term != current || !response.vote_granted)
+        return;
+
+    votes_.insert(peer_id);
+    const auto quorum = (peers_.size() + 1) / 2 + 1;
+    if (votes_.size() >= quorum) {
+        role_ = RaftRole::Leader;
+        leader_id_ = node_id_;
+    }
+}
+
+AppendEntriesResponse RaftNode::handle_append_entries(const AppendEntriesRequest& request) {
+    std::lock_guard lock(mutex_);
+    const auto current = metadata_.state().current_term;
+    const auto response = append_entries_.handle(request);
+    if (request.term >= current && response.term == request.term) {
+        role_ = RaftRole::Follower;
+        election_term_ = response.term;
+        votes_.clear();
+        leader_id_ = request.leader_id;
+    } else if (response.term > current) {
+        role_ = RaftRole::Follower;
+        election_term_ = response.term;
+        votes_.clear();
+        leader_id_.reset();
+    }
+    return response;
+}
+
+void RaftNode::become_follower(std::uint64_t term,
+                               std::optional<std::string> leader) {
+    const auto current = metadata_.state().current_term;
+    if (term > current) metadata_.persist(term, std::nullopt);
+    role_ = RaftRole::Follower;
+    election_term_ = term;
+    votes_.clear();
+    leader_id_ = std::move(leader);
+}
+
+RaftRole RaftNode::role() const { std::lock_guard lock(mutex_); return role_; }
+std::uint64_t RaftNode::current_term() const {
+    std::lock_guard lock(mutex_);
+    return metadata_.state().current_term;
+}
+std::optional<std::string> RaftNode::leader_id() const {
+    std::lock_guard lock(mutex_);
+    return leader_id_;
+}
+std::size_t RaftNode::quorum_size() const {
+    return (peers_.size() + 1) / 2 + 1;
+}
+
+} // namespace shardkv::replication

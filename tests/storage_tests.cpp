@@ -1,7 +1,7 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/replication/outbox.hpp"
 #include "shardkv/replication/raft_metadata.hpp"
-#include "shardkv/replication/request_vote.hpp"
+#include "shardkv/replication/request_vote.hpp"\n#include "shardkv/replication/raft_node.hpp"
 #include "shardkv/replication/raft_log.hpp"
 #include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
@@ -306,6 +306,50 @@ int main() {
                         recovered.state().voted_for == std::string("candidate-c"),
                         "granted RequestVote must survive restart");
             }
+        }
+
+        {
+            using namespace shardkv::replication;
+            const auto node_dir = root / "raft-node-election";
+            std::filesystem::create_directories(node_dir);
+            RaftMetadataStore metadata(node_dir / "metadata.bin");
+            RaftLog log(node_dir / "log.bin");
+            RaftCommitIndexStore commit(node_dir / "commit.bin");
+            AppendEntriesHandler append(metadata, log, commit);
+            RaftNode node("node-a", {"node-b", "node-c"}, metadata, log, append);
+            require(node.role() == RaftRole::Follower && node.quorum_size() == 2,
+                    "new Raft node must start as follower with majority quorum");
+            const auto term = node.begin_election();
+            require(term == 1 && node.role() == RaftRole::Candidate &&
+                    metadata.state().voted_for == std::string("node-a"),
+                    "starting an election must durably self-vote in a new term");
+            node.record_vote_response("node-b", {1, true});
+            require(node.role() == RaftRole::Leader && node.leader_id() == std::string("node-a"),
+                    "candidate must become leader after receiving a majority");
+            node.record_vote_response("node-b", {1, true});
+            require(node.role() == RaftRole::Leader,
+                    "duplicate vote responses must not change the election result");
+            bool unknown_peer_rejected = false;
+            try { node.record_vote_response("node-x", {1, true}); }
+            catch (const std::invalid_argument&) { unknown_peer_rejected = true; }
+            require(unknown_peer_rejected,
+                    "votes from peers outside configured membership must be rejected");
+            node.record_vote_response("node-c", {2, false});
+            require(node.role() == RaftRole::Follower && node.current_term() == 2,
+                    "a higher-term response must durably step the leader down");
+            require(!metadata.state().voted_for,
+                    "stepping down in a higher term must clear the previous vote");
+
+            const auto single_dir = root / "raft-node-single";
+            std::filesystem::create_directories(single_dir);
+            RaftMetadataStore single_metadata(single_dir / "metadata.bin");
+            RaftLog single_log(single_dir / "log.bin");
+            RaftCommitIndexStore single_commit(single_dir / "commit.bin");
+            AppendEntriesHandler single_append(single_metadata, single_log, single_commit);
+            RaftNode single("solo", {}, single_metadata, single_log, single_append);
+            (void)single.begin_election();
+            require(single.role() == RaftRole::Leader,
+                    "single-node cluster must reach quorum with its durable self-vote");
         }
 
         {
