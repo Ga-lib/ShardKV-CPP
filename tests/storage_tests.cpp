@@ -172,6 +172,10 @@ void test_joint_consensus_commit_quorum(const std::filesystem::path& root) {
     RaftConfiguration joint({"a","b","c"});
     joint.begin_joint({"b","c","d"});
     progress.set_configuration(joint);
+    require(progress.has_quorum({"a","c"}),
+            "linearizable-read quorum must accept overlapping old/new majorities");
+    require(!progress.has_quorum({"a","b","c"}),
+            "linearizable-read quorum must reject an old-only majority");
 
     progress.record_success("b",1);
     progress.record_success("c",0);
