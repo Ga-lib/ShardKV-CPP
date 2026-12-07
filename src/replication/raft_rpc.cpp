@@ -88,21 +88,23 @@ int connect_endpoint(const RaftEndpoint&e,int timeout_seconds){
   int connected=::connect(fd,a->ai_addr,a->ai_addrlen)==0;
   if(!connected&&errno==EINPROGRESS){
    pollfd ready{fd,POLLOUT,0};
-   const int wait=::poll(&ready,1,750);
+   const int wait=::poll(&ready,1,150);
    if(wait>0&&(ready.revents&POLLOUT)){
     int socket_error=0;socklen_t error_size=sizeof(socket_error);
     if(::getsockopt(fd,SOL_SOCKET,SO_ERROR,&socket_error,&error_size)==0&&socket_error==0)connected=true;
    }
   }
   if(connected&&::fcntl(fd,F_SETFL,original_flags)==0){
-   timeval tv{timeout_seconds,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+   const auto whole_seconds=static_cast<time_t>(timeout_seconds);
+   const auto microseconds=static_cast<suseconds_t>((timeout_seconds-static_cast<double>(whole_seconds))*1000000.0);
+   timeval tv{whole_seconds,microseconds};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
    return fd;
   }
   ::close(fd);
  }
  throw std::runtime_error("Raft RPC peer unavailable");
 }
-std::vector<std::uint8_t> call(const RaftEndpoint&e,const std::vector<std::uint8_t>&body,int timeout_seconds=1){
+std::vector<std::uint8_t> call(const RaftEndpoint&e,const std::vector<std::uint8_t>&body,double timeout_seconds=1.0){
  int fd=connect_endpoint(e,timeout_seconds);auto frame=envelope("SKR1",body);
  const bool sent=write_all(fd,frame.data(),frame.size());std::vector<std::uint8_t>response;
  const bool got=sent&&recv_frame(fd,"SKS1",response);::close(fd);
@@ -152,13 +154,13 @@ void serve_one(int fd,RaftNode&node,RaftSnapshotStore&snapshots,RaftSnapshotTran
 }
 }
 RequestVoteResponse send_request_vote(const RaftEndpoint&e,const RequestVoteRequest&q){
- auto b=call(e,encode_vote(q));Reader r{b};if(r.byte()!=0x81)throw std::runtime_error("unexpected Raft vote response");RequestVoteResponse x; x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid vote response boolean");x.vote_granted=v!=0;r.finish();return x;
+ auto b=call(e,encode_vote(q),0.25);Reader r{b};if(r.byte()!=0x81)throw std::runtime_error("unexpected Raft vote response");RequestVoteResponse x; x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid vote response boolean");x.vote_granted=v!=0;r.finish();return x;
 }
 AppendEntriesResponse send_append_entries(const RaftEndpoint&e,const AppendEntriesRequest&q){
- auto b=call(e,encode_append(q));Reader r{b};if(r.byte()!=0x82)throw std::runtime_error("unexpected Raft append response");AppendEntriesResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid append response boolean");x.success=v!=0;x.match_index=r.u64();r.finish();return x;
+ auto b=call(e,encode_append(q),0.25);Reader r{b};if(r.byte()!=0x82)throw std::runtime_error("unexpected Raft append response");AppendEntriesResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid append response boolean");x.success=v!=0;x.match_index=r.u64();r.finish();return x;
 }
 InstallSnapshotResponse send_install_snapshot(const RaftEndpoint&e,const InstallSnapshotRequest&q){
- auto b=call(e,encode_install_snapshot(q),60);Reader r{b};if(r.byte()!=0x83)throw std::runtime_error("unexpected InstallSnapshot response");
+ auto b=call(e,encode_install_snapshot(q),60.0);Reader r{b};if(r.byte()!=0x83)throw std::runtime_error("unexpected InstallSnapshot response");
  InstallSnapshotResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid InstallSnapshot response boolean");
  x.success=v!=0;x.last_included_index=r.u64();r.finish();return x;
 }
