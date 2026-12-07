@@ -379,6 +379,9 @@ int main() {
                     "outbox sequence and acknowledgement should survive restart");
             require(recovered.pending_count()==0,"recovered outbox should have no pending records");
         }
+        const auto valid_ack_source = root / "valid-outbox.ack";
+        std::filesystem::copy_file(outbox_path.string() + ".ack", valid_ack_source,
+                                   std::filesystem::copy_options::overwrite_existing);
         {
             std::ofstream corrupt_ack(outbox_path.string()+".ack",std::ios::binary|std::ios::app);
             corrupt_ack.put('x');
@@ -395,7 +398,7 @@ int main() {
             std::filesystem::copy_file(outbox_path, bad_log,
                                        std::filesystem::copy_options::overwrite_existing);
             const auto bad_ack = std::filesystem::path(bad_log.string() + ".ack");
-            std::filesystem::copy_file(outbox_path.string() + ".ack", bad_ack,
+            std::filesystem::copy_file(valid_ack_source, bad_ack,
                                        std::filesystem::copy_options::overwrite_existing);
             corrupt(bad_ack);
             bool rejected = false;
