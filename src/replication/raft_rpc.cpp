@@ -94,7 +94,7 @@ void serve_one(int fd,RaftNode&node){
 }
 }
 RequestVoteResponse send_request_vote(const RaftEndpoint&e,const RequestVoteRequest&q){
- auto b=call(e,encode_vote(q));Reader r{b};if(r.byte()!=0x81)throw std::runtime_error("unexpected Raft vote response");RequestVoteResponse x{x.term=r.u64(),false};const auto v=r.byte();if(v>1)throw std::runtime_error("invalid vote response boolean");x.vote_granted=v!=0;r.finish();return x;
+ auto b=call(e,encode_vote(q));Reader r{b};if(r.byte()!=0x81)throw std::runtime_error("unexpected Raft vote response");RequestVoteResponse x; x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid vote response boolean");x.vote_granted=v!=0;r.finish();return x;
 }
 AppendEntriesResponse send_append_entries(const RaftEndpoint&e,const AppendEntriesRequest&q){
  auto b=call(e,encode_append(q));Reader r{b};if(r.byte()!=0x82)throw std::runtime_error("unexpected Raft append response");AppendEntriesResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid append response boolean");x.success=v!=0;x.match_index=r.u64();r.finish();return x;

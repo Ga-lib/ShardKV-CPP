@@ -4,6 +4,7 @@
 #include "shardkv/replication/request_vote.hpp"
 
 #include <cstdint>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -44,6 +45,7 @@ public:
     [[nodiscard]] std::uint64_t current_term() const;
     [[nodiscard]] std::optional<std::string> leader_id() const;
     [[nodiscard]] std::size_t quorum_size() const;
+    [[nodiscard]] std::uint64_t activity_generation() const noexcept { return activity_generation_.load(); }
 
 private:
     std::string node_id_;
@@ -57,6 +59,7 @@ private:
     std::uint64_t election_term_{0};
     std::unordered_set<std::string> votes_;
     std::optional<std::string> leader_id_;
+    std::atomic<std::uint64_t> activity_generation_{0};
 };
 
 } // namespace shardkv::replication

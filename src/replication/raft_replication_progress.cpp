@@ -50,6 +50,7 @@ std::uint64_t RaftReplicationProgress::match_index(const std::string& peer) cons
 }
 std::uint64_t RaftReplicationProgress::advance_commit() {
     std::lock_guard lock(mutex_);
+    match_[self_id_] = log_.last_index();
     const auto quorum=(match_.size()/2)+1;
     std::vector<std::uint64_t> matched;
     matched.reserve(match_.size());

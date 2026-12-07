@@ -1,0 +1,59 @@
+#pragma once
+#include "shardkv/replication/raft_election_timer.hpp"
+#include "shardkv/replication/raft_replication_progress.hpp"
+#include "shardkv/replication/raft_rpc.hpp"
+#include "shardkv/replication/raft_state_machine.hpp"
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace shardkv::replication {
+struct RaftPeerConfig { std::string id; RaftEndpoint endpoint; };
+
+// Owns the election/heartbeat loop and the RPC listener for one fixed-membership
+// node. propose() returns only after the command is committed by a quorum and
+// applied locally. This is a first operational cluster runtime, not a secure
+// internet-facing service; deployments still need authenticated transport.
+class RaftClusterRuntime {
+public:
+    RaftClusterRuntime(std::string node_id, std::vector<RaftPeerConfig> peers,
+                       std::uint16_t listen_port, RaftNode& node, RaftLog& log,
+                       RaftReplicationProgress& progress, RaftStateMachine& state_machine,
+                       std::chrono::milliseconds election_min = std::chrono::milliseconds(250),
+                       std::chrono::milliseconds election_max = std::chrono::milliseconds(500),
+                       std::chrono::milliseconds heartbeat = std::chrono::milliseconds(50));
+    ~RaftClusterRuntime();
+    RaftClusterRuntime(const RaftClusterRuntime&) = delete;
+    RaftClusterRuntime& operator=(const RaftClusterRuntime&) = delete;
+    void start();
+    void stop() noexcept;
+    [[nodiscard]] std::uint64_t propose(std::string command,
+                                        std::chrono::milliseconds timeout = std::chrono::seconds(5));
+    [[nodiscard]] bool is_leader() const;
+    [[nodiscard]] std::uint16_t listen_port() const noexcept;
+private:
+    void run();
+    void campaign();
+    void replicate_round();
+    void apply_committed();
+
+    std::string node_id_;
+    std::vector<RaftPeerConfig> peers_;
+    RaftNode& node_;
+    RaftLog& log_;
+    RaftReplicationProgress& progress_;
+    RaftStateMachine& state_machine_;
+    RaftElectionTimer election_timer_;
+    std::chrono::milliseconds heartbeat_;
+    std::unique_ptr<RaftRpcServer> rpc_server_;
+    mutable std::mutex mutex_;
+    std::condition_variable wake_;
+    std::mutex proposal_mutex_;
+    bool stopping_{false};
+    bool started_{false};
+    std::thread thread_;
+};
+} // namespace shardkv::replication

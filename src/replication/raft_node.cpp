@@ -46,6 +46,7 @@ RequestVoteResponse RaftNode::handle_request_vote(const RequestVoteRequest& requ
     std::lock_guard lock(mutex_);
     const auto before = metadata_.state().current_term;
     const auto response = request_vote_.handle(request, log_.last_index(), log_.last_term());
+    if (response.vote_granted) activity_generation_.fetch_add(1);
     if (response.term > before) {
         role_ = RaftRole::Follower;
         election_term_ = response.term;
@@ -90,6 +91,7 @@ AppendEntriesResponse RaftNode::handle_append_entries(const AppendEntriesRequest
         election_term_ = response.term;
         votes_.clear();
         leader_id_ = request.leader_id;
+        activity_generation_.fetch_add(1);
     } else if (response.term > current) {
         role_ = RaftRole::Follower;
         election_term_ = response.term;
