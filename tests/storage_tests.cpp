@@ -381,9 +381,56 @@ int main() {
                     "outbox sequence and acknowledgement should survive restart");
             require(recovered.pending_count()==0,"recovered outbox should have no pending records");
         }
+        {
+            shardkv::replication::LeaderOutbox compacted(outbox_path);
+            require(compacted.compact()==2,
+                    "compaction should remove exactly the acknowledged outbox prefix");
+            require(compacted.records().empty() && compacted.last_sequence()==2 &&
+                    compacted.acknowledged_sequence()==2 && compacted.pending_count()==0,
+                    "compaction should retain sequence state while removing acknowledged records");
+            require(compacted.append(shardkv::replication::Operation::Put,"after-compact","three")==3,
+                    "appending after compaction should continue the original sequence");
+        }
+        {
+            shardkv::replication::LeaderOutbox recovered_compacted(outbox_path);
+            require(recovered_compacted.last_sequence()==3 &&
+                    recovered_compacted.acknowledged_sequence()==2 &&
+                    recovered_compacted.pending_count()==1 &&
+                    recovered_compacted.records().size()==1 &&
+                    recovered_compacted.records().front().sequence==3,
+                    "compacted outbox should recover its base and retained sequence suffix");
+        }
         const auto valid_ack_source = root / "valid-outbox.ack";
         std::filesystem::copy_file(outbox_path.string() + ".ack", valid_ack_source,
                                    std::filesystem::copy_options::overwrite_existing);
+        {
+            const auto compacted_log = root / "compacted-stale-ack.wal";
+            std::filesystem::copy_file(outbox_path, compacted_log,
+                                       std::filesystem::copy_options::overwrite_existing);
+            const auto stale_ack = std::filesystem::path(compacted_log.string() + ".ack");
+            std::filesystem::copy_file(valid_ack_source, stale_ack,
+                                       std::filesystem::copy_options::overwrite_existing);
+            // Lower the checkpoint to sequence one and recompute its CRC.
+            std::array<std::uint8_t,8> sequence_bytes{0,0,0,0,0,0,0,1};
+            std::uint32_t crc=0xffffffffU;
+            for(const auto byte:sequence_bytes) {
+                crc^=byte;
+                for(int bit=0;bit<8;++bit)
+                    crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));
+            }
+            crc=~crc;
+            std::fstream checkpoint(stale_ack,std::ios::binary|std::ios::in|std::ios::out);
+            checkpoint.seekp(4);
+            checkpoint.write(reinterpret_cast<const char*>(sequence_bytes.data()),8);
+            for(int shift=24;shift>=0;shift-=8)
+                checkpoint.put(static_cast<char>((crc>>shift)&0xffU));
+            checkpoint.close();
+            bool rejected_stale_ack=false;
+            try { shardkv::replication::LeaderOutbox invalid(compacted_log); }
+            catch(const std::runtime_error&) { rejected_stale_ack=true; }
+            require(rejected_stale_ack,
+                    "compacted outbox recovery must reject an acknowledgement behind its base");
+        }
         {
             std::ofstream corrupt_ack(outbox_path.string()+".ack",std::ios::binary|std::ios::app);
             corrupt_ack.put('x');

@@ -12,6 +12,7 @@
 namespace shardkv::replication {
 namespace {
 constexpr std::array<char, 4> kMagic{'S','K','O','1'};
+constexpr std::array<char, 4> kCompactedMagic{'S','K','O','2'};
 constexpr std::uint32_t kMaxField = 1024U * 1024U;
 void put32(std::ostream& out, std::uint32_t value) {
     for (int shift=24; shift>=0; shift-=8) out.put(static_cast<char>((value >> shift) & 0xffU));
@@ -122,10 +123,74 @@ void LeaderOutbox::persist_ack(std::uint64_t sequence) {
     acknowledged_sequence_=sequence;
 }
 
+std::size_t LeaderOutbox::compact() {
+    std::lock_guard lock(mutex_);
+    if(append_failed_)
+        throw std::runtime_error("leader outbox requires restart after a previous write failure");
+    if(acknowledged_sequence_<=base_sequence_) return 0;
+
+    const auto temp=path_.string()+".compact.tmp";
+    const auto new_base=acknowledged_sequence_;
+    const auto first_retained=std::find_if(records_.begin(),records_.end(),
+        [new_base](const OutboxRecord& record){return record.sequence>new_base;});
+    const auto removed=static_cast<std::size_t>(std::distance(records_.begin(),first_retained));
+    try {
+        {
+            std::ofstream out(temp,std::ios::binary|std::ios::trunc);
+            if(!out) throw std::runtime_error("cannot create compacted outbox");
+            out.write(kCompactedMagic.data(),4);
+            put64(out,new_base);
+            std::array<std::uint8_t,8> base_bytes{};
+            for(int i=0;i<8;++i)
+                base_bytes[i]=static_cast<std::uint8_t>((new_base>>(56-8*i))&0xffU);
+            put32(out,crc32(base_bytes.data(),base_bytes.size()));
+            for(auto it=first_retained;it!=records_.end();++it) {
+                const auto body=body_for(*it);
+                out.write(kMagic.data(),4);
+                put32(out,static_cast<std::uint32_t>(body.size()));
+                out.write(reinterpret_cast<const char*>(body.data()),
+                          static_cast<std::streamsize>(body.size()));
+                put32(out,crc32(body.data(),body.size()));
+            }
+            out.flush();
+            if(!out) throw std::runtime_error("compacted outbox write failed");
+            out.close();
+            if(!out) throw std::runtime_error("compacted outbox close failed");
+        }
+        sync_file(temp);
+        std::error_code ec;
+        std::filesystem::rename(temp,path_,ec);
+        if(ec) throw std::filesystem::filesystem_error("compacted outbox rename failed",temp,path_,ec);
+        sync_directory(path_);
+    } catch(...) {
+        append_failed_=true;
+        throw;
+    }
+    records_.erase(records_.begin(),first_retained);
+    base_sequence_=new_base;
+    return removed;
+}
+
 void LeaderOutbox::recover() {
     if(std::filesystem::exists(path_)) {
         std::ifstream in(path_,std::ios::binary);
         if(!in) throw std::runtime_error("cannot read leader outbox");
+        std::array<char,4> file_magic{};
+        in.read(file_magic.data(),4);
+        if(in.gcount()==4 && file_magic==kCompactedMagic) {
+            std::array<unsigned char,8> base_bytes{};
+            std::uint32_t base_checksum=0;
+            in.read(reinterpret_cast<char*>(base_bytes.data()),8);
+            if(!in||!get32(in,base_checksum)||
+               crc32(base_bytes.data(),base_bytes.size())!=base_checksum)
+                throw std::runtime_error("invalid compacted outbox header");
+            base_sequence_=decode_u64(base_bytes);
+            last_sequence_=base_sequence_;
+        } else {
+            in.clear();
+            in.seekg(0);
+            if(!in) throw std::runtime_error("cannot rewind leader outbox");
+        }
         while(true) {
             const auto start=in.tellg();
             if(in.peek()==EOF) break;
@@ -208,10 +273,13 @@ void LeaderOutbox::recover() {
         if(acknowledged_sequence_>last_sequence_)
             throw std::runtime_error("outbox acknowledgement is ahead of its log");
     }
+    if(acknowledged_sequence_<base_sequence_)
+        throw std::runtime_error("outbox acknowledgement is behind its compacted log base");
 }
 
 std::size_t LeaderOutbox::replicate_pending(const Endpoint& endpoint,unsigned retries) {
     std::lock_guard lock(mutex_);
+    if(append_failed_) throw std::runtime_error("leader outbox requires restart after a previous write failure");
     std::size_t delivered=0;
     for(const auto& record:records_) {
         if(record.sequence<=acknowledged_sequence_) continue;

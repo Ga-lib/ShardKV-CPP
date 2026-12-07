@@ -52,7 +52,7 @@ Each replica node stores its engine data and replication log under the supplied 
 
 ## Durable leader outbox
 
-The `LeaderOutbox` assigns contiguous sequence numbers and appends records to a local log before attempting delivery. Call `replicate_pending(endpoint)` to deliver unacknowledged records in order. If a follower applied a record but its response was lost, retrying the same sequence is safe: the follower returns `DUPLICATE`. Reusing a sequence with different contents is rejected as a conflict. A `GAP` response pauses delivery without advancing the acknowledgement checkpoint. Outbox records and acknowledgement checkpoints are fsynced before progress is reported. The outbox retains acknowledged records; automatic compaction is deliberately not enabled.
+The `LeaderOutbox` assigns contiguous sequence numbers and appends records to a local log before attempting delivery. Call `replicate_pending(endpoint)` to deliver unacknowledged records in order. If a follower applied a record but its response was lost, retrying the same sequence is safe: the follower returns `DUPLICATE`. Reusing a sequence with different contents is rejected as a conflict. A `GAP` response pauses delivery without advancing the acknowledgement checkpoint. Outbox records and acknowledgement checkpoints are fsynced before progress is reported. Call `LeaderOutbox::compact()` to discard the acknowledged prefix. Compaction writes a versioned log with a sequence base to a temporary file, fsyncs it, atomically replaces the log, and fsyncs the containing directory. Recovery supports both the original un-compacted log and the compacted format. A compacted log is rejected if its acknowledgement checkpoint is missing, stale, or ahead of the retained records.
 
 The ordinary client server can enable this path by supplying a follower host and port:
 
@@ -63,7 +63,7 @@ The ordinary client server can enable this path by supplying a follower host and
 
 With the optional follower endpoint configured, SET/DELETE append to the leader outbox, update the local engine, and are delivered by a managed background retry worker. On startup, the leader reconciles each key's latest outbox state into its local engine before starting delivery. Replication is asynchronous: a successful client response confirms the local write path, not follower acknowledgement. Writes continue locally while the follower is unavailable, and pending records retry when connectivity returns.
 
-The outbox log and acknowledgement checkpoint are fsynced before their progress is reported. The outbox still has no automatic compaction. This path does not provide leader election, quorum acknowledgements, or consensus.
+The outbox log and acknowledgement checkpoint are fsynced before their progress is reported. Compaction is explicit and only removes records already acknowledged by the follower. This path does not provide leader election, quorum acknowledgements, or consensus.
 
 ## Consistent-hash routing and gateway
 

@@ -24,7 +24,7 @@ When replication is enabled, a client SET or DELETE is serialized by the leader 
 6. The follower applies the operation, appends/fsyncs its replica log, and acknowledges the sequence.
 7. The leader persists/fsyncs its acknowledgement checkpoint.
 
-The outbox is replayed on leader startup to reconcile each key's latest state into the local engine. Follower retries are idempotent. Reusing a sequence with different contents is rejected.
+The outbox is replayed on leader startup to reconcile each key's latest state into the local engine. Once the follower acknowledgement checkpoint advances, `LeaderOutbox::compact()` can atomically replace the log with a versioned file containing the retained suffix and its sequence base. Recovery requires the checkpoint to be at least that base. Follower retries are idempotent. Reusing a sequence with different contents is rejected.
 
 ## Read and consistency behavior
 

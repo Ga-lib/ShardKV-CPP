@@ -17,8 +17,8 @@ struct OutboxRecord {
     std::string value;
 };
 
-// Durable ordered leader-side queue. Records remain on disk after acknowledgement,
-// allowing recovery and safe retries; compaction is intentionally not automatic.
+// Durable ordered leader-side queue. Acknowledged prefixes can be compacted
+// using an atomically replaced, versioned log with a persisted sequence base.
 class LeaderOutbox {
 public:
     explicit LeaderOutbox(std::filesystem::path path);
@@ -30,6 +30,9 @@ public:
     // Sends every unacknowledged record in sequence order. A GAP response stops
     // delivery without advancing the checkpoint, so the next call retries safely.
     std::size_t replicate_pending(const Endpoint& endpoint, unsigned retries = 2);
+    // Atomically discard the acknowledged prefix. Returns the number of records removed.
+    // A failed compaction requires reopening the outbox before further operations.
+    std::size_t compact();
     [[nodiscard]] std::uint64_t last_sequence() const;
     [[nodiscard]] std::uint64_t acknowledged_sequence() const;
     [[nodiscard]] std::size_t pending_count() const;
@@ -44,6 +47,7 @@ private:
     mutable std::mutex mutex_;
     std::vector<OutboxRecord> records_;
     std::uint64_t last_sequence_{0};
+    std::uint64_t base_sequence_{0};
     std::uint64_t acknowledged_sequence_{0};
     bool append_failed_{false};
 };
