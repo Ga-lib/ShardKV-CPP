@@ -138,11 +138,12 @@ This is an educational system, not a production database. The experimental fixed
 
 ## Remaining engineering work
 
-1. Add dynamic membership, Raft-log snapshot installation/compaction, and a formally reviewed safety test suite.
-2. Add online rebalancing with a safe dual-write or write-freeze handoff; the current migration utility requires every storage server to be stopped.
-3. Add TLS, client authentication, authorization, and a defined threat model before exposing nodes to untrusted networks.
-4. Add multi-host fault injection, physical power-loss testing, and longer-running stress tests.
-5. Add multi-node benchmarks and publish reproducible measurements. The current benchmark covers one process and one local engine only.
+1. Complete a formal Raft safety review and expand model-based tests around joint-consensus recovery, removed-node rejoining, and snapshot installation races.
+2. Add an authenticated membership control plane and durable learner registration; the current management API is available only to an embedding C++ control plane.
+3. Add TLS, peer authentication, client authentication, authorization, and a defined threat model before exposing nodes to untrusted networks.
+4. Expand fault injection to multi-host packet loss, process termination at persistence boundaries, disk-full/fsync failures, and physical power-loss testing.
+5. Add online rebalancing with a safe dual-write or write-freeze handoff; the current migration utility requires every storage server to be stopped.
+6. Add multi-node benchmarks, operational metrics, and reproducible performance reports. The current benchmark covers one process and one local engine only.
 
 ## Optional benchmark
 

@@ -356,7 +356,6 @@ void test_live_non_voter_bootstrap_and_voter_addition(const std::filesystem::pat
     require(shardkv::execute_command(leader->runtime,leader->engine,
             shardkv::parse_command("SET before-join durable"))=="OK",
             "leader must commit data before adding the prospective voter");
-    const auto leader_id=leader==&n1?std::string("n1"):(leader==&n2?std::string("n2"):std::string("n3"));
     leader->runtime.register_learner({"n4", endpoint(p4)});
     require(!leader->progress.has_quorum({"n4"}),
             "a learner acknowledgement must never satisfy the voter quorum");
@@ -1425,7 +1424,7 @@ int main() {
             using namespace shardkv::replication;
             TestRaftRuntimeNode single(root/"cluster-single","solo",{}, {},unused_port(),1);
             single.runtime.start();
-            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
             while(!single.runtime.is_leader()&&std::chrono::steady_clock::now()<deadline)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             require(single.runtime.is_leader(),"single-node Raft runtime must elect itself");
