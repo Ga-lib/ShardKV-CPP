@@ -68,6 +68,7 @@ void RaftNode::record_vote_response(const std::string& peer_id,
         election_term_ = response.term;
         votes_.clear();
         leader_id_.reset();
+        activity_generation_.fetch_add(1);
         return;
     }
     if (role_ != RaftRole::Candidate || response.term != election_term_ ||
