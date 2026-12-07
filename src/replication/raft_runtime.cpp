@@ -441,7 +441,11 @@ void RaftClusterRuntime::run(){
         try{
             const auto now=RaftElectionTimer::Clock::now();
             const auto generation=node_.activity_generation();
-            if(generation!=observed){observed=generation;election_timer_.reset(now);}
+            if(generation!=observed){
+                if (node_id_=="n3" && node_.current_term()<=4)
+                    std::clog << "[raft-debug] n3 activity generation " << observed << " -> " << generation << '\\n';
+                observed=generation;election_timer_.reset(now);
+            }
             if(node_.role()==RaftRole::Leader){
                 if(now-last_heartbeat>=heartbeat_){(void)replicate_round();last_heartbeat=now;}
                 else { (void)progress_.advance_commit(); apply_committed(); }
