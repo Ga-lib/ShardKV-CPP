@@ -386,8 +386,9 @@ int main() {
                     static_cast<int>(n3.runtime.is_leader())==1,
                     "three-node cluster must elect exactly one leader");
             TestRaftRuntimeNode* leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
-            require(leader->runtime.propose("SET cluster replicated",std::chrono::seconds(4))==1,
-                    "leader proposal must return after durable quorum commit");
+            require(shardkv::execute_command(leader->runtime,leader->engine,
+                    shardkv::parse_command("SET cluster replicated"))=="OK",
+                    "client SET must return only after durable quorum commit");
             const auto replication_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
             while(std::chrono::steady_clock::now()<replication_deadline &&
                   !(n1.engine.get("cluster")=="replicated"&&
@@ -408,8 +409,9 @@ int main() {
             require(survivors[0]->runtime.is_leader()!=survivors[1]->runtime.is_leader(),
                     "remaining majority must elect exactly one replacement leader");
             auto* replacement=survivors[0]->runtime.is_leader()?survivors[0]:survivors[1];
-            require(replacement->runtime.propose("SET failover recovered",std::chrono::seconds(4))==2,
-                    "replacement leader must commit writes with the surviving majority");
+            require(shardkv::execute_command(replacement->runtime,replacement->engine,
+                    shardkv::parse_command("SET failover recovered"))=="OK",
+                    "client SET must commit through the replacement leader");
             const auto failover_apply_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
             while(std::chrono::steady_clock::now()<failover_apply_deadline &&
                   !(survivors[0]->engine.get("failover")=="recovered"&&

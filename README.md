@@ -80,7 +80,7 @@ Run each command in a separate terminal:
 ./build/shardkv-raft-node n3 ./raft-n3 7003 7103 n1@127.0.0.1:7101 n2@127.0.0.1:7102
 ```
 
-Connect clients to the elected leader's client port. `SET` and `DELETE` return success only after quorum commit and local application. `GET` reads local state, so follower reads may lag. `INFO` reports role, term, commit index, and last-applied index. Integration tests exercise three-node election, quorum writes, and replacement-leader writes after stopping the original leader.
+Connect clients to the elected leader's client port, for example `nc 127.0.0.1 7001`. `SET` and `DELETE` return success only after quorum commit and local application. Writes sent to followers return an error; clients must discover the current leader and reconnect. `GET` reads local state, so follower reads may lag and are not linearizable. `INFO` reports role, term, commit index, and last-applied index. Integration tests exercise three-node election, quorum writes, and replacement-leader writes after stopping the original leader.
 
 This runtime uses static membership and unencrypted, unauthenticated TCP. It is for controlled experiments, not untrusted networks or production deployment. Dynamic membership, TLS, peer authentication, Raft-log snapshots/compaction, and broader partition/power-loss testing remain outstanding.
 
