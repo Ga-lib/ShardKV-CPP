@@ -236,7 +236,11 @@ void RaftClusterRuntime::change_configuration(
         throw std::runtime_error("joint configuration was not durably applied");
     auto finalized = committed_joint;
     finalized.finalize();
-    (void)propose_impl(RaftConfigurationLogEntry::encode(finalized), timeout, true);
+    try {
+        (void)propose_impl(RaftConfigurationLogEntry::encode(finalized), timeout, true);
+    } catch (const std::exception& error) {
+        throw std::runtime_error(std::string("stable configuration phase failed: ") + error.what());
+    }
     const auto committed_final = configurations_->configuration();
     if (committed_final.phase() != RaftConfiguration::Phase::Stable ||
         committed_final.members() != finalized.members())
