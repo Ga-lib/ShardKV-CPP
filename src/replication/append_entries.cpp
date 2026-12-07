@@ -4,8 +4,6 @@
 #include <limits>
 #include <stdexcept>
 
-
-
 namespace shardkv::replication {
 
 AppendEntriesHandler::AppendEntriesHandler(RaftMetadataStore& metadata, RaftLog& log,
@@ -16,6 +14,15 @@ AppendEntriesHandler::AppendEntriesHandler(RaftMetadataStore& metadata, RaftLog&
         throw std::runtime_error("durable Raft commit index exceeds the recovered log");
 }
 
+AppendEntriesHandler::AppendEntriesHandler(RaftMetadataStore& metadata, RaftLog& log,
+                                           RaftCommitIndexStore& commit_index,
+                                           RaftStateMachine& state_machine)
+    : AppendEntriesHandler(metadata, log, commit_index) {
+    state_machine_ = &state_machine;
+    // A crash may occur after persisting commitIndex but before applying it.
+    // Complete that committed prefix before accepting new replication traffic.
+    (void)state_machine_->apply_committed(log_, commit_index_);
+}
 
 AppendEntriesResponse AppendEntriesHandler::handle(const AppendEntriesRequest& request) {
     std::lock_guard lock(mutex_);
@@ -67,6 +74,11 @@ AppendEntriesResponse AppendEntriesHandler::handle(const AppendEntriesRequest& r
     if (durable_commit_index_ && next_commit > commit_index_)
         durable_commit_index_->persist(next_commit);
     commit_index_ = next_commit;
+
+    // Commit is durable before application. If application fails, this RPC is
+    // not acknowledged; restart or a later retry resumes from lastApplied.
+    if (state_machine_ && commit_index_ > state_machine_->last_applied())
+        (void)state_machine_->apply_committed(log_, commit_index_);
     return {state.current_term,true,matched};
 }
 

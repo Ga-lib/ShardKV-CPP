@@ -3,6 +3,7 @@
 #include "shardkv/replication/raft_log.hpp"
 #include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/raft_metadata.hpp"
+#include "shardkv/replication/raft_state_machine.hpp"
 
 #include <cstdint>
 #include <mutex>
@@ -32,6 +33,9 @@ public:
         : metadata_(metadata), log_(log) {}
     AppendEntriesHandler(RaftMetadataStore& metadata, RaftLog& log,
                          RaftCommitIndexStore& commit_index);
+    AppendEntriesHandler(RaftMetadataStore& metadata, RaftLog& log,
+                         RaftCommitIndexStore& commit_index,
+                         RaftStateMachine& state_machine);
 
     [[nodiscard]] AppendEntriesResponse handle(const AppendEntriesRequest& request);
     [[nodiscard]] std::uint64_t commit_index() const;
@@ -42,6 +46,7 @@ private:
     mutable std::mutex mutex_;
     std::uint64_t commit_index_{0};
     RaftCommitIndexStore* durable_commit_index_{nullptr};
+    RaftStateMachine* state_machine_{nullptr};
 };
 
 } // namespace shardkv::replication

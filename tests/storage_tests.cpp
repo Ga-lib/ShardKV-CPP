@@ -227,6 +227,48 @@ int main() {
 
         {
             using namespace shardkv::replication;
+            const auto apply_dir = root / "append-apply";
+            const auto log_path = apply_dir / "raft.log";
+            const auto metadata_path = apply_dir / "metadata.bin";
+            const auto commit_path = apply_dir / "commit.bin";
+            const auto applied_path = apply_dir / "applied.bin";
+            const auto engine_dir = apply_dir / "engine";
+            std::filesystem::create_directories(apply_dir);
+            {
+                RaftMetadataStore metadata(metadata_path);
+                RaftLog log(log_path);
+                RaftCommitIndexStore commit(commit_path);
+                RaftCommitIndexStore applied(applied_path);
+                shardkv::Engine engine(engine_dir);
+                RaftStateMachine machine(engine, applied);
+                AppendEntriesHandler handler(metadata, log, commit, machine);
+                const auto response = handler.handle(
+                    {1, "leader-apply", 0, 0,
+                     {{1, "SET replicated durable-value"}, {1, "DELETE removed-key"}}, 2});
+                require(response.success && handler.commit_index() == 2,
+                        "AppendEntries should durably commit a follower prefix");
+                require(engine.get("replicated") == "durable-value",
+                        "AppendEntries must apply committed SET entries to the engine");
+                require(machine.last_applied() == 2,
+                        "AppendEntries must advance the durable applied index");
+            }
+            {
+                RaftMetadataStore metadata(metadata_path);
+                RaftLog log(log_path);
+                RaftCommitIndexStore commit(commit_path);
+                RaftCommitIndexStore applied(applied_path);
+                shardkv::Engine engine(engine_dir);
+                RaftStateMachine machine(engine, applied);
+                AppendEntriesHandler recovered(metadata, log, commit, machine);
+                require(recovered.commit_index() == 2 && machine.last_applied() == 2,
+                        "follower restart must recover commit and applied indexes");
+                require(engine.get("replicated") == "durable-value",
+                        "follower restart must retain committed engine state");
+            }
+        }
+
+        {
+            using namespace shardkv::replication;
             const auto vote_path = root / "raft" / "request-vote.bin";
             RaftMetadataStore metadata(vote_path);
             RequestVoteHandler handler(metadata);
