@@ -75,3 +75,118 @@ void RaftConfiguration::finalize() {
 }
 
 } // namespace shardkv::replication
+
+#include <array>
+#include <cerrno>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <system_error>
+#include <vector>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace {
+constexpr std::array<std::uint8_t,4> kConfigMagic{'S','K','C','1'};
+constexpr std::size_t kMaxConfigBytes=2U*1024U*1024U;
+
+void config_put32(std::vector<std::uint8_t>& out,std::uint32_t v) {
+    for(int shift=24;shift>=0;shift-=8)out.push_back(static_cast<std::uint8_t>((v>>shift)&0xffU));
+}
+std::uint32_t config_get32(const std::vector<std::uint8_t>& b,std::size_t p) {
+    return (std::uint32_t(b[p])<<24U)|(std::uint32_t(b[p+1])<<16U)|
+           (std::uint32_t(b[p+2])<<8U)|b[p+3];
+}
+std::uint32_t config_crc32(const std::uint8_t* data,std::size_t size) {
+    std::uint32_t crc=0xffffffffU;
+    for(std::size_t i=0;i<size;++i){crc^=data[i];for(int bit=0;bit<8;++bit)
+        crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));}
+    return ~crc;
+}
+void config_sync(const std::filesystem::path& path,bool directory=false) {
+    const int fd=::open(path.c_str(),directory?(O_RDONLY|O_DIRECTORY):O_RDONLY);
+    if(fd<0)throw std::system_error(errno,std::generic_category(),"open Raft configuration for fsync");
+    const int rc=::fsync(fd),saved=errno;::close(fd);
+    if(rc<0)throw std::system_error(saved,std::generic_category(),"fsync Raft configuration");
+}
+std::vector<std::uint8_t> encode_configuration(const RaftConfiguration& config) {
+    std::vector<std::uint8_t> bytes(kConfigMagic.begin(),kConfigMagic.end());
+    bytes.push_back(config.phase()==RaftConfiguration::Phase::Joint?1:0);
+    config_put32(bytes,static_cast<std::uint32_t>(config.old_members().size()));
+    config_put32(bytes,static_cast<std::uint32_t>(config.new_members().size()));
+    const auto append=[&](const std::set<std::string>& members) {
+        for(const auto& id:members) {
+            config_put32(bytes,static_cast<std::uint32_t>(id.size()));
+            bytes.insert(bytes.end(),id.begin(),id.end());
+        }
+    };
+    append(config.old_members());append(config.new_members());
+    config_put32(bytes,config_crc32(bytes.data(),bytes.size()));
+    if(bytes.size()>kMaxConfigBytes)throw std::length_error("Raft configuration exceeds storage limit");
+    return bytes;
+}
+}
+RaftConfigurationStore::RaftConfigurationStore(std::filesystem::path path)
+    :path_(std::move(path)) {
+    if(!path_.parent_path().empty())std::filesystem::create_directories(path_.parent_path());
+    recover();
+}
+RaftConfiguration RaftConfigurationStore::configuration() const {
+    std::lock_guard lock(mutex_);
+    if(!configuration_)throw std::runtime_error("Raft configuration has not been initialized");
+    return *configuration_;
+}
+void RaftConfigurationStore::persist(const RaftConfiguration& config) {
+    const auto bytes=encode_configuration(config);
+    std::lock_guard lock(mutex_);
+    const auto temp=path_.string()+".tmp."+std::to_string(::getpid());
+    {
+        std::ofstream out(temp,std::ios::binary|std::ios::trunc);
+        if(!out)throw std::runtime_error("cannot create temporary Raft configuration file");
+        out.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
+        out.flush();if(!out)throw std::runtime_error("cannot write Raft configuration file");
+        out.close();if(!out)throw std::runtime_error("cannot close Raft configuration file");
+    }
+    config_sync(temp);
+    std::error_code ec;std::filesystem::rename(temp,path_,ec);
+    if(ec)throw std::filesystem::filesystem_error("publish Raft configuration failed",temp,path_,ec);
+    const auto parent=path_.parent_path().empty()?std::filesystem::path("."):path_.parent_path();
+    config_sync(parent,true);
+    configuration_=config;
+}
+void RaftConfigurationStore::recover() {
+    if(!std::filesystem::exists(path_))return;
+    std::ifstream in(path_,std::ios::binary);
+    if(!in)throw std::runtime_error("cannot read Raft configuration file");
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),{});
+    if(bytes.size()<17||bytes.size()>kMaxConfigBytes||
+       !std::equal(kConfigMagic.begin(),kConfigMagic.end(),bytes.begin()))
+        throw std::runtime_error("invalid or truncated Raft configuration header");
+    const auto stored=config_get32(bytes,bytes.size()-4);
+    if(config_crc32(bytes.data(),bytes.size()-4)!=stored)
+        throw std::runtime_error("Raft configuration checksum mismatch");
+    const auto phase=bytes[4];
+    if(phase>1)throw std::runtime_error("invalid Raft configuration phase");
+    const auto old_count=config_get32(bytes,5),new_count=config_get32(bytes,9);
+    if(old_count==0||old_count>1024||new_count>1024||
+       (phase==0&&new_count!=0)||(phase==1&&new_count==0))
+        throw std::runtime_error("invalid Raft configuration member counts");
+    std::size_t offset=13;
+    const auto read_members=[&](std::uint32_t count) {
+        std::vector<std::string> members;members.reserve(count);
+        for(std::uint32_t i=0;i<count;++i) {
+            if(offset+4>bytes.size()-4)throw std::runtime_error("truncated Raft configuration member");
+            const auto length=config_get32(bytes,offset);offset+=4;
+            if(length==0||length>1024||length>bytes.size()-4-offset)
+                throw std::runtime_error("invalid Raft configuration member length");
+            members.emplace_back(reinterpret_cast<const char*>(bytes.data()+offset),length);
+            offset+=length;
+        }
+        return members;
+    };
+    auto old_members=read_members(old_count);
+    RaftConfiguration recovered(std::move(old_members));
+    if(phase==1)recovered.begin_joint(read_members(new_count));
+    if(offset!=bytes.size()-4)throw std::runtime_error("trailing bytes in Raft configuration");
+    configuration_=std::move(recovered);
+}

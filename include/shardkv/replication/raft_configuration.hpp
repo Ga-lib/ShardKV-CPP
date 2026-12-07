@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <set>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,25 @@ private:
     Phase phase_{Phase::Stable};
     std::set<std::string> old_;
     std::set<std::string> next_;
+};
+
+#include <filesystem>
+#include <mutex>
+
+class RaftConfigurationStore {
+public:
+    explicit RaftConfigurationStore(std::filesystem::path path);
+    RaftConfigurationStore(const RaftConfigurationStore&) = delete;
+    RaftConfigurationStore& operator=(const RaftConfigurationStore&) = delete;
+
+    [[nodiscard]] RaftConfiguration configuration() const;
+    void persist(const RaftConfiguration& configuration);
+
+private:
+    void recover();
+    std::filesystem::path path_;
+    mutable std::mutex mutex_;
+    std::optional<RaftConfiguration> configuration_;
 };
 
 } // namespace shardkv::replication

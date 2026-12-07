@@ -156,6 +156,41 @@ void test_raft_joint_configuration() {
     require(empty_rejected, "empty next configurations must be rejected");
 }
 
+
+void test_raft_configuration_durability(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto path=root/"raft-configuration.bin";
+    {
+        RaftConfiguration initial({"node-a","node-b","node-c"});
+        RaftConfigurationStore store(path);
+        store.persist(initial);
+    }
+    {
+        RaftConfigurationStore recovered(path);
+        const auto stable=recovered.configuration();
+        require(stable.phase()==RaftConfiguration::Phase::Stable &&
+                stable.members()==std::set<std::string>({"node-a","node-b","node-c"}),
+                "stable Raft configuration must recover after restart");
+        auto joint=stable;
+        joint.begin_joint({"node-b","node-c","node-d"});
+        recovered.persist(joint);
+    }
+    {
+        RaftConfigurationStore recovered(path);
+        const auto joint=recovered.configuration();
+        require(joint.phase()==RaftConfiguration::Phase::Joint &&
+                joint.has_quorum({"node-a","node-b","node-c","node-d"}),
+                "joint Raft configuration and dual-majority rule must survive restart");
+    }
+    {
+        std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+        file.seekp(8);char byte=0x7f;file.write(&byte,1);
+    }
+    bool corruption_rejected=false;
+    try { RaftConfigurationStore corrupt(path); }
+    catch(const std::runtime_error&) { corruption_rejected=true; }
+    require(corruption_rejected,"corrupt durable Raft configuration must be rejected");
+}
 void test_resumable_snapshot_staging(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto path=root/"resumable-snapshot.bin";
