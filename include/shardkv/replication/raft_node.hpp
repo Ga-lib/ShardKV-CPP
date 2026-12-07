@@ -2,6 +2,7 @@
 
 #include "shardkv/replication/append_entries.hpp"
 #include "shardkv/replication/request_vote.hpp"
+#include "shardkv/replication/raft_configuration.hpp"
 
 #include <cstdint>
 #include <atomic>
@@ -52,6 +53,8 @@ public:
     [[nodiscard]] std::uint64_t current_term() const;
     [[nodiscard]] std::optional<std::string> leader_id() const;
     [[nodiscard]] std::size_t quorum_size() const;
+    // Install a configuration only after its corresponding log entry commits.
+    void set_configuration(const RaftConfiguration& configuration);
     [[nodiscard]] std::size_t peer_count() const noexcept { return peers_.size(); }
     [[nodiscard]] bool is_configured_peer(const std::string& peer_id) const noexcept { return peers_.contains(peer_id); }
     [[nodiscard]] std::uint64_t activity_generation() const noexcept { return activity_generation_.load(); }
@@ -59,6 +62,7 @@ public:
 private:
     std::string node_id_;
     std::unordered_set<std::string> peers_;
+    std::optional<RaftConfiguration> configuration_;
     RaftMetadataStore& metadata_;
     RaftLog& log_;
     AppendEntriesHandler& append_entries_;

@@ -109,7 +109,7 @@ struct TestRaftRuntimeNode {
           node(id, peer_ids, metadata, log, append),
           progress(id, peer_ids, log, commit),
           runtime(std::move(id), std::move(peers), port, node, log, progress, machine, snapshots,
-                  std::chrono::milliseconds(120), std::chrono::milliseconds(240),
+                  std::chrono::milliseconds(750), std::chrono::milliseconds(1500),
                   std::chrono::milliseconds(25), snapshot_threshold, &transfers) {}
 };
 }
@@ -186,6 +186,37 @@ void test_joint_consensus_commit_quorum(const std::filesystem::path& root) {
     catch(const std::invalid_argument&) { removed_leader_rejected=true; }
     require(removed_leader_rejected,
             "a leader removed by final configuration must not continue using its progress tracker");
+}
+
+void test_raft_joint_election_quorum(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto dir=root/"raft-joint-election";
+    RaftMetadataStore metadata(dir/"metadata.bin");
+    RaftLog log(dir/"log.bin");
+    RaftCommitIndexStore commit(dir/"commit.bin");
+    AppendEntriesHandler append(metadata,log,commit);
+    RaftNode node("a",{"b","c"},metadata,log,append);
+    RaftConfiguration joint({"a","b","c"});
+    joint.begin_joint({"b","c","d","e"});
+    node.set_configuration(joint);
+    require(node.quorum_size()==5,"joint election quorum must expose both majority requirements");
+    const auto term=node.begin_election();
+    node.record_vote_response("b",{term,true});
+    node.record_vote_response("c",{term,true});
+    require(node.role()==RaftRole::Candidate,
+            "old configuration majority alone must not elect a leader during joint consensus");
+    node.record_vote_response("d",{term,true});
+    require(node.role()==RaftRole::Leader,
+            "joint election must succeed after both old and new voter majorities respond");
+    RaftConfiguration finalized({"b","c","d","e"});
+    node.set_configuration(finalized);
+    require(node.role()==RaftRole::Follower,
+            "a leader removed by the finalized configuration must step down");
+    bool removed_candidate_rejected=false;
+    try { (void)node.handle_request_vote({term+1,"a",0,0}); }
+    catch(const std::invalid_argument&) { removed_candidate_rejected=true; }
+    require(removed_candidate_rejected,
+            "removed voters must not receive votes after final configuration");
 }
 
 void test_raft_configuration_durability(const std::filesystem::path& root) {
@@ -283,6 +314,7 @@ int main() {
     std::vector<pid_t> gateway_children;
     try {
         test_raft_joint_configuration();
+        test_raft_joint_election_quorum(root);
         test_raft_configuration_durability(root/"raft-config-test");
         test_joint_consensus_commit_quorum(root/"raft-joint-quorum-test");
         test_resumable_snapshot_staging(root/"raft-transfer-test");

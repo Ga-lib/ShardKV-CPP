@@ -13,12 +13,15 @@ RaftNode::RaftNode(std::string node_id, std::vector<std::string> peers,
       append_entries_(append_entries), request_vote_(metadata_) {
     if (node_id_.empty() || node_id_.size() > 1024)
         throw std::invalid_argument("Raft node ID must contain 1 to 1024 bytes");
+    std::vector<std::string> members{node_id_};
     for (auto& peer : peers) {
         if (peer.empty() || peer.size() > 1024 || peer == node_id_)
             throw std::invalid_argument("invalid Raft peer ID");
+        members.push_back(peer);
         if (!peers_.insert(std::move(peer)).second)
             throw std::invalid_argument("duplicate Raft peer ID");
     }
+    configuration_.emplace(std::move(members));
 }
 
 std::uint64_t RaftNode::begin_election() {
@@ -34,8 +37,7 @@ std::uint64_t RaftNode::begin_election() {
     votes_.clear();
     votes_.insert(node_id_);
     // Cluster size is peers plus this node; quorum is floor(N/2) + 1.
-    const auto quorum = (peers_.size() + 1) / 2 + 1;
-    if (votes_.size() >= quorum) {
+    if (configuration_->has_quorum(votes_)) {
         role_ = RaftRole::Leader;
         leader_id_ = node_id_;
     }
@@ -44,7 +46,7 @@ std::uint64_t RaftNode::begin_election() {
 
 RequestVoteResponse RaftNode::handle_request_vote(const RequestVoteRequest& request) {
     std::lock_guard lock(mutex_);
-    if (!peers_.contains(request.candidate_id))
+    if (!configuration_->contains(request.candidate_id) || request.candidate_id == node_id_)
         throw std::invalid_argument("RequestVote candidate is outside configured membership");
     const auto before = metadata_.state().current_term;
     const auto response = request_vote_.handle(request, log_.last_index(), log_.last_term());
@@ -61,7 +63,7 @@ RequestVoteResponse RaftNode::handle_request_vote(const RequestVoteRequest& requ
 void RaftNode::record_vote_response(const std::string& peer_id,
                                     const RequestVoteResponse& response) {
     std::lock_guard lock(mutex_);
-    if (!peers_.contains(peer_id))
+    if (!configuration_->contains(peer_id) || peer_id == node_id_)
         throw std::invalid_argument("vote response came from an unconfigured peer");
     const auto current = metadata_.state().current_term;
     if (response.term > current) {
@@ -78,8 +80,7 @@ void RaftNode::record_vote_response(const std::string& peer_id,
         return;
 
     votes_.insert(peer_id);
-    const auto quorum = (peers_.size() + 1) / 2 + 1;
-    if (votes_.size() >= quorum) {
+    if (configuration_->has_quorum(votes_)) {
         role_ = RaftRole::Leader;
         leader_id_ = node_id_;
     }
@@ -146,7 +147,24 @@ std::optional<std::string> RaftNode::leader_id() const {
     return leader_id_;
 }
 std::size_t RaftNode::quorum_size() const {
-    return (peers_.size() + 1) / 2 + 1;
+    std::lock_guard lock(mutex_);
+    return configuration_->quorum_size();
+}
+
+void RaftNode::set_configuration(const RaftConfiguration& configuration) {
+    std::lock_guard lock(mutex_);
+    const auto members = configuration.members();
+    const bool remains_voter = members.contains(node_id_);
+    peers_.clear();
+    for (const auto& member : members)
+        if (member != node_id_) peers_.insert(member);
+    configuration_ = configuration;
+    if (!remains_voter) {
+        role_ = RaftRole::Follower;
+        leader_id_.reset();
+        votes_.clear();
+        activity_generation_.fetch_add(1);
+    }
 }
 
 } // namespace shardkv::replication
