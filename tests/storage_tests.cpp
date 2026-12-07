@@ -276,7 +276,7 @@ void test_raft_configuration_durability(const std::filesystem::path& root) {
 void test_committed_raft_configuration_log_entry(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     std::filesystem::create_directories(root);
-    Engine engine(root/"engine");
+    shardkv::Engine engine(root/"engine");
     RaftCommitIndexStore applied(root/"applied.bin");
     RaftConfigurationStore configurations(root/"configuration.bin");
     RaftLog log(root/"raft.log");
