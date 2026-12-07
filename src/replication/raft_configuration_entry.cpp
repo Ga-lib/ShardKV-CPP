@@ -7,7 +7,7 @@
 namespace shardkv::replication {
 namespace {
 constexpr std::array<std::uint8_t,8> magic{0x1f,'S','K','C','F','G','1','\n'};
-constexpr std::size_t max_bytes=2U*1024U*1024U;
+constexpr std::size_t max_bytes=1024U*1024U;
 void put32(std::vector<std::uint8_t>& out,std::uint32_t value) {
     for(int shift=24;shift>=0;shift-=8)out.push_back(static_cast<std::uint8_t>((value>>shift)&0xffU));
 }
@@ -51,7 +51,7 @@ std::optional<RaftConfiguration> RaftConfigurationLogEntry::decode(std::string_v
         throw std::runtime_error("Raft configuration log entry checksum mismatch");
     std::size_t offset=magic.size();
     const auto phase=static_cast<std::uint8_t>(command[offset++]);
-    const auto old_count=get32(command,offset),new_count=get32(command,offset);
+    const auto old_count=get32(payload,offset),new_count=get32(payload,offset);
     if(phase>1||old_count==0||old_count>1024||new_count>1024||
        (phase==0&&new_count!=0)||(phase==1&&new_count==0))
         throw std::runtime_error("invalid Raft configuration log entry metadata");
@@ -61,13 +61,13 @@ std::optional<RaftConfiguration> RaftConfigurationLogEntry::decode(std::string_v
             const auto length=get32(command,offset);
             if(length==0||length>1024||length>command.size()-4-offset)
                 throw std::runtime_error("invalid Raft configuration log member length");
-            members.emplace_back(command.substr(offset,length));offset+=length;
+            members.emplace_back(payload.substr(offset,length));offset+=length;
         }
         return members;
     };
     RaftConfiguration recovered(read_members(old_count));
     if(phase==1)recovered.begin_joint(read_members(new_count));
-    if(offset!=command.size()-4)throw std::runtime_error("trailing bytes in Raft configuration log entry");
+    if(offset!=payload.size())throw std::runtime_error("trailing bytes in Raft configuration log entry");
     return recovered;
 }
 } // namespace shardkv::replication
