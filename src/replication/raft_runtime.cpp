@@ -120,7 +120,13 @@ std::uint64_t RaftClusterRuntime::propose_impl(
     });
     if(progress_.commit_index()>=index)return index;
     if(!committed)throw std::runtime_error("Raft proposal timed out before quorum commit");
-    throw std::runtime_error("Raft leadership lost before proposal committed");
+    throw std::runtime_error(
+        "Raft leadership lost before proposal committed (proposal_term=" +
+        std::to_string(term) + ", current_term=" + std::to_string(node_.current_term()) +
+        ", role=" + (node_.role()==RaftRole::Leader ? std::string("leader") :
+                     node_.role()==RaftRole::Candidate ? std::string("candidate") : std::string("follower")) +
+        ", commit_index=" + std::to_string(progress_.commit_index()) +
+        ", proposal_index=" + std::to_string(index) + ")");
 }
 bool RaftClusterRuntime::is_leader()const{return node_.role()==RaftRole::Leader && leadership_barrier_index_.load()!=0;}
 std::optional<std::string> RaftClusterRuntime::leader_id()const{return node_.leader_id();}
