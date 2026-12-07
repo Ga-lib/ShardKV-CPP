@@ -24,6 +24,9 @@ public:
     RaftNode(std::string node_id, std::vector<std::string> peers,
              RaftMetadataStore& metadata, RaftLog& log,
              AppendEntriesHandler& append_entries);
+    RaftNode(std::string node_id, std::vector<std::string> peers,
+             RaftMetadataStore& metadata, RaftLog& log,
+             AppendEntriesHandler& append_entries, RaftConfigurationStore& configurations);
 
     // Starts a new election term and durably votes for this node.
     // A single-node cluster becomes leader immediately.
@@ -61,9 +64,12 @@ public:
     [[nodiscard]] std::uint64_t activity_generation() const noexcept { return activity_generation_.load(); }
 
 private:
+    void set_configuration_locked(const RaftConfiguration& configuration);
+
     std::string node_id_;
     std::unordered_set<std::string> peers_;
     std::optional<RaftConfiguration> configuration_;
+    RaftConfigurationStore* configurations_{nullptr};
     RaftMetadataStore& metadata_;
     RaftLog& log_;
     AppendEntriesHandler& append_entries_;

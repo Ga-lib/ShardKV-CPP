@@ -90,7 +90,7 @@ int main(int argc,char**argv){
         }
         shardkv::replication::RaftStateMachine machine(engine,applied,snapshots,configurations);
         shardkv::replication::AppendEntriesHandler append(metadata,log,commit,machine);
-        shardkv::replication::RaftNode node(node_id,peer_ids,metadata,log,append);
+        shardkv::replication::RaftNode node(node_id,peer_ids,metadata,log,append,configurations);
         shardkv::replication::RaftReplicationProgress progress(node_id,peer_ids,log,commit);
         shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots,
             std::chrono::milliseconds(250),std::chrono::milliseconds(500),std::chrono::milliseconds(50),4096,&transfers);

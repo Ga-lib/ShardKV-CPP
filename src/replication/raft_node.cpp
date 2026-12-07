@@ -24,6 +24,21 @@ RaftNode::RaftNode(std::string node_id, std::vector<std::string> peers,
     configuration_.emplace(std::move(members));
 }
 
+RaftNode::RaftNode(std::string node_id, std::vector<std::string> peers,
+                   RaftMetadataStore& metadata, RaftLog& log,
+                   AppendEntriesHandler& append_entries,
+                   RaftConfigurationStore& configurations)
+    : RaftNode(std::move(node_id), std::move(peers), metadata, log, append_entries) {
+    configurations_ = &configurations;
+    try {
+        set_configuration(configurations.configuration());
+    } catch (const std::runtime_error& error) {
+        if (std::string(error.what()) != "Raft configuration has not been initialized")
+            throw;
+        configurations.persist(*configuration_);
+    }
+}
+
 std::uint64_t RaftNode::begin_election() {
     std::lock_guard lock(mutex_);
     const auto current = metadata_.state().current_term;
@@ -92,6 +107,7 @@ AppendEntriesResponse RaftNode::handle_append_entries(const AppendEntriesRequest
         throw std::invalid_argument("AppendEntries leader is outside configured membership");
     const auto current = metadata_.state().current_term;
     const auto response = append_entries_.handle(request);
+    if (configurations_) set_configuration_locked(configurations_->configuration());
     if (request.term >= current && response.term == request.term) {
         role_ = RaftRole::Follower;
         election_term_ = response.term;
@@ -153,6 +169,10 @@ std::size_t RaftNode::quorum_size() const {
 
 void RaftNode::set_configuration(const RaftConfiguration& configuration) {
     std::lock_guard lock(mutex_);
+    set_configuration_locked(configuration);
+}
+
+void RaftNode::set_configuration_locked(const RaftConfiguration& configuration) {
     const auto members = configuration.members();
     const bool remains_voter = members.contains(node_id_);
     peers_.clear();
