@@ -331,11 +331,11 @@ int main() {
             require(progress.next_index("n2")==4,
                     "new leader must initialize peer nextIndex after local log end");
             progress.record_success("n2",3);
-            require(progress.advance_commit()==0,
-                    "one follower acknowledgement must not commit without a majority");
+            require(progress.advance_commit()==3,
+                    "leader plus one follower must form a majority in a three-node cluster");
             progress.record_success("n3",2);
             require(progress.advance_commit()==3,
-                    "majority replication may commit the highest current-term entry");
+                    "additional follower acknowledgement must not roll back a durable commit");
             require(commit.value()==3,"leader commit index must be durable");
         }
 
