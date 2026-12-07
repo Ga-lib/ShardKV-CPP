@@ -1,0 +1,130 @@
+#include "shardkv/replication/raft_metadata.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
+#include <system_error>
+#include <vector>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace shardkv::replication {
+namespace {
+constexpr std::array<std::uint8_t, 4> kMagic{'S', 'K', 'R', '1'};
+constexpr std::size_t kFixedSize = 4 + 8 + 4 + 4;
+constexpr std::uint32_t kMaxVoteLength = 1024;
+
+void append_u32(std::vector<std::uint8_t>& out, std::uint32_t value) {
+    for (int shift = 24; shift >= 0; shift -= 8)
+        out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xffU));
+}
+void append_u64(std::vector<std::uint8_t>& out, std::uint64_t value) {
+    for (int shift = 56; shift >= 0; shift -= 8)
+        out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xffU));
+}
+std::uint32_t read_u32(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+    std::uint32_t value = 0;
+    for (std::size_t i = 0; i < 4; ++i) value = (value << 8U) | bytes[offset + i];
+    return value;
+}
+std::uint64_t read_u64(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < 8; ++i) value = (value << 8U) | bytes[offset + i];
+    return value;
+}
+std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
+    std::uint32_t crc = 0xffffffffU;
+    for (std::size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1U) ^ (0xedb88320U & (0U - (crc & 1U)));
+    }
+    return ~crc;
+}
+void sync_path(const std::filesystem::path& path, bool directory = false) {
+    const int flags = directory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY;
+    const int fd = ::open(path.c_str(), flags);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Raft metadata for fsync");
+    const int result = ::fsync(fd);
+    const int saved = errno;
+    ::close(fd);
+    if (result < 0) throw std::system_error(saved, std::generic_category(), "fsync Raft metadata");
+}
+std::vector<std::uint8_t> encode(std::uint64_t term, const std::optional<std::string>& vote) {
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(kFixedSize + (vote ? vote->size() : 0));
+    bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
+    append_u64(bytes, term);
+    append_u32(bytes, vote ? static_cast<std::uint32_t>(vote->size()) : 0U);
+    if (vote) bytes.insert(bytes.end(), vote->begin(), vote->end());
+    append_u32(bytes, crc32(bytes.data(), bytes.size()));
+    return bytes;
+}
+} // namespace
+
+RaftMetadataStore::RaftMetadataStore(std::filesystem::path path) : path_(std::move(path)) {
+    if (!path_.parent_path().empty()) std::filesystem::create_directories(path_.parent_path());
+    recover();
+}
+
+RaftMetadataStore::State RaftMetadataStore::state() const {
+    std::lock_guard lock(mutex_);
+    return state_;
+}
+
+void RaftMetadataStore::persist(std::uint64_t term, std::optional<std::string> voted_for) {
+    std::lock_guard lock(mutex_);
+    if (voted_for && (voted_for->empty() || voted_for->size() > kMaxVoteLength))
+        throw std::invalid_argument("Raft candidate ID must contain 1 to 1024 bytes");
+    if (term < state_.current_term)
+        throw std::invalid_argument("Raft current term cannot move backwards");
+    if (term == state_.current_term && state_.voted_for &&
+        voted_for != state_.voted_for)
+        throw std::invalid_argument("a node cannot change or clear its vote within one term");
+    if (term == state_.current_term && voted_for == state_.voted_for) return;
+
+    const auto bytes = encode(term, voted_for);
+    const auto temp = path_.string() + ".tmp." + std::to_string(::getpid());
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("cannot create temporary Raft metadata file");
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        out.flush();
+        if (!out) throw std::runtime_error("cannot write Raft metadata file");
+        out.close();
+        if (!out) throw std::runtime_error("cannot close Raft metadata file");
+    }
+    sync_path(temp);
+    std::error_code ec;
+    std::filesystem::rename(temp, path_, ec);
+    if (ec) throw std::filesystem::filesystem_error("publish Raft metadata failed", temp, path_, ec);
+    state_ = State{term, std::move(voted_for)};
+    const auto parent = path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path();
+    sync_path(parent, true);
+}
+
+void RaftMetadataStore::recover() {
+    if (!std::filesystem::exists(path_)) return;
+    std::ifstream in(path_, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read Raft metadata file");
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
+    if (bytes.size() < kFixedSize ||
+        !std::equal(kMagic.begin(), kMagic.end(), bytes.begin()))
+        throw std::runtime_error("invalid or truncated Raft metadata header");
+    const auto vote_length = read_u32(bytes, 12);
+    if (vote_length > kMaxVoteLength || bytes.size() != kFixedSize + vote_length)
+        throw std::runtime_error("invalid Raft metadata length");
+    const auto stored_crc = read_u32(bytes, bytes.size() - 4);
+    if (crc32(bytes.data(), bytes.size() - 4) != stored_crc)
+        throw std::runtime_error("Raft metadata checksum mismatch");
+    state_.current_term = read_u64(bytes, 4);
+    if (vote_length != 0) {
+        const auto* vote = reinterpret_cast<const char*>(bytes.data() + 16);
+        state_.voted_for = std::string(vote, vote_length);
+    }
+}
+} // namespace shardkv::replication

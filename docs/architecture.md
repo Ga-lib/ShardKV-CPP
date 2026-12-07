@@ -12,6 +12,10 @@ ShardKV is a single-writer-per-partition educational storage system. A typical p
 
 The gateway and each server must use matching node IDs and virtual-node counts. The gateway does not discover membership or move data automatically.
 
+## Raft metadata groundwork
+
+`RaftMetadataStore` durably records `currentTerm` and `votedFor` in a checksummed, atomically replaced file. It fsyncs the temporary file before rename and fsyncs the parent directory after publication. Terms cannot move backwards, and a persisted vote cannot be changed or cleared within the same term. This is only the persistent-state portion of Raft; no election or quorum protocol is wired into the running nodes yet.
+
 ## Write path
 
 When replication is enabled, a client SET or DELETE is serialized by the leader node:

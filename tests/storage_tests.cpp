@@ -1,5 +1,6 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/replication/outbox.hpp"
+#include "shardkv/replication/raft_metadata.hpp"
 #include "shardkv/replication/leader_node.hpp"
 #include "shardkv/replication/replica_log.hpp"
 #include "shardkv/replication/transport.hpp"
@@ -84,6 +85,62 @@ int main() {
     pid_t managed_replica_pid=-1;
     std::vector<pid_t> gateway_children;
     try {
+        {
+            const auto raft_path = root / "raft" / "state.bin";
+            {
+                shardkv::replication::RaftMetadataStore metadata(raft_path);
+                const auto initial = metadata.state();
+                require(initial.current_term == 0 && !initial.voted_for,
+                        "new Raft metadata must start at term zero without a vote");
+                metadata.persist(1, std::string("node-a"));
+                metadata.persist(1, std::string("node-a"));
+                bool rejected = false;
+                try { metadata.persist(1, std::string("node-b")); }
+                catch (const std::invalid_argument&) { rejected = true; }
+                require(rejected, "Raft metadata must reject a second candidate in the same term");
+                rejected = false;
+                try { metadata.persist(1, std::nullopt); }
+                catch (const std::invalid_argument&) { rejected = true; }
+                require(rejected, "Raft metadata must not clear a vote within the same term");
+                rejected = false;
+                try { metadata.persist(0, std::nullopt); }
+                catch (const std::invalid_argument&) { rejected = true; }
+                require(rejected, "Raft metadata must reject a term rollback");
+                metadata.persist(2, std::nullopt);
+                metadata.persist(2, std::string("node-b"));
+            }
+            {
+                shardkv::replication::RaftMetadataStore recovered(raft_path);
+                const auto state = recovered.state();
+                require(state.current_term == 2 && state.voted_for == std::string("node-b"),
+                        "Raft term and vote must survive restart");
+            }
+            const auto corrupt_path = root / "raft" / "corrupt.bin";
+            std::filesystem::copy_file(raft_path, corrupt_path);
+            {
+                std::fstream file(corrupt_path, std::ios::binary | std::ios::in | std::ios::out);
+                file.seekp(5);
+                char byte{};
+                file.seekg(5);
+                file.get(byte);
+                file.seekp(5);
+                file.put(static_cast<char>(byte ^ 0x01));
+            }
+            bool rejected = false;
+            try { shardkv::replication::RaftMetadataStore corrupt(corrupt_path); }
+            catch (const std::runtime_error&) { rejected = true; }
+            require(rejected, "Raft metadata recovery must reject checksum corruption");
+            const auto truncated_path = root / "raft" / "truncated.bin";
+            {
+                std::ofstream truncated(truncated_path, std::ios::binary);
+                truncated.write("SKR", 3);
+            }
+            rejected = false;
+            try { shardkv::replication::RaftMetadataStore truncated(truncated_path); }
+            catch (const std::runtime_error&) { rejected = true; }
+            require(rejected, "Raft metadata recovery must reject a truncated header");
+        }
+
         {
             const auto exclusive_dir = root / "exclusive-storage";
             {
