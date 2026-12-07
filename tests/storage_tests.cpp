@@ -186,7 +186,9 @@ void test_live_joint_membership_replacement_and_restart(const std::filesystem::p
         RaftCommitIndexStore removed_commit(removed_dir/"commit.bin");
         RaftConfigurationStore removed_configuration(removed_dir/"configuration.bin");
         AppendEntriesHandler removed_append(removed_metadata,removed_log,removed_commit);
-        RaftNode restarted(removed_id,{"n1","n2","n3"},removed_metadata,removed_log,
+        std::vector<std::string> restarted_peers{"n1","n2","n3"};
+        std::erase(restarted_peers,removed_id);
+        RaftNode restarted(removed_id,restarted_peers,removed_metadata,removed_log,
                            removed_append,removed_configuration);
         const auto term=restarted.is_voter()?restarted.begin_election():removed_metadata.state().current_term+1;
         for(const auto& active_id:{leader_id,retained_id}) {
@@ -196,7 +198,9 @@ void test_live_joint_membership_replacement_and_restart(const std::filesystem::p
             RaftCommitIndexStore commit(active_dir/"commit.bin");
             RaftConfigurationStore configurations(active_dir/"configuration.bin");
             AppendEntriesHandler append(metadata,log,commit);
-            RaftNode active(active_id,{"n1","n2","n3"},metadata,log,append,configurations);
+            std::vector<std::string> active_peers{"n1","n2","n3"};
+            std::erase(active_peers,active_id);
+            RaftNode active(active_id,active_peers,metadata,log,append,configurations);
             bool vote_rejected=false;
             try { (void)active.handle_request_vote({term,removed_id,removed_log.last_index(),removed_log.last_term()}); }
             catch(const std::invalid_argument&) { vote_rejected=true; }
