@@ -422,6 +422,13 @@ void test_committed_raft_configuration_log_entry(const std::filesystem::path& ro
     require(machine.apply_committed(log,2)==2,"committed configuration and KV entries must both advance applied index");
     require(configurations.configuration().phase()==RaftConfiguration::Phase::Joint,
             "configuration must become durable only through committed log application");
+    log.replace_suffix(3,{{1,RaftConfigurationLogEntry::encode(RaftConfiguration({"a","b","c"}))}});
+    bool invalid_transition_rejected=false;
+    try { (void)machine.apply_committed(log,3); }
+    catch(const std::runtime_error&) { invalid_transition_rejected=true; }
+    require(invalid_transition_rejected&&machine.last_applied()==2&&
+            configurations.configuration().phase()==RaftConfiguration::Phase::Joint,
+            "state machine must reject a direct rollback that bypasses joint consensus");
     require(engine.get("config-safe")==std::optional<std::string>("value"),
             "configuration log entry must not be executed as a KV command");
     auto corrupt=encoded;corrupt.back()^=0x01;
