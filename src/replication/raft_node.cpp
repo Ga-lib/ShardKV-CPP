@@ -114,7 +114,7 @@ AppendEntriesResponse RaftNode::handle_append_entries(const AppendEntriesRequest
     if (node_id_=="n3" && request.term<=4)
         std::clog << "[raft-debug] n3 received AppendEntries from " << request.leader_id
                   << " term=" << request.term << " response=" << response.term
-                  << " success=" << response.success << '\\n';
+                  << " success=" << response.success << '\n';
     if (configurations_) set_configuration_locked(configurations_->configuration());
     if (request.term >= current && response.term == request.term) {
         role_ = RaftRole::Follower;

@@ -405,12 +405,12 @@ std::set<std::string> RaftClusterRuntime::replicate_round(){
         try{
             if (node_id_=="n2" && term<=4)
                 std::clog << "[raft-debug] n2 sends AppendEntries to " << peer.id
-                          << " term=" << term << " prev=" << request.prev_log_index << '\\n';
+                          << " term=" << term << " prev=" << request.prev_log_index << '\n';
             const auto response=send_append_entries(peer.endpoint,request);
             if (node_id_=="n2" && term<=4)
                 std::clog << "[raft-debug] n2 AppendEntries response from " << peer.id
                           << " term=" << response.term << " success=" << response.success
-                          << " match=" << response.match_index << '\\n';
+                          << " match=" << response.match_index << '\n';
             if(response.term>term){
                 std::clog << "[raft] node=" << node_id_ << " observed higher term=" << response.term
                           << " from peer=" << peer.id << " while leader term=" << term << '\n';
