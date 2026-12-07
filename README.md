@@ -17,7 +17,7 @@ A compact C++20 learning project exploring storage-engine and distributed-system
 - Concurrent mixed-workload benchmark with throughput and p50/p95/p99 latency output.
 - Durable, checksummed Raft snapshots with state-machine export/restore, SKL2 log compaction, and automatic leader-side snapshot scheduling (default threshold: 4,096 retained entries). Lagging followers receive snapshots through bounded 1 MiB chunks over Begin/Chunk/Finish RPCs; each acknowledged offset is fsynced and resumes after receiver restart, with whole-snapshot CRC verification before installation. Snapshot state is capped at 256 MiB.
 - A Raft runtime with randomized elections, bounded RequestVote/AppendEntries TCP RPCs, log catch-up, quorum commit, and a quorum-gated client write path. Voter configurations use stable/joint phases, checksummed committed log entries, durable recovery, and snapshot-carried membership. The C++ runtime API can commit joint then stable membership changes after prospective endpoints are registered.
-- Automated tests for local persistence, replica replay, TCP replication, Raft elections, three-node quorum writes, leader failover, gateway routing, and offline migration.
+- Automated tests for local persistence, replica replay, TCP replication, Raft elections, quorum writes, live voter addition/removal, non-voter bootstrap, removed-node isolation after restart, joint-configuration recovery after leader failover, snapshot membership recovery, gateway routing, and offline migration.
 
 ## Build
 
