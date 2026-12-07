@@ -44,25 +44,37 @@ void sync_path(const std::filesystem::path& path, bool directory = false) {
     ::close(fd);
     if (result < 0) throw std::system_error(saved, std::generic_category(), "fsync Raft snapshot");
 }
-std::vector<std::uint8_t> encode(const RaftSnapshot& snapshot) {
+std::array<std::uint8_t, kHeaderSize> make_header(const RaftSnapshot& snapshot) {
     if ((snapshot.last_included_index == 0) != (snapshot.last_included_term == 0))
         throw std::invalid_argument("empty Raft snapshot must have both index and term zero");
     if (snapshot.state.size() > kMaxSnapshotBytes)
         throw std::length_error("Raft snapshot exceeds 256 MiB");
-    std::vector<std::uint8_t> bytes;
-    bytes.reserve(kHeaderSize + snapshot.state.size() + kChecksumSize);
-    bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
-    put_u64(bytes, snapshot.last_included_index);
-    put_u64(bytes, snapshot.last_included_term);
-    put_u64(bytes, static_cast<std::uint64_t>(snapshot.state.size()));
-    bytes.insert(bytes.end(), snapshot.state.begin(), snapshot.state.end());
-    const auto checksum = crc32(bytes.data(), bytes.size());
-    bytes.push_back(static_cast<std::uint8_t>(checksum >> 24U));
-    bytes.push_back(static_cast<std::uint8_t>(checksum >> 16U));
-    bytes.push_back(static_cast<std::uint8_t>(checksum >> 8U));
-    bytes.push_back(static_cast<std::uint8_t>(checksum));
-    return bytes;
+    std::array<std::uint8_t, kHeaderSize> header{};
+    std::copy(kMagic.begin(), kMagic.end(), header.begin());
+    for (int i=0;i<8;++i) {
+        header[4+i]=static_cast<std::uint8_t>(snapshot.last_included_index >> (56-8*i));
+        header[12+i]=static_cast<std::uint8_t>(snapshot.last_included_term >> (56-8*i));
+        header[20+i]=static_cast<std::uint8_t>(static_cast<std::uint64_t>(snapshot.state.size()) >> (56-8*i));
+    }
+    return header;
 }
+std::uint32_t crc32_update(std::uint32_t crc, const std::uint8_t* data, std::size_t size) {
+    for (std::size_t i=0;i<size;++i) {
+        crc ^= data[i];
+        for (int bit=0;bit<8;++bit) crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));
+    }
+    return crc;
+}
+void write_all(int fd, const std::uint8_t* data, std::size_t size) {
+    std::size_t offset=0;
+    while(offset<size) {
+        const auto count=::write(fd,data+offset,size-offset);
+        if(count<0&&errno==EINTR)continue;
+        if(count<=0)throw std::system_error(errno,std::generic_category(),"write Raft snapshot");
+        offset+=static_cast<std::size_t>(count);
+    }
+}
+
 void write_all(int fd, const std::vector<std::uint8_t>& bytes) {
     std::size_t offset = 0;
     while (offset < bytes.size()) {
@@ -85,7 +97,7 @@ std::optional<RaftSnapshot> RaftSnapshotStore::load() const {
 }
 
 void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
-    const auto bytes = encode(snapshot);
+    const auto header = make_header(snapshot);
     std::lock_guard lock(mutex_);
     if (snapshot_) {
         if (snapshot.last_included_index < snapshot_->last_included_index ||
@@ -102,7 +114,17 @@ void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
     const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft snapshot");
     try {
-        write_all(fd, bytes);
+        std::uint32_t crc=crc32_update(0xffffffffU,header.data(),header.size());
+        write_all(fd,header.data(),header.size());
+        if(!snapshot.state.empty()) {
+            crc=crc32_update(crc,snapshot.state.data(),snapshot.state.size());
+            write_all(fd,snapshot.state.data(),snapshot.state.size());
+        }
+        const auto checksum=~crc;
+        const std::array<std::uint8_t,4> trailer{
+            static_cast<std::uint8_t>(checksum>>24U),static_cast<std::uint8_t>(checksum>>16U),
+            static_cast<std::uint8_t>(checksum>>8U),static_cast<std::uint8_t>(checksum)};
+        write_all(fd,trailer.data(),trailer.size());
         if (::fsync(fd) < 0)
             throw std::system_error(errno, std::generic_category(), "fsync temporary Raft snapshot");
         if (::close(fd) < 0)
