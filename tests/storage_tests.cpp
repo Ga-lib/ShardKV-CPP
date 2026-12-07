@@ -103,26 +103,26 @@ int main() {
                         "Raft log should expose its durable last index and term");
                 require(handler.commit_index()==1,
                         "follower commit index must advance only to leaderCommit and local last index");
-                response=handler.handle({1,"leader-a",1,1,{{1,"SET b 2"},{2,"SET c 3"}},1});
+                response=handler.handle({2,"leader-a",1,1,{{1,"SET b 2"},{2,"SET c 3"}},1});
                 require(response.success&&log.last_index()==3&&log.last_term()==2,
                         "matching entries should be retained and new suffix appended");
                 require(handler.commit_index()==1,
                         "commit index must be bounded by leaderCommit");
-                response=handler.handle({1,"leader-a",1,99,{},3});
+                response=handler.handle({2,"leader-a",1,99,{},3});
                 require(!response.success,
                         "AppendEntries must reject a mismatched previous-log term");
-                response=handler.handle({1,"leader-a",4,2,{},3});
+                response=handler.handle({2,"leader-a",4,2,{},3});
                 require(!response.success,
                         "AppendEntries must reject a previous-log index beyond local end");
-                response=handler.handle({0,"stale-leader",0,0,{},3});
+                response=handler.handle({1,"stale-leader",0,0,{},3});
                 require(!response.success&&response.term==1,
                         "AppendEntries must reject stale leader terms");
-                response=handler.handle({2,"leader-b",1,1,{{2,"SET b replacement"}},3});
+                response=handler.handle({3,"leader-b",1,1,{{2,"SET b replacement"}},3});
                 require(response.success&&log.last_index()==2&&log.last_term()==2,
                         "uncommitted conflicting suffix must be truncated and replaced");
                 require(handler.commit_index()==2,
                         "commit index must never exceed the resulting local log end");
-                response=handler.handle({2,"leader-b",1,1,{{1,"SET b invalid"}},3});
+                response=handler.handle({3,"leader-b",1,1,{{1,"SET b invalid"}},3});
                 require(!response.success&&log.last_index()==2&&handler.commit_index()==2,
                         "AppendEntries must not overwrite an already committed entry");
             }
