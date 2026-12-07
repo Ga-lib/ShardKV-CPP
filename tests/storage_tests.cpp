@@ -1083,12 +1083,6 @@ int main() {
                     survivors[1]->engine.get("failover")=="recovered",
                     "post-failover committed write must eventually apply on both survivors");
             auto* isolated_follower=replacement==survivors[0]?survivors[1]:survivors[0];
-            const auto node_id=[](const TestRaftRuntimeNode* node) {
-                if (node->node.is_configured_peer("n1") && node->node.is_configured_peer("n2") &&
-                    node->node.is_configured_peer("n3")) return std::string("unknown");
-                return std::string{};
-            };
-            (void)node_id;
             const auto id_of=[&](const TestRaftRuntimeNode* node) {
                 if (node==&n1) return std::string("n1");
                 if (node==&n2) return std::string("n2");
