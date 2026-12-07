@@ -4,6 +4,7 @@
 #include "shardkv/replication/request_vote.hpp"
 #include "shardkv/replication/raft_log.hpp"
 #include "shardkv/replication/raft_commit_index.hpp"
+#include "shardkv/replication/raft_state_machine.hpp"
 #include "shardkv/replication/append_entries.hpp"
 #include "shardkv/replication/leader_node.hpp"
 #include "shardkv/replication/replica_log.hpp"
@@ -181,7 +182,7 @@ int main() {
             {
                 RaftLog log(log_path);
                 log.replace_suffix(1, {{1, "SET account balance 125"}, {1, "SET greeting hello world"}, {1, "DELETE obsolete"}});
-                Engine engine(engine_dir);
+                shardkv::Engine engine(engine_dir);
                 RaftCommitIndexStore applied(applied_path);
                 RaftStateMachine machine(engine, applied);
                 require(machine.apply_committed(log, 2) == 2,
