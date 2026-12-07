@@ -168,6 +168,10 @@ std::size_t RaftNode::quorum_size() const {
     std::lock_guard lock(mutex_);
     return configuration_->quorum_size();
 }
+bool RaftNode::is_voter() const {
+    std::lock_guard lock(mutex_);
+    return configuration_->contains(node_id_);
+}
 
 void RaftNode::set_configuration(const RaftConfiguration& configuration) {
     std::lock_guard lock(mutex_);
