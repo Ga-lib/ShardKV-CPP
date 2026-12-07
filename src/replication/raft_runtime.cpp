@@ -278,10 +278,21 @@ void RaftClusterRuntime::change_configuration(
             throw std::logic_error("a different joint configuration is already committed");
         joint = current;
     }
-    const auto committed_joint = configurations_->configuration();
+    auto committed_joint = configurations_->configuration();
+    if (committed_joint.phase()==RaftConfiguration::Phase::Stable &&
+        committed_joint.members()==joint.new_members()) return;
     if (committed_joint.phase() != RaftConfiguration::Phase::Joint ||
         committed_joint.new_members() != joint.new_members())
         throw std::runtime_error("joint configuration was not durably applied");
+    const auto leadership_deadline=std::chrono::steady_clock::now()+timeout;
+    while (!is_leader()) {
+        committed_joint=configurations_->configuration();
+        if (committed_joint.phase()==RaftConfiguration::Phase::Stable &&
+            committed_joint.members()==joint.new_members()) return;
+        if (std::chrono::steady_clock::now()>=leadership_deadline)
+            throw std::runtime_error("joint configuration committed; retry finalization on the current Raft leader");
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     auto finalized = committed_joint;
     finalized.finalize();
     std::uint64_t final_index=0;
