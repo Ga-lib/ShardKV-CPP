@@ -26,6 +26,7 @@ public:
     [[nodiscard]] std::uint64_t advance_commit();
     [[nodiscard]] std::uint64_t commit_index() const;
     [[nodiscard]] std::size_t quorum_size() const;
+    [[nodiscard]] bool has_quorum(const std::set<std::string>& acknowledgements) const;
     // Replace the active voter set after the corresponding configuration
     // entry has been committed and applied by the embedding Raft runtime.
     void set_configuration(const RaftConfiguration& configuration);

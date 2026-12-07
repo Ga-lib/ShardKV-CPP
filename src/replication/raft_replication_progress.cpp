@@ -75,6 +75,10 @@ std::size_t RaftReplicationProgress::quorum_size() const {
     std::lock_guard lock(mutex_);
     return configuration_->quorum_size();
 }
+bool RaftReplicationProgress::has_quorum(const std::set<std::string>& acknowledgements) const {
+    std::lock_guard lock(mutex_);
+    return configuration_->has_quorum(acknowledgements);
+}
 void RaftReplicationProgress::set_configuration(const RaftConfiguration& configuration) {
     std::lock_guard lock(mutex_);
     const auto members=configuration.members();

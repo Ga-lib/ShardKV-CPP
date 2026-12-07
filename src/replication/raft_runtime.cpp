@@ -87,7 +87,7 @@ std::optional<std::string> RaftClusterRuntime::linearizable_get(const std::strin
     const auto acknowledgements=replicate_round();
     if(!is_leader()||node_.current_term()!=term)
         throw std::runtime_error("leadership lost during linearizable read");
-    if(acknowledgements<progress_.quorum_size())
+    if(!progress_.has_quorum(acknowledgements))
         throw std::runtime_error("linearizable read could not confirm a quorum");
     return state_machine_.get(key);
 }
@@ -333,10 +333,10 @@ void RaftClusterRuntime::campaign(){
     }
     if(node_.role()==RaftRole::Leader){activate_leadership(term);apply_committed();}
 }
-std::size_t RaftClusterRuntime::replicate_round(){
+std::set<std::string> RaftClusterRuntime::replicate_round(){
     std::lock_guard replication_lock(replication_mutex_);
     reap_snapshot_transfers();
-    std::size_t acknowledgements=1;
+    std::set<std::string> acknowledgements{node_id_};
     const auto term=node_.current_term();
     std::vector<RaftPeerConfig> peers;
     {std::lock_guard peers_lock(peers_mutex_);peers=peers_;}
@@ -345,7 +345,6 @@ std::size_t RaftClusterRuntime::replicate_round(){
         auto next=progress_.next_index(peer.id);
         const auto last=log_.last_index();
         if(next>last+1){progress_.record_failure(peer.id,last+1);next=last+1;}
-        bool peer_acknowledged=false;
         if(next<=log_.base_index()) {
             const auto snapshot=snapshots_.load();
             if(!snapshot||snapshot->last_included_index<log_.base_index())continue;
@@ -364,7 +363,7 @@ std::size_t RaftClusterRuntime::replicate_round(){
             const auto response=send_append_entries(peer.endpoint,request);
             if(response.term>term){node_.record_vote_response(peer.id,{response.term,false});return acknowledgements;}
             if(response.success) {
-                if(!peer_acknowledged)++acknowledgements;
+                acknowledgements.insert(peer.id);
                 progress_.record_success(peer.id,response.match_index);
                 (void)progress_.advance_commit();
                 apply_committed();

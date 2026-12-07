@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 #include <unordered_map>
+#include <set>
 
 namespace shardkv::replication {
 struct RaftPeerConfig { std::string id; RaftEndpoint endpoint; };
@@ -63,7 +64,7 @@ public:
 private:
     void run();
     void campaign();
-    [[nodiscard]] std::size_t replicate_round();
+    [[nodiscard]] std::set<std::string> replicate_round();
     void activate_leadership(std::uint64_t term);
     void apply_committed();
     void synchronize_committed_configuration();
