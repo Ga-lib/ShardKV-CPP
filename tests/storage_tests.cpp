@@ -92,6 +92,7 @@ struct TestRaftRuntimeNode {
     shardkv::replication::RaftCommitIndexStore commit;
     shardkv::replication::RaftCommitIndexStore applied;
     shardkv::replication::RaftSnapshotStore snapshots;
+    shardkv::replication::RaftSnapshotTransferStore transfers;
     shardkv::replication::RaftStateMachine machine;
     shardkv::replication::AppendEntriesHandler append;
     shardkv::replication::RaftNode node;
@@ -103,12 +104,12 @@ struct TestRaftRuntimeNode {
                         std::uint16_t port, std::size_t snapshot_threshold = 4096)
         : engine(dir / "engine"), metadata(dir / "metadata.bin"), log(dir / "raft.log"),
           commit(dir / "commit.bin"), applied(dir / "applied.bin"),
-          snapshots(dir / "snapshot.bin"), machine(engine, applied), append(metadata, log, commit, machine),
+          snapshots(dir / "snapshot.bin"), transfers(dir / "snapshot.bin"), machine(engine, applied), append(metadata, log, commit, machine),
           node(id, peer_ids, metadata, log, append),
           progress(id, peer_ids, log, commit),
           runtime(std::move(id), std::move(peers), port, node, log, progress, machine, snapshots,
                   std::chrono::milliseconds(120), std::chrono::milliseconds(240),
-                  std::chrono::milliseconds(25), snapshot_threshold) {}
+                  std::chrono::milliseconds(25), snapshot_threshold, &transfers) {}
 };
 }
 

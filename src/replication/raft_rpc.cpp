@@ -170,7 +170,7 @@ SnapshotTransferBeginResponse send_begin_snapshot(const RaftEndpoint&e,std::uint
 SnapshotTransferChunkResponse send_snapshot_chunk(const RaftEndpoint&e,std::uint64_t term,const std::string&leader,const std::string&id,std::uint64_t offset,std::span<const std::uint8_t>bytes){
  if(bytes.empty()||bytes.size()>RaftSnapshotTransferStore::max_chunk_bytes)throw std::length_error("snapshot chunk exceeds 1 MiB");
  std::vector<std::uint8_t>body{5};put64(body,term);put_string(body,leader);put_string(body,id);put64(body,offset);put32(body,static_cast<std::uint32_t>(bytes.size()));body.insert(body.end(),bytes.begin(),bytes.end());
- auto b=call(e,body);Reader r{b};if(r.byte()!=0x85)throw std::runtime_error("unexpected snapshot chunk response");
+ auto b=call(e,body,10);Reader r{b};if(r.byte()!=0x85)throw std::runtime_error("unexpected snapshot chunk response");
  SnapshotTransferChunkResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid snapshot chunk response boolean");x.success=v!=0;x.durable_offset=r.u64();r.finish();return x;
 }
 SnapshotTransferFinishResponse send_finish_snapshot(const RaftEndpoint&e,std::uint64_t term,const std::string&leader,const std::string&id){

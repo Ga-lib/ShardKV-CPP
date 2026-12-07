@@ -44,7 +44,10 @@ SnapshotTransferStatus RaftSnapshotTransferStore::begin(std::string id,std::uint
  if(transfer_){
   const auto&x=*transfer_;
   if(x.transfer_id==requested.transfer_id&&x.last_included_index==index&&x.last_included_term==term&&x.total_bytes==total&&x.checksum==checksum)return x;
-  throw std::runtime_error("another snapshot transfer is already staged");
+  // A valid, current-term leader may supersede a transfer left by an older
+  // leader term. Only one staged transfer is retained to bound disk usage.
+  remove_staging();
+  transfer_.reset();
  }
  int fd=::open(data_path_.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);
  if(fd<0)throw std::system_error(errno,std::generic_category(),"create snapshot staging file");
