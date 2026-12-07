@@ -20,7 +20,7 @@
 namespace {
 void serve_client(int client, shardkv::Engine* engine,
                   shardkv::replication::LeaderNode* leader) {
-    timeval timeout{2,0};
+    timeval timeout{60,0};
     (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::string pending;
     char buffer[4096];
@@ -51,12 +51,12 @@ void serve_client(int client, shardkv::Engine* engine,
             std::size_t sent = 0;
             while (sent < response.size()) {
                 const auto n = ::send(client, response.data() + sent, response.size() - sent, MSG_NOSIGNAL);
-                if (n <= 0) { ::close(client); return; }
+                if (n <= 0) {  return; }
                 sent += static_cast<std::size_t>(n);
             }
         }
     }
-    ::close(client);
+    
 }
 }
 

@@ -55,29 +55,29 @@ void reply(int fd, ApplyResult result, std::uint64_t sequence) {
     (void)send_all(fd,b.data(),b.size());
 }
 void handle_client(int fd, ReplicaLog& log) {
-    timeval timeout{10,0};
+    timeval timeout{60,0};
     (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::array<std::uint8_t,8> header{};
-    if(!receive_all(fd,header.data(),header.size()) || std::memcmp(header.data(),"SKN1",4)!=0){::close(fd);return;}
+    if(!receive_all(fd,header.data(),header.size()) || std::memcmp(header.data(),"SKN1",4)!=0){return;}
     const auto length=get32(header.data()+4);
-    if(length<17 || length>kMaxFrame){reply(fd,ApplyResult::Gap,log.last_sequence());::close(fd);return;}
+    if(length<17 || length>kMaxFrame){reply(fd,ApplyResult::Gap,log.last_sequence());return;}
     std::vector<std::uint8_t> body(length+4);
-    if(!receive_all(fd,body.data(),body.size())){::close(fd);return;}
+    if(!receive_all(fd,body.data(),body.size())){return;}
     const auto expected=get32(body.data()+length);
-    if(crc32(body.data(),length)!=expected){reply(fd,ApplyResult::Gap,log.last_sequence());::close(fd);return;}
+    if(crc32(body.data(),length)!=expected){reply(fd,ApplyResult::Gap,log.last_sequence());return;}
     const auto seq=get64(body.data());
     const auto op=static_cast<Operation>(body[8]);
     const auto key_len=get32(body.data()+9), value_len=get32(body.data()+13);
     if(key_len==0 || key_len>ReplicaLog::max_field_size || value_len>ReplicaLog::max_field_size ||
        static_cast<std::uint64_t>(17)+key_len+value_len!=length){
-        reply(fd,ApplyResult::Gap,log.last_sequence());::close(fd);return;
+        reply(fd,ApplyResult::Gap,log.last_sequence());return;
     }
     const auto* p=reinterpret_cast<const char*>(body.data()+17);
     try {
         const auto result=log.apply(seq,op,std::string_view(p,key_len),std::string_view(p+key_len,value_len));
         reply(fd,result,log.last_sequence());
     } catch (...) { reply(fd,ApplyResult::Gap,log.last_sequence()); }
-    ::close(fd);
+    
 }
 std::vector<std::uint8_t> make_frame(std::uint64_t seq,Operation op,std::string_view key,std::string_view value) {
     if(key.empty() || key.size()>ReplicaLog::max_field_size || value.size()>ReplicaLog::max_field_size)

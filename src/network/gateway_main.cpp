@@ -63,7 +63,7 @@ std::string forward(const Node& node,const std::string& command) {
 }
 
 void serve(int client,const shardkv::routing::Partitioner& router) {
-    timeval timeout{2,0};
+    timeval timeout{60,0};
     (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::string pending;char buffer[4096];
     while(true) {
@@ -93,10 +93,10 @@ void serve(int client,const shardkv::routing::Partitioner& router) {
                 response=std::string("ERROR ")+error.what();
             }
             response.push_back('\n');
-            if(!send_all(client,response)){::close(client);return;}
+            if(!send_all(client,response)){return;}
         }
     }
-    ::close(client);
+    
 }
 
 std::vector<Node> read_nodes(const std::string& path) {
