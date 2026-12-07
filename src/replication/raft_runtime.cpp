@@ -352,7 +352,7 @@ void RaftClusterRuntime::campaign(){
     }
     if (!node_.is_voter()) { election_timer_.reset(); return; }
     const auto term=node_.begin_election();
-    std::clog << "[raft] node=" << node_id_ << " election term=" << term << '\\n';
+    std::clog << "[raft] node=" << node_id_ << " election term=" << term << '\n';
     election_timer_.reset();
     if(node_.role()==RaftRole::Leader){activate_leadership(term);return;}
     const RequestVoteRequest request{term,node_id_,log_.last_index(),log_.last_term()};
@@ -406,7 +406,7 @@ std::set<std::string> RaftClusterRuntime::replicate_round(){
             const auto response=send_append_entries(peer.endpoint,request);
             if(response.term>term){
                 std::clog << "[raft] node=" << node_id_ << " observed higher term=" << response.term
-                          << " from peer=" << peer.id << " while leader term=" << term << '\\n';
+                          << " from peer=" << peer.id << " while leader term=" << term << '\n';
                 node_.record_vote_response(peer.id,{response.term,false});return acknowledgements;
             }
             if(response.success) {
