@@ -40,6 +40,8 @@ public:
     // this node a follower, even when log matching requires a retry.
     [[nodiscard]] AppendEntriesResponse handle_append_entries(
         const AppendEntriesRequest& request);
+    [[nodiscard]] InstallSnapshotResponse handle_install_snapshot(
+        const InstallSnapshotRequest& request, RaftSnapshotStore& snapshots);
 
     [[nodiscard]] RaftRole role() const;
     [[nodiscard]] std::uint64_t current_term() const;

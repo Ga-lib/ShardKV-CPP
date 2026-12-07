@@ -4,6 +4,7 @@
 #include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/raft_metadata.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
+#include "shardkv/replication/raft_snapshot.hpp"
 
 #include <cstdint>
 #include <mutex>
@@ -19,6 +20,17 @@ struct AppendEntriesRequest {
     std::uint64_t prev_log_term{0};
     std::vector<RaftLogEntry> entries;
     std::uint64_t leader_commit{0};
+};
+
+struct InstallSnapshotRequest {
+    std::uint64_t term{0};
+    std::string leader_id;
+    RaftSnapshot snapshot;
+};
+struct InstallSnapshotResponse {
+    std::uint64_t term{0};
+    bool success{false};
+    std::uint64_t last_included_index{0};
 };
 
 struct AppendEntriesResponse {
@@ -38,6 +50,8 @@ public:
                          RaftStateMachine& state_machine);
 
     [[nodiscard]] AppendEntriesResponse handle(const AppendEntriesRequest& request);
+    [[nodiscard]] InstallSnapshotResponse install_snapshot(const InstallSnapshotRequest& request,
+                                                            RaftSnapshotStore& snapshots);
     [[nodiscard]] std::uint64_t commit_index() const;
 
 private:

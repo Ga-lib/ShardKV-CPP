@@ -86,6 +86,31 @@ AppendEntriesResponse AppendEntriesHandler::handle(const AppendEntriesRequest& r
     return {state.current_term,true,matched};
 }
 
+InstallSnapshotResponse AppendEntriesHandler::install_snapshot(const InstallSnapshotRequest& request,
+                                                                 RaftSnapshotStore& snapshots) {
+    std::lock_guard lock(mutex_);
+    if(request.term==0||request.leader_id.empty()||request.leader_id.size()>1024)
+        throw std::invalid_argument("invalid InstallSnapshot leader or term");
+    if(!state_machine_||!durable_commit_index_)
+        throw std::logic_error("InstallSnapshot requires durable commit and state-machine stores");
+    const auto state=metadata_.state();
+    if(request.term<state.current_term)return {state.current_term,false,request.snapshot.last_included_index};
+    const auto index=request.snapshot.last_included_index;
+    const auto term=request.snapshot.last_included_term;
+    if(index<commit_index_||index<state_machine_->last_applied()||index<log_.base_index())
+        return {state.current_term,false,index};
+    if(index==log_.base_index()&&term!=log_.base_term())
+        throw std::invalid_argument("snapshot conflicts with compacted log boundary");
+    state_machine_->restore_snapshot(request.snapshot,snapshots);
+    if(index>log_.base_index()) {
+        if(index<=log_.last_index()&&log_.term_at(index)==term)log_.compact_prefix(index,term);
+        else log_.install_snapshot_boundary(index,term);
+    }
+    if(index>commit_index_)durable_commit_index_->persist(index);
+    commit_index_=index;
+    return {state.current_term,true,index};
+}
+
 std::uint64_t AppendEntriesHandler::commit_index() const {
     std::lock_guard lock(mutex_);
     return commit_index_;
