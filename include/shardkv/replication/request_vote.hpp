@@ -29,7 +29,8 @@ public:
     [[nodiscard]] RequestVoteResponse handle(
         const RequestVoteRequest& request,
         std::uint64_t local_last_log_index,
-        std::uint64_t local_last_log_term);
+        std::uint64_t local_last_log_term,
+    bool local_node_is_voter = true);
 
 private:
     RaftMetadataStore& metadata_;

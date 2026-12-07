@@ -66,7 +66,8 @@ RequestVoteResponse RaftNode::handle_request_vote(const RequestVoteRequest& requ
     if (!configuration_->contains(request.candidate_id) || request.candidate_id == node_id_)
         throw std::invalid_argument("RequestVote candidate is outside configured membership");
     const auto before = metadata_.state().current_term;
-    const auto response = request_vote_.handle(request, log_.last_index(), log_.last_term());
+    const auto response = request_vote_.handle(request, log_.last_index(), log_.last_term(),
+                                               configuration_->contains(node_id_));
     if (response.vote_granted) activity_generation_.fetch_add(1);
     if (response.term > before) {
         role_ = RaftRole::Follower;

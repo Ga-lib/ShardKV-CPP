@@ -196,6 +196,27 @@ void test_joint_consensus_commit_quorum(const std::filesystem::path& root) {
             "a leader removed by final configuration must not continue using its progress tracker");
 }
 
+void test_non_voter_bootstrap_does_not_vote(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto dir=root/"raft-non-voter";
+    RaftMetadataStore metadata(dir/"metadata.bin");
+    RaftLog log(dir/"log.bin");
+    RaftCommitIndexStore commit(dir/"commit.bin");
+    RaftConfigurationStore configurations(dir/"configuration.bin");
+    configurations.persist(RaftConfiguration({"a","b","c"}));
+    AppendEntriesHandler append(metadata,log,commit);
+    RaftNode learner("d",{"a","b","c"},metadata,log,append,configurations);
+    const auto response=learner.handle_request_vote({1,"a",0,0});
+    require(!response.vote_granted&&metadata.state().current_term==1&&
+            !metadata.state().voted_for,
+            "a bootstrapped non-voter must observe higher terms without granting votes");
+    auto joint=RaftConfiguration({"a","b","c"});
+    joint.begin_joint({"a","c","d"});
+    learner.set_configuration(joint);
+    const auto promoted=learner.handle_request_vote({2,"a",0,0});
+    require(promoted.vote_granted&&metadata.state().voted_for==std::optional<std::string>("a"),
+            "a node must become eligible to vote after the committed joint configuration includes it");
+}
 void test_raft_joint_election_quorum(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto dir=root/"raft-joint-election";
@@ -474,6 +495,7 @@ int main() {
     try {
         test_raft_joint_configuration();
         test_raft_joint_election_quorum(root);
+        test_non_voter_bootstrap_does_not_vote(root);
         test_raft_configuration_durability(root/"raft-config-test");
         test_committed_raft_configuration_log_entry(root/"raft-config-entry-test");
         test_replay_committed_configuration_after_restart(root);

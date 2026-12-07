@@ -7,7 +7,8 @@ namespace shardkv::replication {
 RequestVoteResponse RequestVoteHandler::handle(
     const RequestVoteRequest& request,
     std::uint64_t local_last_log_index,
-    std::uint64_t local_last_log_term) {
+    std::uint64_t local_last_log_term,
+    bool local_node_is_voter) {
     std::lock_guard lock(mutex_);
     if (request.term == 0)
         throw std::invalid_argument("Raft RequestVote term must be positive");
@@ -24,6 +25,9 @@ RequestVoteResponse RequestVoteHandler::handle(
         metadata_.persist(request.term, std::nullopt);
         state = metadata_.state();
     }
+
+    if (!local_node_is_voter)
+        return {state.current_term, false};
 
     const bool candidate_log_is_current =
         request.last_log_term > local_last_log_term ||
