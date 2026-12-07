@@ -88,7 +88,7 @@ int main(int argc,char**argv){
         shardkv::replication::AppendEntriesHandler append(metadata,log,commit,machine);
         shardkv::replication::RaftNode node(node_id,peer_ids,metadata,log,append);
         shardkv::replication::RaftReplicationProgress progress(node_id,peer_ids,log,commit);
-        shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine);
+        shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots);
         shardkv::network::install_shutdown_handlers();runtime.start();
         const int listener=::socket(AF_INET,SOCK_STREAM,0);if(listener<0)throw std::runtime_error("client socket creation failed");
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));

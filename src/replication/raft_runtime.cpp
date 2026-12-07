@@ -135,7 +135,6 @@ std::size_t RaftClusterRuntime::replicate_round(){
         auto next=progress_.next_index(peer.id);
         const auto last=log_.last_index();
         if(next>last+1){progress_.record_failure(peer.id,last+1);next=last+1;}
-        const auto prev=next-1;
         bool peer_acknowledged=false;
         if(next<=log_.base_index()) {
             const auto snapshot=snapshots_.load();
