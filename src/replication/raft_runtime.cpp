@@ -376,6 +376,11 @@ std::set<std::string> RaftClusterRuntime::replicate_round(){
     const auto term=node_.current_term();
     std::vector<RaftPeerConfig> peers;
     {std::lock_guard peers_lock(peers_mutex_);peers=peers_;}
+    // Contact the best-caught-up peers first. A slow or unavailable endpoint
+    // must not delay heartbeats to the voters currently keeping quorum alive.
+    std::stable_sort(peers.begin(),peers.end(),[&](const auto& left,const auto& right) {
+        return progress_.match_index(left.id)>progress_.match_index(right.id);
+    });
     for(const auto&peer:peers){
         if(node_.role()!=RaftRole::Leader||node_.current_term()!=term)return acknowledgements;
         auto next=progress_.next_index(peer.id);
