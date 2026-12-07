@@ -390,6 +390,38 @@ int main() {
         require(rejected_trailing_ack,
                 "outbox recovery must reject acknowledgement checkpoints with trailing bytes");
 
+        const auto verify_bad_ack = [&](const std::string& suffix, const auto& corrupt) {
+            const auto bad_log = root / ("bad-ack-" + suffix + ".wal");
+            std::filesystem::copy_file(outbox_path, bad_log,
+                                       std::filesystem::copy_options::overwrite_existing);
+            const auto bad_ack = std::filesystem::path(bad_log.string() + ".ack");
+            std::filesystem::copy_file(outbox_path.string() + ".ack", bad_ack,
+                                       std::filesystem::copy_options::overwrite_existing);
+            corrupt(bad_ack);
+            bool rejected = false;
+            try { shardkv::replication::LeaderOutbox invalid(bad_log); }
+            catch (const std::runtime_error&) { rejected = true; }
+            require(rejected, "outbox recovery must reject malformed acknowledgement checkpoints");
+        };
+        verify_bad_ack("truncated", [](const std::filesystem::path& path) {
+            std::filesystem::resize_file(path, 15);
+        });
+        verify_bad_ack("magic", [](const std::filesystem::path& path) {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            file.put('X');
+            require(static_cast<bool>(file), "test should corrupt acknowledgement magic");
+        });
+        verify_bad_ack("checksum", [](const std::filesystem::path& path) {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            file.seekp(12);
+            char byte{};
+            file.seekg(12);
+            file.get(byte);
+            file.seekp(12);
+            file.put(static_cast<char>(byte ^ 0x01));
+            require(static_cast<bool>(file), "test should corrupt acknowledgement checksum");
+        });
+
         ::kill(replica_pid,SIGTERM);
         int status=0; (void)::waitpid(replica_pid,&status,0); replica_pid=-1;
         {
