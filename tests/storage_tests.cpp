@@ -205,7 +205,10 @@ int main() {
             incoming.state.insert(incoming.state.end(),{'a','l','p','h','a'});
             put32(incoming.state,5);
             incoming.state.insert(incoming.state.end(),{'v','a','l','u','e'});
-            const auto installed=follower.handle_install_snapshot({2,"leader",incoming},follower_snapshots);
+            RaftRpcServer rpc_server(unused_port(),follower,follower_snapshots);
+            rpc_server.start();
+            const RaftEndpoint endpoint{"127.0.0.1",rpc_server.port()};
+            const auto installed=send_install_snapshot(endpoint,{2,"leader",incoming});
             require(installed.success&&installed.term==2&&installed.last_included_index==2,
                     "follower should acknowledge a valid current-term snapshot");
             require(follower_engine.get("alpha")=="value"&&!follower_engine.get("stale"),
@@ -215,8 +218,9 @@ int main() {
                     "matching snapshot installation must compact only the covered log prefix");
             require(follower_commit.value()==2&&follower_applied.value()==2,
                     "snapshot installation must durably advance commit and applied indexes");
-            const auto stale=follower.handle_install_snapshot({1,"leader",incoming},follower_snapshots);
+            const auto stale=send_install_snapshot(endpoint,{1,"leader",incoming});
             require(!stale.success&&stale.term==2,"follower must reject stale-term snapshot installation");
+            rpc_server.stop();
         }
 
         {
