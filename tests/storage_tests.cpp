@@ -170,6 +170,60 @@ int main() {
             require(rejected,"Raft log recovery must reject checksum corruption");
         }
 
+
+        {
+            using namespace shardkv::replication;
+            const auto state_dir = root / "raft-state-machine";
+            const auto log_path = state_dir / "raft.log";
+            const auto applied_path = state_dir / "applied.bin";
+            const auto engine_dir = state_dir / "engine";
+            std::filesystem::create_directories(state_dir);
+            {
+                RaftLog log(log_path);
+                log.replace_suffix(1, {{1, "SET account balance 125"}, {1, "SET greeting hello world"}, {1, "DELETE obsolete"}});
+                Engine engine(engine_dir);
+                RaftCommitIndexStore applied(applied_path);
+                RaftStateMachine machine(engine, applied);
+                require(machine.apply_committed(log, 2) == 2,
+                        "state machine must apply only the committed prefix");
+                require(engine.get("account") == "balance 125" &&
+                        engine.get("greeting") == "hello world",
+                        "state machine SET must preserve spaces in values");
+                require(machine.last_applied() == 2,
+                        "state machine must durably record its applied index");
+                require(machine.apply_committed(log, 2) == 0,
+                        "reapplying an already applied prefix must be a no-op");
+            }
+            {
+                RaftLog log(log_path);
+                Engine engine(engine_dir);
+                RaftCommitIndexStore applied(applied_path);
+                RaftStateMachine machine(engine, applied);
+                require(machine.apply_committed(log, 3) == 1,
+                        "state machine must continue from its durable applied index after restart");
+                require(!engine.get("obsolete"),
+                        "state machine DELETE must remove the key");
+                require(machine.last_applied() == 3,
+                        "state machine applied index must survive restart");
+                bool rejected = false;
+                try { (void)machine.apply_committed(log, 4); }
+                catch (const std::out_of_range&) { rejected = true; }
+                require(rejected, "state machine must reject commits beyond the recovered log");
+            }
+            {
+                RaftLog log(log_path);
+                log.replace_suffix(4, {{1, "INVALID command"}});
+                Engine engine(engine_dir);
+                RaftCommitIndexStore applied(applied_path);
+                RaftStateMachine machine(engine, applied);
+                bool rejected = false;
+                try { (void)machine.apply_committed(log, 4); }
+                catch (const std::invalid_argument&) { rejected = true; }
+                require(rejected && machine.last_applied() == 3,
+                        "unsupported commands must not advance the applied index");
+            }
+        }
+
         {
             using namespace shardkv::replication;
             const auto vote_path = root / "raft" / "request-vote.bin";
