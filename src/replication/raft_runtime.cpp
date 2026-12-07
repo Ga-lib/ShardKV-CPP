@@ -270,6 +270,7 @@ void RaftClusterRuntime::activate_leadership(std::uint64_t term){
     wake_.notify_all();
 }
 void RaftClusterRuntime::campaign(){
+    synchronize_committed_configuration();
     const auto term=node_.begin_election();
     election_timer_.reset();
     if(node_.role()==RaftRole::Leader){activate_leadership(term);return;}
