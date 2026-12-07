@@ -95,6 +95,7 @@ struct TestRaftRuntimeNode {
     shardkv::replication::RaftCommitIndexStore applied;
     shardkv::replication::RaftSnapshotStore snapshots;
     shardkv::replication::RaftSnapshotTransferStore transfers;
+    shardkv::replication::RaftConfigurationStore configurations;
     shardkv::replication::RaftStateMachine machine;
     shardkv::replication::AppendEntriesHandler append;
     shardkv::replication::RaftNode node;
@@ -106,12 +107,14 @@ struct TestRaftRuntimeNode {
                         std::uint16_t port, std::size_t snapshot_threshold = 4096)
         : engine(dir / "engine"), metadata(dir / "metadata.bin"), log(dir / "raft.log"),
           commit(dir / "commit.bin"), applied(dir / "applied.bin"),
-          snapshots(dir / "snapshot.bin"), transfers(dir / "snapshot.bin"), machine(engine, applied), append(metadata, log, commit, machine),
-          node(id, peer_ids, metadata, log, append),
+          snapshots(dir / "snapshot.bin"), transfers(dir / "snapshot.bin"),
+          configurations(dir / "configuration.bin"), machine(engine, applied, configurations),
+          append(metadata, log, commit, machine),
+          node(id, peer_ids, metadata, log, append, configurations),
           progress(id, peer_ids, log, commit),
           runtime(std::move(id), std::move(peers), port, node, log, progress, machine, snapshots,
                   std::chrono::milliseconds(750), std::chrono::milliseconds(1500),
-                  std::chrono::milliseconds(25), snapshot_threshold, &transfers) {}
+                  std::chrono::milliseconds(25), snapshot_threshold, &transfers, &configurations) {}
 };
 }
 
@@ -220,6 +223,24 @@ void test_raft_joint_election_quorum(const std::filesystem::path& root) {
             "removed voters must not receive votes after final configuration");
 }
 
+void test_runtime_activates_committed_configuration(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    const auto b_port=unused_port(),c_port=unused_port(),d_port=unused_port();
+    TestRaftRuntimeNode node(root/"raft-runtime-commit-config","a",{"b","c"},
+        {{"b",endpoint(b_port)},{"c",endpoint(c_port)}},unused_port());
+    RaftConfiguration joint({"a","b","c"});
+    joint.begin_joint({"a","c","d"});
+    node.log.replace_suffix(1,{{1,RaftConfigurationLogEntry::encode(joint)}});
+    require(node.machine.apply_committed(node.log,1)==1,
+            "committed joint configuration must apply to durable configuration store");
+    node.runtime.register_peer_endpoints({{"d",endpoint(d_port)}});
+    require(node.node.is_configured_peer("d")&&node.node.is_configured_peer("b")&&
+            node.runtime.peer_count()==3,
+            "runtime must activate committed joint membership when the new endpoint is registered");
+    require(node.progress.quorum_size()==4,
+            "runtime replication progress must adopt the joint dual-majority quorum");
+}
 void test_raft_runtime_endpoint_reconfiguration(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto p1=unused_port(),p2=unused_port(),p3=unused_port();
