@@ -44,15 +44,17 @@ std::vector<std::uint8_t> envelope(const char magic[4],const std::vector<std::ui
  std::vector<std::uint8_t> f(magic,magic+4);put32(f,static_cast<std::uint32_t>(body.size()));
  f.insert(f.end(),body.begin(),body.end());put32(f,crc32(body.data(),body.size()));return f;
 }
-bool recv_frame(int fd,const char magic[4],std::vector<std::uint8_t>&body){
+bool recv_frame(int fd,const char magic[4],std::vector<std::uint8_t>&body,bool server_side=false){
  std::array<std::uint8_t,8>h{};if(!read_all(fd,h.data(),h.size()))return false;
  if(std::memcmp(h.data(),magic,4)!=0)return false;
  const auto n=get32(h.data()+4);if(n==0||n>kMaxRpcFrame)return false;
  std::vector<std::uint8_t> all(n+4);
  if(!read_all(fd,all.data(),1))return false;
- timeval tv{all[0]==3?60:3,0};
- (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
- (void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+ if(server_side) {
+  timeval tv{all[0]==3?60:3,0};
+  (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+  (void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+ }
  if(n+3>0&&!read_all(fd,all.data()+1,n+3))return false;
  if(crc32(all.data(),n)!=get32(all.data()+n))return false;
  body.assign(all.begin(),all.begin()+n);return true;
@@ -115,7 +117,7 @@ std::vector<std::uint8_t> call(const RaftEndpoint&e,const std::vector<std::uint8
 void serve_one(int fd,RaftNode&node,RaftSnapshotStore&snapshots,RaftSnapshotTransferStore*transfers){
  timeval tv{3,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
  std::vector<std::uint8_t>body;
- if(!recv_frame(fd,"SKR1",body))return;
+ if(!recv_frame(fd,"SKR1",body,true))return;
  std::vector<std::uint8_t>response;
  try{
   Reader r{body};const auto type=r.byte();
