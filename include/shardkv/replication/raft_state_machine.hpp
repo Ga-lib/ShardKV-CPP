@@ -18,6 +18,8 @@ public:
                      RaftConfigurationStore& configurations);
     RaftStateMachine(Engine& engine, RaftCommitIndexStore& applied_index,
                      RaftSnapshotStore& snapshots);
+    RaftStateMachine(Engine& engine, RaftCommitIndexStore& applied_index,
+                     RaftSnapshotStore& snapshots, RaftConfigurationStore& configurations);
     static void validate_command(std::string_view command);
     std::uint64_t apply_committed(const RaftLog& log, std::uint64_t commit_index);
     [[nodiscard]] std::uint64_t last_applied() const { return applied_index_.value(); }

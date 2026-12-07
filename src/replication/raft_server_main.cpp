@@ -6,6 +6,7 @@
 #include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
 #include "shardkv/replication/raft_snapshot.hpp"
+#include "shardkv/replication/raft_configuration.hpp"
 #include "shardkv/replication/raft_snapshot_transfer.hpp"
 #include "shardkv/replication/append_entries.hpp"
 #include <arpa/inet.h>
@@ -75,6 +76,7 @@ int main(int argc,char**argv){
         shardkv::replication::RaftCommitIndexStore commit(directory/"commit-index.bin");
         shardkv::replication::RaftCommitIndexStore applied(directory/"last-applied.bin");
         shardkv::replication::RaftSnapshotStore snapshots(directory/"raft-snapshot.bin");
+        shardkv::replication::RaftConfigurationStore configurations(directory/"raft-configuration.bin");
         shardkv::replication::RaftSnapshotTransferStore transfers(directory/"raft-snapshot.bin");
         if (const auto snapshot = snapshots.load()) {
             const auto index=snapshot->last_included_index;
@@ -86,7 +88,7 @@ int main(int argc,char**argv){
             }
             if(index>commit.value())commit.persist(index);
         }
-        shardkv::replication::RaftStateMachine machine(engine,applied,snapshots);
+        shardkv::replication::RaftStateMachine machine(engine,applied,snapshots,configurations);
         shardkv::replication::AppendEntriesHandler append(metadata,log,commit,machine);
         shardkv::replication::RaftNode node(node_id,peer_ids,metadata,log,append);
         shardkv::replication::RaftReplicationProgress progress(node_id,peer_ids,log,commit);

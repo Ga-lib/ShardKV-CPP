@@ -43,6 +43,12 @@ RaftStateMachine::RaftStateMachine(Engine& engine,RaftCommitIndexStore& applied_
     const auto snapshot=snapshots.load();
     if(snapshot&&snapshot->last_included_index>applied_index_.value())restore_snapshot(*snapshot,snapshots);
 }
+RaftStateMachine::RaftStateMachine(Engine& engine,RaftCommitIndexStore& applied_index,
+                                   RaftSnapshotStore& snapshots,RaftConfigurationStore& configurations)
+    :engine_(engine),applied_index_(applied_index),configurations_(&configurations) {
+    const auto snapshot=snapshots.load();
+    if(snapshot&&snapshot->last_included_index>applied_index_.value())restore_snapshot(*snapshot,snapshots);
+}
 void RaftStateMachine::validate_command(std::string_view command) {
     if(command=="NOOP")return;
     constexpr std::string_view set_prefix="SET ",delete_prefix="DELETE ";
