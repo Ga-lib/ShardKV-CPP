@@ -638,7 +638,10 @@ int main() {
             initial_follower->runtime.start();
             const auto snapshot_catchup_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
             while(std::chrono::steady_clock::now()<snapshot_catchup_deadline &&
-                  initial_follower->engine.get("snapshot-key")!="snapshot-value")
+                  (initial_follower->engine.get("snapshot-key")!="snapshot-value"||
+                   initial_follower->log.base_index()!=snapshot.last_included_index||
+                   initial_follower->runtime.commit_index()<snapshot.last_included_index||
+                   initial_follower->runtime.last_applied()<snapshot.last_included_index))
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             if(initial_follower->engine.get("snapshot-key")!="snapshot-value"||
                initial_follower->log.base_index()!=snapshot.last_included_index) {
