@@ -391,6 +391,9 @@ int main() {
             try { (void)initial_follower->runtime.linearizable_get("cluster"); }
             catch(const std::runtime_error&) { follower_read_rejected=true; }
             require(follower_read_rejected,"followers must reject reads without a leader quorum barrier");
+            require(shardkv::execute_command(initial_follower->runtime,initial_follower->engine,
+                    shardkv::parse_command("GET cluster")).starts_with("NOT_LEADER leader_id="),
+                    "client protocol must return a leader hint for follower reads");
             require(shardkv::execute_command(leader->runtime,leader->engine,
                     shardkv::parse_command("SET cluster replicated"))=="OK",
                     "client SET must return only after durable quorum commit");

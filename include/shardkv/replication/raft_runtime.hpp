@@ -37,6 +37,7 @@ public:
     [[nodiscard]] std::uint64_t propose(std::string command,
                                         std::chrono::milliseconds timeout = std::chrono::seconds(5));
     [[nodiscard]] bool is_leader() const;
+    [[nodiscard]] std::optional<std::string> leader_id() const;
     [[nodiscard]] RaftRole role() const;
     [[nodiscard]] std::uint64_t current_term() const;
     [[nodiscard]] std::uint64_t commit_index() const;

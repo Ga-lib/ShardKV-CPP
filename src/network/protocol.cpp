@@ -85,13 +85,16 @@ std::string execute_command(replication::RaftClusterRuntime& runtime, Engine& en
     switch (command.type) {
     case Command::Type::Ping: return "PONG";
     case Command::Type::Set:
+        if(!runtime.is_leader()) return "NOT_LEADER leader_id=" + runtime.leader_id().value_or("unknown");
         (void)runtime.propose("SET " + command.key + " " + command.value);
         return "OK";
     case Command::Type::Get: {
+        if(!runtime.is_leader()) return "NOT_LEADER leader_id=" + runtime.leader_id().value_or("unknown");
         const auto value = runtime.linearizable_get(command.key);
         return value ? "VALUE " + *value : "NOT_FOUND";
     }
     case Command::Type::Delete:
+        if(!runtime.is_leader()) return "NOT_LEADER leader_id=" + runtime.leader_id().value_or("unknown");
         (void)runtime.propose("DELETE " + command.key);
         return "OK";
     case Command::Type::Flush: engine.flush(); return "OK";
@@ -100,6 +103,7 @@ std::string execute_command(replication::RaftClusterRuntime& runtime, Engine& en
         const auto role_name = role == replication::RaftRole::Leader ? "leader" :
                                role == replication::RaftRole::Candidate ? "candidate" : "follower";
         return std::string("INFO role=") + role_name +
+               " leader_id=" + runtime.leader_id().value_or("unknown") +
                " term=" + std::to_string(runtime.current_term()) +
                " commit_index=" + std::to_string(runtime.commit_index()) +
                " last_applied=" + std::to_string(runtime.last_applied());
