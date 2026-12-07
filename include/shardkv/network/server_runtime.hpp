@@ -48,7 +48,10 @@ private:
     void worker() noexcept {
         for(;;){ int fd=-1;
             {std::unique_lock lock(mutex_);ready_.wait(lock,[this]{return stopping_||!queue_.empty();});
-             if(stopping_&&queue_.empty())return;fd=queue_.front();queue_.pop();}
+             if(stopping_ && queue_.empty()) return;
+             fd=queue_.front();
+             queue_.pop();
+            }
             try{handler_(fd);}catch(...){::close(fd);}
         }
     }
