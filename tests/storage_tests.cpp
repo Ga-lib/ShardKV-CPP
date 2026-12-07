@@ -7,6 +7,8 @@
 #include "shardkv/routing/rebalancer.hpp"
 #include "shardkv/storage/engine.hpp"
 
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -424,6 +426,35 @@ int main() {
             file.put(static_cast<char>(byte ^ 0x01));
             require(static_cast<bool>(file), "test should corrupt acknowledgement checksum");
         });
+        {
+            const auto ahead_ack = root / "outbox-ack-ahead.ack";
+            std::filesystem::copy_file(valid_ack_source, ahead_ack,
+                                       std::filesystem::copy_options::overwrite_existing);
+            std::array<std::uint8_t, 8> sequence_bytes{0,0,0,0,0,0,0,3};
+            std::uint32_t crc = 0xffffffffU;
+            for (const auto byte : sequence_bytes) {
+                crc ^= byte;
+                for (int bit = 0; bit < 8; ++bit)
+                    crc = (crc >> 1U) ^ (0xedb88320U & (0U - (crc & 1U)));
+            }
+            crc = ~crc;
+            std::fstream checkpoint(ahead_ack, std::ios::binary | std::ios::in | std::ios::out);
+            checkpoint.seekp(4);
+            checkpoint.write(reinterpret_cast<const char*>(sequence_bytes.data()), 8);
+            for (int shift = 24; shift >= 0; shift -= 8)
+                checkpoint.put(static_cast<char>((crc >> shift) & 0xffU));
+            checkpoint.close();
+            const auto ahead_log = root / "outbox-ack-ahead.wal";
+            std::filesystem::copy_file(outbox_path, ahead_log,
+                                       std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(ahead_ack, ahead_log.string() + ".ack",
+                                       std::filesystem::copy_options::overwrite_existing);
+            bool rejected_ahead_ack = false;
+            try { shardkv::replication::LeaderOutbox invalid(ahead_log); }
+            catch (const std::runtime_error&) { rejected_ahead_ack = true; }
+            require(rejected_ahead_ack,
+                    "outbox recovery must reject an acknowledgement ahead of its log");
+        }
 
         ::kill(replica_pid,SIGTERM);
         int status=0; (void)::waitpid(replica_pid,&status,0); replica_pid=-1;
