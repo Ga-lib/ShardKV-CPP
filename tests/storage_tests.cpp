@@ -1102,8 +1102,16 @@ int main() {
             for (const auto& peer : std::vector<shardkv::replication::RaftPeerConfig>{
                     {"n1",endpoint(p1)},{"n2",endpoint(p2)},{"n3",endpoint(p3)}})
                 if (peer.id!=replacement_id) membership_endpoints.push_back(peer);
-            replacement->runtime.change_configuration(
-                {replacement_id,follower_id},std::move(membership_endpoints),std::chrono::seconds(12));
+            try {
+                replacement->runtime.change_configuration(
+                    {replacement_id,follower_id},std::move(membership_endpoints),std::chrono::seconds(12));
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string("membership transition diagnostic: ") + error.what() +
+                    " leader_term=" + std::to_string(replacement->runtime.current_term()) +
+                    " follower_term=" + std::to_string(isolated_follower->runtime.current_term()) +
+                    " follower_role=" + std::to_string(static_cast<int>(isolated_follower->runtime.role())) +
+                    " follower_commit=" + std::to_string(isolated_follower->runtime.commit_index()));
+            }
             const auto membership_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
             const std::set<std::string> expected_members{replacement_id,follower_id};
             while(std::chrono::steady_clock::now()<membership_deadline) {
