@@ -43,8 +43,11 @@ void sync_path(const std::filesystem::path& path, bool directory=false) {
 }
 std::vector<std::uint8_t> encode(const std::vector<RaftLogEntry>& entries) {
     std::vector<std::uint8_t> bytes(kMagic.begin(),kMagic.end());
+    std::uint64_t previous_term=0;
     for(const auto& entry:entries){
-        if(entry.term==0)throw std::invalid_argument("Raft log entry term must be positive");
+        if(entry.term==0||entry.term<previous_term)
+            throw std::invalid_argument("Raft log entry terms must be positive and non-decreasing");
+        previous_term=entry.term;
         if(entry.command.size()>kMaxCommand)throw std::length_error("Raft command exceeds 1 MiB");
         std::vector<std::uint8_t> body;body.reserve(12+entry.command.size());
         put64(body,entry.term);put32(body,static_cast<std::uint32_t>(entry.command.size()));
@@ -108,6 +111,7 @@ void RaftLog::recover(){
     if(bytes.size()<4||!std::equal(kMagic.begin(),kMagic.end(),bytes.begin()))
         throw std::runtime_error("invalid Raft log header");
     std::size_t offset=4;
+    std::uint64_t previous_term=0;
     while(offset<bytes.size()){
         if(bytes.size()-offset<4)throw std::runtime_error("truncated Raft log record length");
         const auto length=get32(bytes.data()+offset);offset+=4;
@@ -116,8 +120,9 @@ void RaftLog::recover(){
         const auto* body=bytes.data()+offset;
         if(crc32(body,length)!=get32(body+length))throw std::runtime_error("Raft log checksum mismatch");
         const auto term=get64(body);const auto command_size=get32(body+8);
-        if(term==0||command_size>kMaxCommand||command_size+12U!=length)
-            throw std::runtime_error("invalid Raft log entry");
+        if(term==0||term<previous_term||command_size>kMaxCommand||command_size+12U!=length)
+            throw std::runtime_error("invalid or non-monotonic Raft log entry");
+        previous_term=term;
         entries_.push_back({term,std::string(reinterpret_cast<const char*>(body+12),command_size)});
         offset+=length+4;
     }
