@@ -12,7 +12,8 @@ A compact C++20 learning project exploring storage-engine and distributed-system
 - Consistent-hash key routing with configurable virtual nodes and a TCP gateway.
 - Offline, restartable key migration when node membership changes.
 - Checksummed snapshots with WAL boundaries, fsynced WAL writes, and crash recovery.
-- Bounded client connections and receive timeouts for TCP services.
+- Fixed-size TCP worker pools with bounded pending queues, receive timeouts, and SIGINT/SIGTERM shutdown handling.
+- Integration checks that storage, gateway, and replica processes exit cleanly after SIGTERM.
 - Concurrent mixed-workload benchmark with throughput and p50/p95/p99 latency output.
 - Automated tests for local persistence, replica replay, TCP replication, duplicate/conflicting retries, gaps, outbox recovery, follower reconnection, gateway routing, and offline migration.
 

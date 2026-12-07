@@ -12,7 +12,9 @@
 - Sequence gaps and follower restart recovery.
 - Gateway routing across multiple local storage processes.
 - Offline rebalancing, including a pre-copied key and idempotent rerun.
-- Bounded client connection counts and socket receive timeouts are configured in server processes.
+- TCP servers use fixed-size worker pools and bounded pending-connection queues.
+- SIGINT/SIGTERM stops accepting new connections and joins worker threads; active request handlers may finish or exit on their configured receive timeout.
+- Integration tests verify clean process exit after SIGTERM for replica, storage, and gateway processes.
 
 ## Not guaranteed
 
