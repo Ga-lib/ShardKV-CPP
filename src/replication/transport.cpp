@@ -1,4 +1,5 @@
 #include "shardkv/replication/transport.hpp"
+#include "shardkv/network/server_runtime.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -9,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <netdb.h>
+#include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -52,8 +54,7 @@ void reply(int fd, ApplyResult result, std::uint64_t sequence) {
     for(int i=0;i<8;++i)b[5+i]=static_cast<std::uint8_t>((sequence>>(56-8*i))&255U);
     (void)send_all(fd,b.data(),b.size());
 }
-void handle_client(int fd, ReplicaLog& log,std::atomic<std::size_t>& active) {
-    struct Guard { std::atomic<std::size_t>& count; ~Guard(){count.fetch_sub(1);} } guard{active};
+void handle_client(int fd, ReplicaLog& log) {
     timeval timeout{10,0};
     (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::array<std::uint8_t,8> header{};
@@ -130,19 +131,25 @@ void run_replica_server(std::uint16_t port,const std::string& data_directory) {
     int reuse=1; (void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
     sockaddr_in addr{}; addr.sin_family=AF_INET; addr.sin_addr.s_addr=htonl(INADDR_ANY); addr.sin_port=htons(port);
     if(::bind(listener,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))<0 || ::listen(listener,64)<0){
-        ::close(listener); throw std::runtime_error(std::string("replica bind/listen failed: ")+std::strerror(errno));
+        const auto error=errno; ::close(listener);
+        throw std::runtime_error(std::string("replica bind/listen failed: ")+std::strerror(error));
     }
-    std::atomic<std::size_t> active_clients{0};
-    constexpr std::size_t max_clients=128;
-    for(;;){
+    shardkv::network::install_shutdown_handlers();
+    shardkv::network::TcpWorkerPool workers(8,120,[&log](int fd){handle_client(fd,log);});
+    while(!shardkv::network::shutdown_requested) {
+        pollfd ready{listener,POLLIN,0};
+        const int result=::poll(&ready,1,200);
+        if(result<0){if(errno==EINTR)continue;const auto error=errno;::close(listener);
+            throw std::runtime_error(std::string("replica poll failed: ")+std::strerror(error));}
+        if(result==0)continue;
+        if(!(ready.revents&POLLIN)){if(ready.revents&(POLLERR|POLLHUP|POLLNVAL))break;continue;}
         const int client=::accept(listener,nullptr,nullptr);
-        if(client<0){if(errno==EINTR)continue;::close(listener);throw std::runtime_error("replica accept failed");}
-        if(active_clients.fetch_add(1)>=max_clients) {
-            active_clients.fetch_sub(1);
-            ::close(client);
-            continue;
-        }
-        std::thread(handle_client,client,std::ref(log),std::ref(active_clients)).detach();
+        if(client<0){if(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK)continue;
+            const auto error=errno;::close(listener);
+            throw std::runtime_error(std::string("replica accept failed: ")+std::strerror(error));}
+        if(!workers.submit(client))::close(client);
     }
+    ::close(listener);
+    workers.stop();
 }
 } // namespace shardkv::replication
