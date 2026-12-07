@@ -379,6 +379,16 @@ int main() {
                     "outbox sequence and acknowledgement should survive restart");
             require(recovered.pending_count()==0,"recovered outbox should have no pending records");
         }
+        {
+            std::ofstream corrupt_ack(outbox_path.string()+".ack",std::ios::binary|std::ios::app);
+            corrupt_ack.put('x');
+            require(static_cast<bool>(corrupt_ack),"test should append malformed checkpoint data");
+        }
+        bool rejected_trailing_ack=false;
+        try { shardkv::replication::LeaderOutbox invalid(outbox_path); }
+        catch(const std::runtime_error&) { rejected_trailing_ack=true; }
+        require(rejected_trailing_ack,
+                "outbox recovery must reject acknowledgement checkpoints with trailing bytes");
 
         ::kill(replica_pid,SIGTERM);
         int status=0; (void)::waitpid(replica_pid,&status,0); replica_pid=-1;

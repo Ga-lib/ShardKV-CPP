@@ -200,6 +200,8 @@ void LeaderOutbox::recover() {
         in.read(reinterpret_cast<char*>(seq_bytes.data()),8);
         if(!in||magic!=std::array<char,4>{'S','K','A','1'}||!get32(in,checksum))
             throw std::runtime_error("invalid outbox acknowledgement checkpoint");
+        if(in.peek()!=EOF)
+            throw std::runtime_error("outbox acknowledgement checkpoint has trailing data");
         if(crc32(seq_bytes.data(),seq_bytes.size())!=checksum)
             throw std::runtime_error("outbox acknowledgement checksum mismatch");
         acknowledged_sequence_=decode_u64(seq_bytes);
