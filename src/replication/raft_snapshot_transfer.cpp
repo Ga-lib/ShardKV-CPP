@@ -1,5 +1,6 @@
 #include "shardkv/replication/raft_snapshot_transfer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
@@ -71,7 +72,10 @@ SnapshotTransferStatus RaftSnapshotTransferStore::append(const std::string&id,st
   if(offset!=x.durable_offset)throw std::invalid_argument("snapshot chunk offset is not contiguous");
   write_all_at(fd,bytes.data(),bytes.size(),offset);
   if(::fsync(fd)<0)throw std::system_error(errno,std::generic_category(),"fsync staged snapshot chunk");
-  ::close(fd);fd=-1;x.durable_offset+=bytes.size();persist_metadata();return x;
+  ::close(fd);fd=-1;
+  const auto previous=x.durable_offset;x.durable_offset+=bytes.size();
+  try{persist_metadata();}catch(...){x.durable_offset=previous;throw;}
+  return x;
  }catch(...){if(fd>=0)::close(fd);throw;}
 }
 RaftSnapshot RaftSnapshotTransferStore::finish(const std::string&id,RaftSnapshotStore&snapshots){
@@ -88,8 +92,9 @@ void RaftSnapshotTransferStore::abort(const std::string&id){
  std::lock_guard lock(mutex_);if(!transfer_||transfer_->transfer_id!=id)throw std::runtime_error("unknown snapshot transfer");remove_staging();transfer_.reset();
 }
 void RaftSnapshotTransferStore::remove_staging(){
- std::error_code ec;std::filesystem::remove(data_path_,ec);if(ec)throw std::filesystem::filesystem_error("remove staged snapshot",data_path_,ec);
- std::filesystem::remove(metadata_path_,ec);if(ec)throw std::filesystem::filesystem_error("remove snapshot transfer metadata",metadata_path_,ec);
+ std::error_code ec;std::filesystem::remove(metadata_path_,ec);if(ec)throw std::filesystem::filesystem_error("remove snapshot transfer metadata",metadata_path_,ec);
+ sync_directory(metadata_path_);
+ std::filesystem::remove(data_path_,ec);if(ec)throw std::filesystem::filesystem_error("remove staged snapshot",data_path_,ec);
  sync_directory(metadata_path_);
 }
 void RaftSnapshotTransferStore::persist_metadata(){

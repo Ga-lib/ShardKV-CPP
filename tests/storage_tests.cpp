@@ -9,6 +9,7 @@
 #include "shardkv/replication/raft_log.hpp"
 #include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/raft_snapshot.hpp"
+#include "shardkv/replication/raft_snapshot_transfer.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
 #include "shardkv/replication/append_entries.hpp"
 #include "shardkv/replication/leader_node.hpp"
@@ -111,6 +112,50 @@ struct TestRaftRuntimeNode {
 };
 }
 
+
+void test_resumable_snapshot_staging(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto path=root/"resumable-snapshot.bin";
+    const std::vector<std::uint8_t> payload{'s','n','a','p','s','h','o','t','-','d','a','t','a'};
+    auto checksum=[](const std::vector<std::uint8_t>& bytes) {
+        std::uint32_t crc=0xffffffffU;
+        for(auto byte:bytes){crc^=byte;for(int i=0;i<8;++i)crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));}
+        return ~crc;
+    };
+    {
+        RaftSnapshotTransferStore staging(path);
+        const auto begun=staging.begin("transfer-001",12,4,payload.size(),checksum(payload));
+        require(begun.durable_offset==0,"new snapshot transfer must start at offset zero");
+        const auto first=staging.append("transfer-001",0,std::span<const std::uint8_t>(payload.data(),5));
+        require(first.durable_offset==5,"snapshot chunk acknowledgement must follow durable write");
+        const auto duplicate=staging.append("transfer-001",0,std::span<const std::uint8_t>(payload.data(),5));
+        require(duplicate.durable_offset==5,"identical duplicate chunk must be idempotent");
+        bool gap_rejected=false;
+        try{(void)staging.append("transfer-001",6,std::span<const std::uint8_t>(payload.data()+5,2));}
+        catch(const std::invalid_argument&){gap_rejected=true;}
+        require(gap_rejected,"snapshot staging must reject non-contiguous chunk offsets");
+    }
+    {
+        RaftSnapshotTransferStore staging(path);
+        require(staging.status().durable_offset==5,"snapshot transfer offset must recover after restart");
+        bool incomplete_rejected=false;
+        RaftSnapshotStore snapshots(path);
+        try{(void)staging.finish("transfer-001",snapshots);}
+        catch(const std::runtime_error&){incomplete_rejected=true;}
+        require(incomplete_rejected&&!snapshots.load(),"incomplete transfer must never publish a snapshot");
+        (void)staging.append("transfer-001",5,std::span<const std::uint8_t>(payload.data()+5,payload.size()-5));
+        const auto complete=staging.finish("transfer-001",snapshots);
+        require(complete.last_included_index==12&&complete.last_included_term==4&&complete.state==payload,
+                "completed resumable transfer must publish the exact verified snapshot");
+        require(snapshots.load()&&*snapshots.load()==complete,"published snapshot must be durable and readable");
+    }
+    {
+        RaftSnapshotTransferStore recovered(path);
+        bool absent=false;try{(void)recovered.status();}catch(const std::runtime_error&){absent=true;}
+        require(absent,"completed transfer staging files must be cleaned up");
+    }
+}
+
 int main() {
     const auto root = std::filesystem::temp_directory_path() / "shardkv-test-data";
     const auto dir = root / "storage";
@@ -120,6 +165,7 @@ int main() {
     pid_t managed_replica_pid=-1;
     std::vector<pid_t> gateway_children;
     try {
+        test_resumable_snapshot_staging(root/"raft-transfer-test");
         {
             using namespace shardkv::replication;
             const auto log_path=root/"raft"/"append-log.bin";
