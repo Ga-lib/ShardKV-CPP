@@ -86,6 +86,7 @@ void RaftConfiguration::finalize() {
 #include <fcntl.h>
 #include <unistd.h>
 
+namespace shardkv::replication {
 namespace {
 constexpr std::array<std::uint8_t,4> kConfigMagic{'S','K','C','1'};
 constexpr std::size_t kMaxConfigBytes=2U*1024U*1024U;
@@ -190,3 +191,5 @@ void RaftConfigurationStore::recover() {
     if(offset!=bytes.size()-4)throw std::runtime_error("trailing bytes in Raft configuration");
     configuration_=std::move(recovered);
 }
+
+} // namespace shardkv::replication

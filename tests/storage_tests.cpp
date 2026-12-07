@@ -252,6 +252,7 @@ int main() {
     std::vector<pid_t> gateway_children;
     try {
         test_raft_joint_configuration();
+        test_raft_configuration_durability(root/"raft-config-test");
         test_resumable_snapshot_staging(root/"raft-transfer-test");
         {
             using namespace shardkv::replication;
