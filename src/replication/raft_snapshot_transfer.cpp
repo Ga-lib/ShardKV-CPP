@@ -124,6 +124,8 @@ void RaftSnapshotTransferStore::recover(){
  const auto actual=std::filesystem::file_size(data_path_);if(actual<x.durable_offset)throw std::runtime_error("staged snapshot is shorter than durable offset");
  int data=::open(data_path_.c_str(),O_RDWR);if(data<0)throw std::system_error(errno,std::generic_category(),"open recovered staging data");
  if(::ftruncate(data,static_cast<off_t>(x.durable_offset))<0){int e=errno;::close(data);throw std::system_error(e,std::generic_category(),"truncate uncommitted staging tail");}
- ::close(data);transfer_=std::move(x);
+ if(::fsync(data)<0){int e=errno;::close(data);throw std::system_error(e,std::generic_category(),"fsync recovered staging file");}
+ if(::close(data)<0)throw std::system_error(errno,std::generic_category(),"close recovered staging file");
+ transfer_=std::move(x);
 }
 } // namespace shardkv::replication

@@ -134,9 +134,17 @@ void test_resumable_snapshot_staging(const std::filesystem::path& root) {
         try{(void)staging.append("transfer-001",6,std::span<const std::uint8_t>(payload.data()+5,2));}
         catch(const std::invalid_argument&){gap_rejected=true;}
         require(gap_rejected,"snapshot staging must reject non-contiguous chunk offsets");
+        // Simulate bytes written after the last acknowledged metadata checkpoint.
+        {
+            std::ofstream tail(path.string()+".incoming",std::ios::binary|std::ios::app);
+            tail.write("uncommitted-tail",16);
+            require(static_cast<bool>(tail),"test should append an uncommitted staging tail");
+        }
     }
     {
         RaftSnapshotTransferStore staging(path);
+        require(std::filesystem::file_size(path.string()+".incoming")==5,
+                "recovery must truncate bytes beyond the durable transfer offset");
         require(staging.status().durable_offset==5,"snapshot transfer offset must recover after restart");
         bool incomplete_rejected=false;
         RaftSnapshotStore snapshots(path);
