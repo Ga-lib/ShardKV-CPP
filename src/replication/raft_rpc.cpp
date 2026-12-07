@@ -144,7 +144,7 @@ void serve_one(int fd,RaftNode&node,RaftSnapshotStore&snapshots,RaftSnapshotTran
    const auto term=r.u64();const auto leader=r.str();const auto id=r.str();r.finish();
    if(!transfers)throw std::runtime_error("chunked snapshot transfer is disabled");
    const bool accepted=node.observe_leader_contact(leader,term);RaftSnapshot snapshot{};InstallSnapshotResponse installed{};
-   if(accepted){snapshot=transfers->finish(id,snapshots);installed=node.handle_install_snapshot({term,leader,snapshot},snapshots);}
+   if(accepted){snapshot=transfers->finish_unpublished(id);installed=node.handle_install_snapshot({term,leader,snapshot},snapshots);}
    response={0x86};put64(response,node.current_term());response.push_back(accepted&&installed.success?1:0);put64(response,accepted?snapshot.last_included_index:0);
   } else throw std::runtime_error("unknown Raft RPC method");
  }catch(const std::exception&e){response={0xff};put_string(response,e.what());}

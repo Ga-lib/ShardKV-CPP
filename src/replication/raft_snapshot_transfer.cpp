@@ -91,6 +91,16 @@ RaftSnapshot RaftSnapshotTransferStore::finish(const std::string&id,RaftSnapshot
  RaftSnapshot snapshot{x.last_included_index,x.last_included_term,std::move(bytes)};
  snapshots.persist(snapshot);remove_staging();transfer_.reset();return snapshot;
 }
+RaftSnapshot RaftSnapshotTransferStore::finish_unpublished(const std::string&id){
+ std::lock_guard lock(mutex_);if(!transfer_||transfer_->transfer_id!=id)throw std::runtime_error("unknown snapshot transfer");
+ const auto x=*transfer_;if(x.durable_offset!=x.total_bytes)throw std::runtime_error("snapshot transfer is incomplete");
+ std::vector<std::uint8_t> bytes(static_cast<std::size_t>(x.total_bytes));
+ int fd=::open(data_path_.c_str(),O_RDONLY);if(fd<0)throw std::system_error(errno,std::generic_category(),"open completed staged snapshot");
+ try{if(!bytes.empty())read_all_at(fd,bytes.data(),bytes.size(),0);::close(fd);}catch(...){::close(fd);throw;}
+ if(crc(bytes.data(),bytes.size())!=x.checksum)throw std::runtime_error("complete snapshot checksum mismatch");
+ RaftSnapshot snapshot{x.last_included_index,x.last_included_term,std::move(bytes)};
+ remove_staging();transfer_.reset();return snapshot;
+}
 void RaftSnapshotTransferStore::abort(const std::string&id){
  std::lock_guard lock(mutex_);if(!transfer_||transfer_->transfer_id!=id)throw std::runtime_error("unknown snapshot transfer");remove_staging();transfer_.reset();
 }

@@ -35,6 +35,9 @@ public:
         std::uint64_t offset, std::span<const std::uint8_t> bytes);
     [[nodiscard]] RaftSnapshot finish(const std::string& transfer_id,
         RaftSnapshotStore& snapshots);
+    // Verifies and clears staged bytes without publishing; the Raft install
+    // handler validates the boundary before it atomically persists the snapshot.
+    [[nodiscard]] RaftSnapshot finish_unpublished(const std::string& transfer_id);
     void abort(const std::string& transfer_id);
 
     static constexpr std::size_t max_chunk_bytes = 1024U * 1024U;
