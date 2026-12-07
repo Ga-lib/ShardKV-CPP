@@ -102,6 +102,8 @@ int main(int argc,char**argv){
             if(index>commit.value())commit.persist(index);
         }
         shardkv::replication::RaftStateMachine machine(engine,applied,snapshots,configurations);
+        if (commit.value() > machine.last_applied())
+            (void)machine.apply_committed(log,commit.value());
         shardkv::replication::AppendEntriesHandler append(metadata,log,commit,machine);
         shardkv::replication::RaftNode node(node_id,peer_ids,metadata,log,append,configurations);
         shardkv::replication::RaftReplicationProgress progress(node_id,peer_ids,log,commit);
