@@ -1,0 +1,43 @@
+#pragma once
+
+#include "shardkv/storage/engine.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace shardkv::replication {
+
+enum class Operation : std::uint8_t { Put = 1, Delete = 2 };
+enum class ApplyResult { Applied, Duplicate, Gap, Conflict };
+
+// Durable follower-side log. Sequence numbers start at one and must be contiguous.
+// Use a dedicated Engine directory for replica data; this log replays into that Engine.
+class ReplicaLog {
+public:
+    ReplicaLog(std::filesystem::path log_path, Engine& engine);
+
+    ReplicaLog(const ReplicaLog&) = delete;
+    ReplicaLog& operator=(const ReplicaLog&) = delete;
+
+    [[nodiscard]] ApplyResult apply(std::uint64_t sequence, Operation operation,
+                                    std::string_view key, std::string_view value = {});
+    [[nodiscard]] std::uint64_t last_sequence() const;
+
+    static constexpr std::uint32_t max_field_size = 1024U * 1024U;
+
+private:
+    void recover();
+
+    std::filesystem::path path_;
+    Engine& engine_;
+    mutable std::mutex mutex_;
+    std::uint64_t last_sequence_{0};
+    std::vector<std::uint32_t> record_checksums_;
+    bool append_failed_{false};
+};
+
+} // namespace shardkv::replication

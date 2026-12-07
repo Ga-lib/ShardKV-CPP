@@ -1,0 +1,80 @@
+#include "shardkv/network/protocol.hpp"
+
+#include <sstream>
+#include <vector>
+
+namespace shardkv {
+Command parse_command(std::string_view line) {
+    std::istringstream input{std::string(line)};
+    std::string verb;
+    input >> verb;
+    Command command;
+    if (verb == "PING") {
+        command.type = Command::Type::Ping;
+    } else if (verb == "SET") {
+        command.type = Command::Type::Set;
+        if (!(input >> command.key)) command.error = "SET requires key and value";
+        else {
+            std::getline(input >> std::ws, command.value);
+            if (command.value.empty()) command.error = "SET requires key and value";
+        }
+    } else if (verb == "GET") {
+        command.type = Command::Type::Get;
+        if (!(input >> command.key)) command.error = "GET requires key";
+    } else if (verb == "DELETE") {
+        command.type = Command::Type::Delete;
+        if (!(input >> command.key)) command.error = "DELETE requires key";
+    } else if (verb == "FLUSH") {
+        command.type = Command::Type::Flush;
+    } else if (verb == "INFO") {
+        command.type = Command::Type::Info;
+    } else {
+        command.error = "unknown command";
+    }
+    if (command.error.empty() && input >> std::ws && !input.eof()) {
+        if (command.type == Command::Type::Get || command.type == Command::Type::Delete ||
+            command.type == Command::Type::Ping || command.type == Command::Type::Flush ||
+            command.type == Command::Type::Info) {
+            command.type = Command::Type::Invalid;
+            command.error = "too many arguments";
+        }
+    }
+    if (!command.error.empty()) command.type = Command::Type::Invalid;
+    return command;
+}
+
+std::string execute_command(Engine& engine, const Command& command) {
+    switch (command.type) {
+    case Command::Type::Ping: return "PONG";
+    case Command::Type::Set: engine.put(command.key, command.value); return "OK";
+    case Command::Type::Get: {
+        const auto value = engine.get(command.key);
+        return value ? "VALUE " + *value : "NOT_FOUND";
+    }
+    case Command::Type::Delete: engine.erase(command.key); return "OK";
+    case Command::Type::Flush: engine.flush(); return "OK";
+    case Command::Type::Info: return "INFO replication=disabled";
+    case Command::Type::Invalid: return "ERROR " + command.error;
+    }
+    return "ERROR invalid command";
+}
+
+std::string execute_command(replication::LeaderNode& leader, const Command& command) {
+    switch (command.type) {
+    case Command::Type::Ping: return "PONG";
+    case Command::Type::Set: leader.put(command.key, command.value); return "OK";
+    case Command::Type::Get: {
+        const auto value = leader.get(command.key);
+        return value ? "VALUE " + *value : "NOT_FOUND";
+    }
+    case Command::Type::Delete: leader.erase(command.key); return "OK";
+    case Command::Type::Flush: leader.flush(); return "OK";
+    case Command::Type::Info:
+        return "INFO last_sequence=" + std::to_string(leader.last_sequence()) +
+               " acknowledged_sequence=" + std::to_string(leader.acknowledged_sequence()) +
+               " pending=" + std::to_string(leader.pending_replication());
+    case Command::Type::Invalid: return "ERROR " + command.error;
+    }
+    return "ERROR invalid command";
+}
+} // namespace shardkv

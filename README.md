@@ -1,0 +1,140 @@
+# ShardKV-CPP
+
+A compact C++20 learning project exploring storage-engine and distributed-systems fundamentals.
+
+## Implemented
+
+- WAL-backed local key/value storage and ordered snapshots.
+- Concurrent line-oriented TCP client server.
+- Durable follower log with contiguous sequence numbers, CRC-32 checksums, bounded records, duplicate detection, and restart replay.
+- Framed TCP replication transport with one request per connection.
+- Leader-side durable ordered outbox with automatic sequence assignment, retry-safe acknowledgement checkpoints, and missing-sequence backfill.
+- Consistent-hash key routing with configurable virtual nodes and a TCP gateway.
+- Offline, restartable key migration when node membership changes.
+- Checksummed snapshots with WAL boundaries, fsynced WAL writes, and crash recovery.
+- Fixed-size TCP worker pools with bounded pending queues, receive timeouts, and SIGINT/SIGTERM shutdown handling.
+- Integration checks that storage, gateway, and replica processes exit cleanly after SIGTERM.
+- Concurrent mixed-workload benchmark with throughput and p50/p95/p99 latency output.
+- Automated tests for local persistence, replica replay, TCP replication, duplicate/conflicting retries, gaps, outbox recovery, follower reconnection, gateway routing, and offline migration.
+
+## Build
+
+Requirements: CMake 3.20+, C++20 compiler, and POSIX sockets (Linux/macOS).
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+## Local key/value server
+
+```bash
+./build/shardkv-server ./data 7000
+nc 127.0.0.1 7000
+```
+
+Commands: `PING`, `SET key value`, `GET key`, `DELETE key`, `FLUSH`, `INFO`. INFO reports the replication sequence and pending count when a follower is configured.
+
+## Start a replica node
+
+```bash
+./build/shardkv-replica-node ./replica-data 7101
+```
+
+Each replica node stores its engine data and replication log under the supplied directory.
+
+## Send a replication record manually
+
+```bash
+./build/shardkv-replicate 127.0.0.1 7101 1 PUT customer:42 "Ada Lovelace"
+./build/shardkv-replicate 127.0.0.1 7101 2 DELETE customer:42 -
+```
+
+## Durable leader outbox
+
+The `LeaderOutbox` assigns contiguous sequence numbers and appends records to a local log before attempting delivery. Call `replicate_pending(endpoint)` to deliver unacknowledged records in order. If a follower applied a record but its response was lost, retrying the same sequence is safe: the follower returns `DUPLICATE`. Reusing a sequence with different contents is rejected as a conflict. A `GAP` response pauses delivery without advancing the acknowledgement checkpoint. Outbox records and acknowledgement checkpoints are fsynced before progress is reported. Call `LeaderOutbox::compact()` to discard the acknowledged prefix. Compaction writes a versioned log with a sequence base to a temporary file, fsyncs it, atomically replaces the log, and fsyncs the containing directory. Recovery supports both the original un-compacted log and the compacted format. A compacted log is rejected if its acknowledgement checkpoint is missing, stale, or ahead of the retained records.
+
+The ordinary client server can enable this path by supplying a follower host and port:
+
+```bash
+./build/shardkv-replica-node ./follower-data 7101
+./build/shardkv-server ./leader-data 7000 127.0.0.1 7101
+```
+
+With the optional follower endpoint configured, SET/DELETE append to the leader outbox, update the local engine, and are delivered by a managed background retry worker. On startup, the leader reconciles each key's latest outbox state into its local engine before starting delivery. Replication is asynchronous: a successful client response confirms the local write path, not follower acknowledgement. Writes continue locally while the follower is unavailable, and pending records retry when connectivity returns.
+
+The outbox log and acknowledgement checkpoint are fsynced before their progress is reported. Compaction is explicit and only removes records already acknowledged by the follower. This path does not provide leader election, quorum acknowledgements, or consensus.
+
+## Consistent-hash routing and gateway
+
+The `shardkv::routing::Partitioner` builds a consistent-hash ring with configurable virtual nodes (128 by default). Node IDs must be unique. Every process must use the same node IDs and virtual-node count to produce the same ownership mapping.
+
+Create a node list with one `id,host,port` row per storage server:
+
+```text
+node-a,127.0.0.1,7001
+node-b,127.0.0.1,7002
+node-c,127.0.0.1,7003
+```
+
+Start the gateway:
+
+```bash
+./build/shardkv-gateway ./nodes.csv 7000
+nc 127.0.0.1 7000
+```
+
+The gateway routes SET/GET/DELETE by key to the ring owner. PING is answered locally; FLUSH is sent to the node selected by the reserved control key. All gateway processes must share identical node configuration. Configuration changes require coordinated restarts.
+
+### Offline key rebalancing
+
+Stop every storage server before running migration. Create old and new configuration files with rows in the form `id,data-dir,host,port`. Include the same node IDs and data directories for nodes that remain in the cluster:
+
+```text
+# old-nodes.csv
+node-a,./data-a,127.0.0.1,7001
+node-b,./data-b,127.0.0.1,7002
+
+# new-nodes.csv
+node-a,./data-a,127.0.0.1,7001
+node-b,./data-b,127.0.0.1,7002
+node-c,./data-c,127.0.0.1,7003
+```
+
+Run `./build/shardkv-rebalance old-nodes.csv new-nodes.csv`. The tool copies each moved value to its new owner before deleting the old copy. This ordering makes reruns safe after interruption. It is an offline migration utility, not live online rebalancing: servers must remain stopped, and operators must update gateway configuration only after migration completes.
+
+## Storage durability notes
+
+Snapshots use a versioned checksummed format with a WAL byte boundary. A flush fsyncs the snapshot, atomically renames it, fsyncs the directory, truncates the WAL, fsyncs the truncated WAL, and publishes a zero boundary. Recovery skips only the WAL prefix already represented by the snapshot. If the process stops between truncation and publishing the zero boundary, startup detects the missing/truncated WAL and repairs the boundary before accepting writes. Each WAL append is fsynced before the in-memory state changes. The original length-prefixed snapshot format remains readable.
+
+## Design documentation
+
+- [Architecture and consistency model](docs/architecture.md)
+- [Failure model and operational limits](docs/failure-model.md)
+
+## Scope and limitations
+
+This is an educational system, not a production database. It does not claim strong consistency, leader election, quorum writes, distributed transactions, authentication, or benchmark performance. The TCP server and replication transport are separate programs.
+
+## Remaining engineering work
+
+1. Add consensus or an explicit fencing/lease mechanism before supporting automatic leader failover. Until then, keep one manually designated writer per partition.
+2. Add online rebalancing with a safe dual-write or write-freeze handoff; the current migration utility requires every storage server to be stopped.
+3. Add TLS, client authentication, authorization, and a defined threat model before exposing nodes to untrusted networks.
+4. Add multi-host fault injection, physical power-loss testing, and longer-running stress tests.
+5. Add multi-node benchmarks and publish reproducible measurements. The current benchmark covers one process and one local engine only.
+
+## Optional benchmark
+
+Build with `-DSHARDKV_BUILD_BENCHMARKS=ON`, then run:
+
+```bash
+./build/shardkv-benchmark 50000
+```
+
+The benchmark runs a configurable concurrent 80% GET / 20% PUT workload against a single local engine. It reports throughput and p50/p95/p99 operation latency, including fsynced WAL writes and a final snapshot. Example: `./build/shardkv-benchmark 100000 4`. This is a single-process local baseline, not a distributed benchmark or a comparative performance claim. Record compiler, build type, CPU, storage device, and run count when publishing results.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

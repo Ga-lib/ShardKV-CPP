@@ -1,0 +1,38 @@
+# Failure model and operational limits
+
+## Covered by tests
+
+- Process restart and WAL replay.
+- Torn trailing WAL records.
+- Snapshot checksum validation and legacy snapshot loading.
+- Crash window where a snapshot is published before the covered WAL is truncated.
+- Leader restart after an outbox record is appended but before local application.
+- Follower unavailable at startup, followed by reconnection and ordered delivery.
+- Duplicate replication requests and conflicting duplicate sequence payloads.
+- Sequence gaps and follower restart recovery.
+- Gateway routing across multiple local storage processes.
+- Offline rebalancing, including a pre-copied key and idempotent rerun.
+- TCP servers use fixed-size worker pools and bounded pending-connection queues.
+- SIGINT/SIGTERM stops accepting new connections and joins worker threads; active request handlers may finish or exit on their configured receive timeout.
+- Integration tests verify clean process exit after SIGTERM for replica, storage, and gateway processes.
+
+## Not guaranteed
+
+- No quorum commit, consensus, leader election, fencing token, or split-brain prevention.
+- No automatic failover or promotion of a follower.
+- No online rebalancing or dual-write handoff during membership changes.
+- No distributed transactions, multi-key atomicity, or cross-shard ordering.
+- No TLS, client authentication, authorization, or encryption at rest.
+- No multi-host chaos testing or verified power-loss testing on physical storage.
+- No promise that a follower is current when a client receives a successful write response.
+- No production SLO or benchmark claim.
+
+## Safe operating procedure
+
+1. Use one designated writer per partition.
+2. Keep the gateway and storage nodes on identical ring configuration.
+3. Monitor pending outbox records and follower availability.
+4. Back up node data directories before membership changes.
+5. Stop all storage servers before running shardkv-rebalance.
+6. Validate the new node configuration before restarting the gateway and servers.
+7. Do not promote a follower manually without first fencing the old writer and reconciling sequence state.

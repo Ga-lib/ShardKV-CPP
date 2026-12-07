@@ -1,0 +1,663 @@
+#include "shardkv/network/protocol.hpp"
+#include "shardkv/replication/outbox.hpp"
+#include "shardkv/replication/leader_node.hpp"
+#include "shardkv/replication/replica_log.hpp"
+#include "shardkv/replication/transport.hpp"
+#include "shardkv/routing/partitioner.hpp"
+#include "shardkv/routing/rebalancer.hpp"
+#include "shardkv/storage/engine.hpp"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <chrono>
+#include <cerrno>
+#include <csignal>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <vector>
+#include <memory>
+#include <map>
+
+namespace {
+void require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+std::string request(std::uint16_t port,const std::string& command) {
+    const int fd=::socket(AF_INET,SOCK_STREAM,0);
+    if(fd<0) throw std::runtime_error("client test socket failed");
+    sockaddr_in address{};address.sin_family=AF_INET;address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    address.sin_port=htons(port);
+    if(::connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0) {
+        ::close(fd);throw std::runtime_error("client test connection failed");
+    }
+    const auto wire=command+"\n";
+    if(::send(fd,wire.data(),wire.size(),MSG_NOSIGNAL)!=static_cast<ssize_t>(wire.size())) {
+        ::close(fd);throw std::runtime_error("client test send failed");
+    }
+    std::string response;char byte{};
+    while(response.size()<1024*1024) {
+        const auto n=::recv(fd,&byte,1,0);
+        if(n<=0) break;
+        if(byte=='\n') break;
+        response.push_back(byte);
+    }
+    ::close(fd);
+    return response;
+}
+int connect_idle(std::uint16_t port) {
+    const int fd=::socket(AF_INET,SOCK_STREAM,0);
+    if(fd<0) throw std::runtime_error("idle test socket failed");
+    sockaddr_in address{}; address.sin_family=AF_INET;
+    address.sin_addr.s_addr=htonl(INADDR_LOOPBACK); address.sin_port=htons(port);
+    if(::connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0) {
+        ::close(fd); throw std::runtime_error("idle test connection failed");
+    }
+    return fd;
+}
+std::uint16_t unused_port() {
+    const int fd=::socket(AF_INET,SOCK_STREAM,0);
+    if(fd<0) throw std::runtime_error("test socket failed");
+    sockaddr_in addr{}; addr.sin_family=AF_INET; addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK); addr.sin_port=0;
+    if(::bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))<0) {::close(fd);throw std::runtime_error("test bind failed");}
+    socklen_t size=sizeof(addr);
+    if(::getsockname(fd,reinterpret_cast<sockaddr*>(&addr),&size)<0){::close(fd);throw std::runtime_error("getsockname failed");}
+    const auto port=ntohs(addr.sin_port); ::close(fd); return port;
+}
+}
+
+int main() {
+    const auto root = std::filesystem::temp_directory_path() / "shardkv-test-data";
+    const auto dir = root / "storage";
+    const auto replica_dir = root / "replica";
+    std::filesystem::remove_all(root);
+    pid_t replica_pid=-1;
+    pid_t managed_replica_pid=-1;
+    std::vector<pid_t> gateway_children;
+    try {
+        {
+            shardkv::Engine engine(dir);
+            engine.put("alpha", "one");
+            engine.put("space", "two words");
+            require(engine.get("alpha") == "one", "GET should return written value");
+            engine.flush();
+            engine.put("after-flush", "wal-replay");
+        }
+        {
+            shardkv::Engine recovered(dir);
+            require(recovered.get("alpha") == "one", "snapshot value should recover");
+            require(recovered.get("space") == "two words", "values with spaces should recover");
+            require(recovered.get("after-flush") == "wal-replay", "WAL tail should recover");
+            recovered.flush();
+            require(std::filesystem::file_size(dir/"wal.log")==0,
+                    "second snapshot should truncate only its covered WAL prefix");
+            recovered.erase("alpha");
+        }
+
+        {
+            const auto legacy_dir=root/"legacy-snapshot";
+            std::filesystem::create_directories(legacy_dir);
+            {
+                std::ofstream out(legacy_dir/"snapshot.sst",std::ios::binary);
+                const auto write_u32=[&](std::uint32_t value) {
+                    for(int shift=24;shift>=0;shift-=8)out.put(static_cast<char>((value>>shift)&0xffU));
+                };
+                const auto write_field=[&](const std::string& value) {
+                    write_u32(static_cast<std::uint32_t>(value.size()));
+                    out.write(value.data(),static_cast<std::streamsize>(value.size()));
+                };
+                write_field("legacy-key");write_field("legacy-value");
+            }
+            shardkv::Engine legacy(legacy_dir);
+            require(legacy.get("legacy-key")=="legacy-value",
+                    "new engine must continue reading the original snapshot format");
+        }
+        {
+            const auto boundary_dir=root/"snapshot-boundary";
+            std::filesystem::create_directories(boundary_dir);
+            const auto append_u32=[](std::vector<std::uint8_t>& bytes,std::uint32_t value) {
+                for(int shift=24;shift>=0;shift-=8)bytes.push_back(static_cast<std::uint8_t>((value>>shift)&0xffU));
+            };
+            const auto append_u64=[](std::vector<std::uint8_t>& bytes,std::uint64_t value) {
+                for(int shift=56;shift>=0;shift-=8)bytes.push_back(static_cast<std::uint8_t>((value>>shift)&0xffU));
+            };
+            const auto append_field=[&](std::vector<std::uint8_t>& bytes,const std::string& value) {
+                append_u32(bytes,static_cast<std::uint32_t>(value.size()));
+                bytes.insert(bytes.end(),value.begin(),value.end());
+            };
+            const auto checksum=[](const std::vector<std::uint8_t>& bytes) {
+                std::uint32_t crc=0xffffffffU;
+                for(const auto byte:bytes) {
+                    crc^=byte;
+                    for(int bit=0;bit<8;++bit)
+                        crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));
+                }
+                return ~crc;
+            };
+            const auto make_put=[&](const std::string& key,const std::string& value) {
+                std::vector<std::uint8_t> record{1};
+                append_field(record,key);append_field(record,value);
+                return record;
+            };
+            const auto covered=make_put("snapshot-key","snapshot-value");
+            const auto tail=make_put("tail-key","tail-value");
+            std::vector<std::uint8_t> wal=covered;
+            wal.insert(wal.end(),tail.begin(),tail.end());
+            {
+                std::ofstream out(boundary_dir/"wal.log",std::ios::binary);
+                out.write(reinterpret_cast<const char*>(wal.data()),static_cast<std::streamsize>(wal.size()));
+            }
+            std::vector<std::uint8_t> snapshot{'S','K','S','1'};
+            append_u64(snapshot,covered.size());
+            append_field(snapshot,"snapshot-key");append_field(snapshot,"snapshot-value");
+            append_u32(snapshot,checksum(snapshot));
+            {
+                std::ofstream out(boundary_dir/"snapshot.sst",std::ios::binary);
+                out.write(reinterpret_cast<const char*>(snapshot.data()),static_cast<std::streamsize>(snapshot.size()));
+            }
+            {
+                shardkv::Engine recovered(boundary_dir);
+                require(recovered.get("snapshot-key")=="snapshot-value",
+                        "snapshot boundary must skip WAL records already covered by snapshot");
+                require(recovered.get("tail-key")=="tail-value",
+                        "snapshot boundary must replay WAL records after the snapshot");
+                recovered.put("post-recovery","still-recoverable");
+            }
+            {
+                shardkv::Engine recovered(boundary_dir);
+                require(recovered.get("tail-key")=="tail-value"&&
+                        recovered.get("post-recovery")=="still-recoverable",
+                        "new WAL writes after a pre-truncation crash must survive another restart");
+            }
+        }
+
+        {
+            const auto tail_dir=root/"torn-wal";
+            {
+                shardkv::Engine engine(tail_dir);
+                engine.put("before-tail","preserved");
+            }
+            {
+                std::ofstream tail(tail_dir/"wal.log",std::ios::binary|std::ios::app);
+                tail.put(static_cast<char>(1));
+            }
+            {
+                shardkv::Engine recovered(tail_dir);
+                require(recovered.get("before-tail")=="preserved","valid WAL prefix should recover after a torn tail");
+                recovered.put("after-tail","new-record");
+            }
+            {
+                shardkv::Engine recovered(tail_dir);
+                require(recovered.get("after-tail")=="new-record","new writes after a torn tail must remain recoverable");
+            recovered.flush();
+            require(std::filesystem::file_size(tail_dir/"wal.log")==0,
+                    "snapshot after torn-tail repair should safely truncate the repaired WAL");
+            }
+        }
+        {
+            shardkv::Engine recovered(dir);
+            require(!recovered.get("alpha"), "delete should recover");
+            const auto parsed = shardkv::parse_command("SET greeting hello world");
+            require(parsed.type == shardkv::Command::Type::Set, "SET parser should accept values with spaces");
+            require(parsed.value == "hello world", "SET parser should preserve value");
+            require(shardkv::execute_command(recovered, shardkv::parse_command("PING")) == "PONG",
+                    "PING should return PONG");
+            require(shardkv::execute_command(recovered, shardkv::parse_command("INFO")) ==
+                    "INFO replication=disabled","INFO should report when replication is disabled");
+        }
+
+        const auto replica_path = replica_dir / "replica.wal";
+        {
+            shardkv::Engine follower(root / "follower-data");
+            shardkv::replication::ReplicaLog replica(replica_path, follower);
+            using shardkv::replication::ApplyResult;
+            using shardkv::replication::Operation;
+            require(replica.apply(1, Operation::Put, "replicated", "first") == ApplyResult::Applied,
+                    "first replication record should apply");
+            require(replica.apply(1, Operation::Put, "replicated", "first") == ApplyResult::Duplicate,
+                    "identical duplicate sequence should be ignored");
+            require(replica.apply(1, Operation::Put, "replicated", "conflicting") == ApplyResult::Conflict,
+                    "reusing a sequence with different data must be rejected");
+            require(replica.apply(3, Operation::Put, "gap", "rejected") == ApplyResult::Gap,
+                    "out-of-order sequence should be rejected");
+            require(replica.apply(2, Operation::Put, "replicated", "second") == ApplyResult::Applied,
+                    "next contiguous record should apply");
+            require(follower.get("replicated") == "second", "latest replicated value should be visible");
+            require(replica.last_sequence() == 2, "replica sequence should advance contiguously");
+        }
+        {
+            std::ofstream tail(replica_path, std::ios::binary | std::ios::app);
+            tail.write("SK", 2);
+        }
+        {
+            shardkv::Engine follower(root / "follower-data");
+            shardkv::replication::ReplicaLog replica(replica_path, follower);
+            require(replica.last_sequence() == 2, "replica sequence should recover from its log");
+            require(follower.get("replicated") == "second", "replica data should recover after restart");
+            require(replica.apply(3, shardkv::replication::Operation::Delete, "replicated") ==
+                        shardkv::replication::ApplyResult::Applied,
+                    "next sequence should apply after restart");
+        }
+        {
+            shardkv::Engine follower(root / "follower-data");
+            shardkv::replication::ReplicaLog replica(replica_path, follower);
+            require(!follower.get("replicated"), "replicated delete should survive restart");
+            require(replica.last_sequence() == 3, "delete sequence should survive restart");
+            require(replica.apply(3,shardkv::replication::Operation::Delete,"replicated")==
+                    shardkv::replication::ApplyResult::Duplicate,
+                    "identical duplicate must remain detectable after follower restart");
+            require(replica.apply(3,shardkv::replication::Operation::Put,"replicated","wrong")==
+                    shardkv::replication::ApplyResult::Conflict,
+                    "conflicting duplicate must remain detectable after follower restart");
+        }
+
+        {
+            using shardkv::routing::Node;
+            shardkv::routing::Partitioner old_ring({
+                Node{"node-a","127.0.0.1",7101}, Node{"node-b","127.0.0.1",7102},
+                Node{"node-c","127.0.0.1",7103}
+            });
+            shardkv::routing::Partitioner expanded_ring({
+                Node{"node-a","127.0.0.1",7101}, Node{"node-b","127.0.0.1",7102},
+                Node{"node-c","127.0.0.1",7103}, Node{"node-d","127.0.0.1",7104}
+            });
+            require(old_ring.size()==3 && expanded_ring.size()==4,"ring should retain configured nodes");
+            std::size_t unchanged=0;
+            for(int i=0;i<1000;++i) {
+                const auto key="customer-"+std::to_string(i);
+                if(old_ring.owner(key).id==expanded_ring.owner(key).id) ++unchanged;
+            }
+            require(unchanged>650,"adding one node should preserve most existing key owners");
+            shardkv::routing::Partitioner same_ring({
+                Node{"node-a","127.0.0.1",7101}, Node{"node-b","127.0.0.1",7102},
+                Node{"node-c","127.0.0.1",7103}
+            });
+            require(old_ring.owner("customer-42").id==same_ring.owner("customer-42").id,
+                    "consistent hashing must be deterministic across instances");
+            bool rejected=false;
+            try { shardkv::routing::Partitioner invalid({}); } catch(const std::invalid_argument&) { rejected=true; }
+            require(rejected,"empty node list must be rejected");
+            rejected=false;
+            try { shardkv::routing::Partitioner invalid({Node{"same","127.0.0.1",7101},Node{"same","127.0.0.1",7102}}); }
+            catch(const std::invalid_argument&) { rejected=true; }
+            require(rejected,"duplicate node ids must be rejected");
+        }
+
+
+        {
+            using shardkv::routing::Node;
+            using shardkv::routing::StorageNode;
+            const std::vector<StorageNode> old_nodes{
+                {Node{"old-a","127.0.0.1",7201},root/"rebalance-a"},
+                {Node{"old-b","127.0.0.1",7202},root/"rebalance-b"},
+                {Node{"old-c","127.0.0.1",7203},root/"rebalance-c"}
+            };
+            const std::vector<StorageNode> new_nodes{
+                old_nodes[0],old_nodes[1],old_nodes[2],
+                {Node{"new-d","127.0.0.1",7204},root/"rebalance-d"}
+            };
+            shardkv::routing::Partitioner old_ring({old_nodes[0].node,old_nodes[1].node,old_nodes[2].node});
+            shardkv::routing::Partitioner new_ring({new_nodes[0].node,new_nodes[1].node,
+                                                    new_nodes[2].node,new_nodes[3].node});
+            {
+                std::vector<std::unique_ptr<shardkv::Engine>> stores;
+                for(const auto& node:old_nodes)
+                    stores.push_back(std::make_unique<shardkv::Engine>(node.data_directory));
+                for(int i=0;i<500;++i) {
+                    const auto key="rebalance-key-"+std::to_string(i);
+                    const auto value="value-"+std::to_string(i);
+                    const auto& owner=old_ring.owner(key);
+                    for(std::size_t n=0;n<old_nodes.size();++n)
+                        if(old_nodes[n].node.id==owner.id)stores[n]->put(key,value);
+                }
+            }
+            const auto moved=shardkv::routing::rebalance_offline(old_nodes,new_nodes);
+            require(moved>0,"adding a node should move at least some keys");
+            require(shardkv::routing::rebalance_offline(old_nodes,new_nodes)==0,
+                    "re-running offline rebalancing should be idempotent");
+            std::map<std::string,int> copies;
+            for(const auto& node:new_nodes) {
+                shardkv::Engine store(node.data_directory);
+                for(const auto& [key,value]:store.scan()) {
+                    require(new_ring.owner(key).id==node.node.id,
+                            "every migrated key must reside on its new ring owner");
+                    require(value.starts_with("value-"),"migration must preserve values");
+                    ++copies[key];
+                }
+            }
+            require(copies.size()==500,"rebalancing must preserve every key");
+            for(const auto& [key,count]:copies)
+                require(count==1,"rebalancing must leave exactly one copy per key");
+        }
+
+        const auto port=unused_port();
+        replica_pid=::fork();
+        if(replica_pid<0) throw std::runtime_error("fork failed for replica integration test");
+        if(replica_pid==0){
+            try { shardkv::replication::run_replica_server(port,(root/"tcp-node").string()); }
+            catch(...) {}
+            _exit(0);
+        }
+        bool connected=false;
+        shardkv::replication::TransportReply network_reply{};
+        for(int attempt=0;attempt<15&&!connected;++attempt){
+            try {
+                network_reply=shardkv::replication::send_record({"127.0.0.1",port},1,
+                    shardkv::replication::Operation::Put,"over-tcp","network-value",1);
+                connected=true;
+            } catch(...) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+        }
+        require(connected,"replica TCP node should accept a framed request");
+        require(network_reply.result==shardkv::replication::ApplyResult::Applied,
+                "TCP request should be applied on follower");
+        const auto duplicate=shardkv::replication::send_record({"127.0.0.1",port},1,
+            shardkv::replication::Operation::Put,"over-tcp","network-value",1);
+        require(duplicate.result==shardkv::replication::ApplyResult::Duplicate,
+                "retry after reconnect should be idempotent");
+        const auto conflict=shardkv::replication::send_record({"127.0.0.1",port},1,
+            shardkv::replication::Operation::Put,"over-tcp","different-value",1);
+        require(conflict.result==shardkv::replication::ApplyResult::Conflict,
+                "TCP follower must reject a conflicting duplicate sequence");
+        const auto gap=shardkv::replication::send_record({"127.0.0.1",port},3,
+            shardkv::replication::Operation::Put,"gap","value",1);
+        require(gap.result==shardkv::replication::ApplyResult::Gap,
+                "TCP follower should reject sequence gaps");
+
+        const auto outbox_path=root/"leader-outbox.wal";
+        {
+            shardkv::replication::LeaderOutbox outbox(outbox_path);
+            require(outbox.append(shardkv::replication::Operation::Put,"over-tcp","network-value")==1,
+                    "outbox should assign the first sequence");
+            require(outbox.append(shardkv::replication::Operation::Put,"backfilled","second-record")==2,
+                    "outbox should assign contiguous sequences");
+            require(outbox.pending_count()==2,"new outbox records should be pending");
+            require(outbox.replicate_pending({"127.0.0.1",port},1)==2,
+                    "outbox should retry the duplicate and backfill the missing record");
+            require(outbox.pending_count()==0 && outbox.acknowledged_sequence()==2,
+                    "outbox should persist its acknowledgement checkpoint");
+        }
+        {
+            shardkv::replication::LeaderOutbox recovered(outbox_path);
+            require(recovered.last_sequence()==2 && recovered.acknowledged_sequence()==2,
+                    "outbox sequence and acknowledgement should survive restart");
+            require(recovered.pending_count()==0,"recovered outbox should have no pending records");
+        }
+        {
+            shardkv::replication::LeaderOutbox compacted(outbox_path);
+            require(compacted.compact()==2,
+                    "compaction should remove exactly the acknowledged outbox prefix");
+            require(compacted.records().empty() && compacted.last_sequence()==2 &&
+                    compacted.acknowledged_sequence()==2 && compacted.pending_count()==0,
+                    "compaction should retain sequence state while removing acknowledged records");
+            require(compacted.append(shardkv::replication::Operation::Put,"after-compact","three")==3,
+                    "appending after compaction should continue the original sequence");
+        }
+        {
+            shardkv::replication::LeaderOutbox recovered_compacted(outbox_path);
+            require(recovered_compacted.last_sequence()==3 &&
+                    recovered_compacted.acknowledged_sequence()==2 &&
+                    recovered_compacted.pending_count()==1 &&
+                    recovered_compacted.records().size()==1 &&
+                    recovered_compacted.records().front().sequence==3,
+                    "compacted outbox should recover its base and retained sequence suffix");
+        }
+        const auto valid_ack_source = root / "valid-outbox.ack";
+        std::filesystem::copy_file(outbox_path.string() + ".ack", valid_ack_source,
+                                   std::filesystem::copy_options::overwrite_existing);
+        {
+            const auto compacted_log = root / "compacted-stale-ack.wal";
+            std::filesystem::copy_file(outbox_path, compacted_log,
+                                       std::filesystem::copy_options::overwrite_existing);
+            const auto stale_ack = std::filesystem::path(compacted_log.string() + ".ack");
+            std::filesystem::copy_file(valid_ack_source, stale_ack,
+                                       std::filesystem::copy_options::overwrite_existing);
+            // Lower the checkpoint to sequence one and recompute its CRC.
+            std::array<std::uint8_t,8> sequence_bytes{0,0,0,0,0,0,0,1};
+            std::uint32_t crc=0xffffffffU;
+            for(const auto byte:sequence_bytes) {
+                crc^=byte;
+                for(int bit=0;bit<8;++bit)
+                    crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));
+            }
+            crc=~crc;
+            std::fstream checkpoint(stale_ack,std::ios::binary|std::ios::in|std::ios::out);
+            checkpoint.seekp(4);
+            checkpoint.write(reinterpret_cast<const char*>(sequence_bytes.data()),8);
+            for(int shift=24;shift>=0;shift-=8)
+                checkpoint.put(static_cast<char>((crc>>shift)&0xffU));
+            checkpoint.close();
+            bool rejected_stale_ack=false;
+            try { shardkv::replication::LeaderOutbox invalid(compacted_log); }
+            catch(const std::runtime_error&) { rejected_stale_ack=true; }
+            require(rejected_stale_ack,
+                    "compacted outbox recovery must reject an acknowledgement behind its base");
+        }
+        {
+            std::ofstream corrupt_ack(outbox_path.string()+".ack",std::ios::binary|std::ios::app);
+            corrupt_ack.put('x');
+            require(static_cast<bool>(corrupt_ack),"test should append malformed checkpoint data");
+        }
+        bool rejected_trailing_ack=false;
+        try { shardkv::replication::LeaderOutbox invalid(outbox_path); }
+        catch(const std::runtime_error&) { rejected_trailing_ack=true; }
+        require(rejected_trailing_ack,
+                "outbox recovery must reject acknowledgement checkpoints with trailing bytes");
+
+        const auto verify_bad_ack = [&](const std::string& suffix, const auto& corrupt) {
+            const auto bad_log = root / ("bad-ack-" + suffix + ".wal");
+            std::filesystem::copy_file(outbox_path, bad_log,
+                                       std::filesystem::copy_options::overwrite_existing);
+            const auto bad_ack = std::filesystem::path(bad_log.string() + ".ack");
+            std::filesystem::copy_file(valid_ack_source, bad_ack,
+                                       std::filesystem::copy_options::overwrite_existing);
+            corrupt(bad_ack);
+            bool rejected = false;
+            try { shardkv::replication::LeaderOutbox invalid(bad_log); }
+            catch (const std::runtime_error&) { rejected = true; }
+            require(rejected, "outbox recovery must reject malformed acknowledgement checkpoints");
+        };
+        verify_bad_ack("truncated", [](const std::filesystem::path& path) {
+            std::filesystem::resize_file(path, 15);
+        });
+        verify_bad_ack("magic", [](const std::filesystem::path& path) {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            file.put('X');
+            require(static_cast<bool>(file), "test should corrupt acknowledgement magic");
+        });
+        verify_bad_ack("checksum", [](const std::filesystem::path& path) {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            file.seekp(12);
+            char byte{};
+            file.seekg(12);
+            file.get(byte);
+            file.seekp(12);
+            file.put(static_cast<char>(byte ^ 0x01));
+            require(static_cast<bool>(file), "test should corrupt acknowledgement checksum");
+        });
+        {
+            const auto ahead_ack = root / "outbox-ack-ahead.ack";
+            std::filesystem::copy_file(valid_ack_source, ahead_ack,
+                                       std::filesystem::copy_options::overwrite_existing);
+            std::array<std::uint8_t, 8> sequence_bytes{0,0,0,0,0,0,0,4};
+            std::uint32_t crc = 0xffffffffU;
+            for (const auto byte : sequence_bytes) {
+                crc ^= byte;
+                for (int bit = 0; bit < 8; ++bit)
+                    crc = (crc >> 1U) ^ (0xedb88320U & (0U - (crc & 1U)));
+            }
+            crc = ~crc;
+            std::fstream checkpoint(ahead_ack, std::ios::binary | std::ios::in | std::ios::out);
+            checkpoint.seekp(4);
+            checkpoint.write(reinterpret_cast<const char*>(sequence_bytes.data()), 8);
+            for (int shift = 24; shift >= 0; shift -= 8)
+                checkpoint.put(static_cast<char>((crc >> shift) & 0xffU));
+            checkpoint.close();
+            const auto ahead_log = root / "outbox-ack-ahead.wal";
+            std::filesystem::copy_file(outbox_path, ahead_log,
+                                       std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(ahead_ack, ahead_log.string() + ".ack",
+                                       std::filesystem::copy_options::overwrite_existing);
+            bool rejected_ahead_ack = false;
+            try { shardkv::replication::LeaderOutbox invalid(ahead_log); }
+            catch (const std::runtime_error&) { rejected_ahead_ack = true; }
+            require(rejected_ahead_ack,
+                    "outbox recovery must reject an acknowledgement ahead of its log");
+        }
+
+        const int stalled_replica_client=connect_idle(port);
+        ::kill(replica_pid,SIGTERM);
+        int status=0; (void)::waitpid(replica_pid,&status,0); replica_pid=-1;
+        require(WIFEXITED(status) && WEXITSTATUS(status)==0,
+                "replica server should exit cleanly after SIGTERM with an idle client");
+        ::close(stalled_replica_client);
+        {
+            shardkv::Engine follower(root/"tcp-node"/"data");
+            require(follower.get("over-tcp")=="network-value","TCP replicated value must persist on disk");
+            require(follower.get("backfilled")=="second-record","outbox backfill must reach follower");
+        }
+
+        const auto managed_port=unused_port();
+        const auto managed_dir=root/"managed-leader";
+        const auto managed_follower_dir=root/"managed-follower";
+        {
+            shardkv::replication::LeaderOutbox crash_window(managed_dir/"leader.outbox");
+            (void)crash_window.append(shardkv::replication::Operation::Put,"recovered-local","from-outbox");
+        }
+        {
+            shardkv::replication::LeaderNode leader(managed_dir,{"127.0.0.1",managed_port},
+                                                     std::chrono::milliseconds(50));
+            require(leader.get("recovered-local")=="from-outbox",
+                    "leader should repair local engine from outbox after a crash window");
+            leader.put("normal-write","replicated-automatically");
+            require(leader.get("normal-write")=="replicated-automatically",
+                    "managed leader should serve its local write");
+            leader.erase("recovered-local");
+            const auto info=shardkv::execute_command(leader,shardkv::parse_command("INFO"));
+            require(info.find("last_sequence=3")!=std::string::npos&&
+                    info.find("pending=3")!=std::string::npos,
+                    "INFO should expose the managed leader replication backlog");
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            require(leader.pending_replication()>0,
+                    "writes should remain queued while the follower is unavailable");
+
+            managed_replica_pid=::fork();
+            if(managed_replica_pid<0) throw std::runtime_error("fork failed for managed replication test");
+            if(managed_replica_pid==0) {
+                try { shardkv::replication::run_replica_server(managed_port,managed_follower_dir.string()); }
+                catch(...) {}
+                _exit(0);
+            }
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+            while(leader.pending_replication()!=0&&std::chrono::steady_clock::now()<deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            require(leader.pending_replication()==0,
+                    "background worker should reconnect and deliver queued writes after follower recovery");
+        }
+        ::kill(managed_replica_pid,SIGTERM);
+        { int status=0; (void)::waitpid(managed_replica_pid,&status,0);
+          require(WIFEXITED(status) && WEXITSTATUS(status)==0,
+                  "managed replica should exit cleanly after SIGTERM"); }
+        managed_replica_pid=-1;
+        {
+            shardkv::Engine follower(managed_follower_dir/"data");
+            require(follower.get("normal-write")=="replicated-automatically",
+                    "ordinary leader writes should reach the follower");
+            require(!follower.get("recovered-local"),
+                    "leader deletes should reach the follower");
+        }
+
+        const auto node_a_port=unused_port();
+        const auto node_b_port=unused_port();
+        const auto gateway_port=unused_port();
+        const auto node_a_dir=(root/"gateway-node-a").string();
+        const auto node_b_dir=(root/"gateway-node-b").string();
+        const auto node_config=root/"nodes.csv";
+        {
+            std::ofstream config(node_config);
+            config<<"node-a,127.0.0.1,"<<node_a_port<<"\n";
+            config<<"node-b,127.0.0.1,"<<node_b_port<<"\n";
+        }
+        const auto launch_server=[&](const std::string& directory,std::uint16_t port) {
+            const auto port_text=std::to_string(port);
+            const pid_t child=::fork();
+            if(child<0) throw std::runtime_error("fork failed for storage node");
+            if(child==0) {
+                ::execl("./shardkv-server","shardkv-server",directory.c_str(),port_text.c_str(),static_cast<char*>(nullptr));
+                _exit(127);
+            }
+            gateway_children.push_back(child);
+            bool ready=false;
+            for(int attempt=0;attempt<30&&!ready;++attempt) {
+                try { ready=request(port,"PING")=="PONG"; }
+                catch(...) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+            }
+            require(ready,"storage node should become ready");
+        };
+        launch_server(node_a_dir,node_a_port);
+        launch_server(node_b_dir,node_b_port);
+        const auto config_text=node_config.string();
+        const auto gateway_port_text=std::to_string(gateway_port);
+        const pid_t gateway_pid=::fork();
+        if(gateway_pid<0) throw std::runtime_error("fork failed for gateway");
+        if(gateway_pid==0) {
+            ::execl("./shardkv-gateway","shardkv-gateway",config_text.c_str(),
+                    gateway_port_text.c_str(),static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        gateway_children.push_back(gateway_pid);
+        bool gateway_ready=false;
+        for(int attempt=0;attempt<30&&!gateway_ready;++attempt) {
+            try { gateway_ready=request(gateway_port,"PING")=="PONG"; }
+            catch(...) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+        }
+        require(gateway_ready,"gateway should become ready");
+        require(request(gateway_port,"SET customer-77 gateway-value")=="OK",
+                "gateway should route SET to the key owner");
+        require(request(gateway_port,"GET customer-77")=="VALUE gateway-value",
+                "gateway should route GET to the same key owner");
+        require(request(gateway_port,"DELETE customer-77")=="OK",
+                "gateway should route DELETE to the same key owner");
+        require(request(gateway_port,"GET customer-77")=="NOT_FOUND",
+                "gateway should observe the delete on the owner node");
+        const int stalled_gateway_client=connect_idle(gateway_port);
+        const int stalled_node_a_client=connect_idle(node_a_port);
+        const int stalled_node_b_client=connect_idle(node_b_port);
+        for(const auto child:gateway_children) {
+            ::kill(child,SIGTERM);
+            int child_status=0;(void)::waitpid(child,&child_status,0);
+            require(WIFEXITED(child_status) && WEXITSTATUS(child_status)==0,
+                    "gateway and storage servers should exit cleanly after SIGTERM with idle clients");
+        }
+        ::close(stalled_gateway_client);
+        ::close(stalled_node_a_client);
+        ::close(stalled_node_b_client);
+        gateway_children.clear();
+
+        bool unavailable=false;
+        try {
+            (void)shardkv::replication::send_record({"127.0.0.1",port},3,
+                shardkv::replication::Operation::Put,"offline","value",1);
+        } catch(const std::runtime_error&) { unavailable=true; }
+        require(unavailable,"sender should report unavailable node after retries");
+
+        std::filesystem::remove_all(root);
+        std::cout << "All ShardKV tests passed\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        if(replica_pid>0){::kill(replica_pid,SIGTERM);int status=0;(void)::waitpid(replica_pid,&status,0);}
+        if(managed_replica_pid>0){::kill(managed_replica_pid,SIGTERM);int status=0;(void)::waitpid(managed_replica_pid,&status,0);}
+        for(const auto child:gateway_children){::kill(child,SIGTERM);int status=0;(void)::waitpid(child,&status,0);}
+        std::cerr << "Test failure: " << ex.what() << '\n';
+        std::filesystem::remove_all(root);
+        return 1;
+    }
+}
