@@ -55,6 +55,11 @@ public:
     [[nodiscard]] std::size_t peer_count() const;
     // Register addresses for prospective voters before their configuration commits.
     void register_peer_endpoints(std::vector<RaftPeerConfig> peers);
+    // Commit a joint configuration, then its stable successor. New voter endpoints
+    // must be registered on every node before invoking this operation.
+    void change_configuration(std::vector<std::string> new_members,
+                              std::vector<RaftPeerConfig> endpoints,
+                              std::chrono::milliseconds timeout = std::chrono::seconds(10));
 private:
     void run();
     void campaign();

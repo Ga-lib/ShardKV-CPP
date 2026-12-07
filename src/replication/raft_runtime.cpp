@@ -1,4 +1,5 @@
 #include "shardkv/replication/raft_runtime.hpp"
+#include "shardkv/replication/raft_configuration_entry.hpp"
 #include <algorithm>
 #include <iomanip>
 #include <sstream>
@@ -93,7 +94,12 @@ std::optional<std::string> RaftClusterRuntime::linearizable_get(const std::strin
 std::uint64_t RaftClusterRuntime::propose(std::string command,std::chrono::milliseconds timeout){
     if(command.empty()||command.size()>1024U*1024U||timeout<=std::chrono::milliseconds::zero())
         throw std::invalid_argument("invalid Raft proposal or timeout");
-    RaftStateMachine::validate_command(command);
+    if (RaftConfigurationLogEntry::is_entry(command)) {
+        if (!RaftConfigurationLogEntry::decode(command))
+            throw std::invalid_argument("invalid Raft configuration proposal");
+    } else {
+        RaftStateMachine::validate_command(command);
+    }
     std::lock_guard proposal_lock(proposal_mutex_);
     { std::lock_guard lock(mutex_); if(!started_||stopping_) throw std::runtime_error("Raft runtime is not running"); }
     if(!is_leader())throw std::runtime_error("this Raft node is not the leader");
@@ -181,6 +187,46 @@ void RaftClusterRuntime::synchronize_committed_configuration() {
         std::lock_guard peers_lock(peers_mutex_);
         peers_ = std::move(active);
     }
+}
+
+void RaftClusterRuntime::change_configuration(
+    std::vector<std::string> new_members, std::vector<RaftPeerConfig> endpoints,
+    std::chrono::milliseconds timeout) {
+    if (!configurations_)
+        throw std::logic_error("dynamic membership requires a durable configuration store");
+    if (timeout <= std::chrono::milliseconds::zero())
+        throw std::invalid_argument("configuration transition timeout must be positive");
+    register_peer_endpoints(std::move(endpoints));
+    auto current = configurations_->configuration();
+    RaftConfiguration joint = current;
+    if (current.phase() == RaftConfiguration::Phase::Stable) {
+        joint.begin_joint(std::move(new_members));
+        std::set<std::string> required = joint.members();
+        required.erase(node_id_);
+        {
+            std::lock_guard replication_lock(replication_mutex_);
+            for (const auto& id : required)
+                if (!known_endpoints_.contains(id))
+                    throw std::invalid_argument("missing endpoint for voter in joint configuration: " + id);
+        }
+        (void)propose(RaftConfigurationLogEntry::encode(joint), timeout);
+    } else {
+        const std::set<std::string> requested(new_members.begin(), new_members.end());
+        if (requested != current.new_members())
+            throw std::logic_error("a different joint configuration is already committed");
+        joint = current;
+    }
+    const auto committed_joint = configurations_->configuration();
+    if (committed_joint.phase() != RaftConfiguration::Phase::Joint ||
+        committed_joint.new_members() != joint.new_members())
+        throw std::runtime_error("joint configuration was not durably applied");
+    auto finalized = committed_joint;
+    finalized.finalize();
+    (void)propose(RaftConfigurationLogEntry::encode(finalized), timeout);
+    const auto committed_final = configurations_->configuration();
+    if (committed_final.phase() != RaftConfiguration::Phase::Stable ||
+        committed_final.members() != finalized.members())
+        throw std::runtime_error("stable configuration was not durably applied");
 }
 void RaftClusterRuntime::apply_committed(){
     const auto committed=progress_.commit_index();
