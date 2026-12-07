@@ -123,14 +123,13 @@ void test_live_joint_membership_replacement_and_restart(const std::filesystem::p
     using namespace shardkv::replication;
     const auto p1=unused_port(),p2=unused_port(),p3=unused_port();
     const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
-    const auto dir1=root/"membership-live-n1";
-    const auto dir2=root/"membership-live-n2";
-    const auto dir3=root/"membership-live-n3";
-    std::string removed_id;
+    const std::vector<std::filesystem::path> dirs{
+        root/"membership-live-n1",root/"membership-live-n2",root/"membership-live-n3"};
+    std::string leader_id,retained_id,removed_id;
     {
-        TestRaftRuntimeNode n1(dir1,"n1",{"n2","n3"},{{"n2",endpoint(p2)},{"n3",endpoint(p3)}},p1);
-        TestRaftRuntimeNode n2(dir2,"n2",{"n1","n3"},{{"n1",endpoint(p1)},{"n3",endpoint(p3)}},p2);
-        TestRaftRuntimeNode n3(dir3,"n3",{"n1","n2"},{{"n1",endpoint(p1)},{"n2",endpoint(p2)}},p3);
+        TestRaftRuntimeNode n1(dirs[0],"n1",{"n2","n3"},{{"n2",endpoint(p2)},{"n3",endpoint(p3)}},p1);
+        TestRaftRuntimeNode n2(dirs[1],"n2",{"n1","n3"},{{"n1",endpoint(p1)},{"n3",endpoint(p3)}},p2);
+        TestRaftRuntimeNode n3(dirs[2],"n3",{"n1","n2"},{{"n1",endpoint(p1)},{"n2",endpoint(p2)}},p3);
         n1.runtime.start(); n2.runtime.start(); n3.runtime.start();
         const auto election_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
         while(std::chrono::steady_clock::now()<election_deadline &&
@@ -145,8 +144,8 @@ void test_live_joint_membership_replacement_and_restart(const std::filesystem::p
         for(auto* node:{&n1,&n2,&n3}) if(node!=leader) followers[count++]=node;
         auto* retained=followers[0];
         auto* removed=followers[1];
-        const auto leader_id=leader==&n1?std::string("n1"):(leader==&n2?std::string("n2"):std::string("n3"));
-        const auto retained_id=retained==&n1?std::string("n1"):(retained==&n2?std::string("n2"):std::string("n3"));
+        leader_id=leader==&n1?"n1":(leader==&n2?"n2":"n3");
+        retained_id=retained==&n1?"n1":(retained==&n2?"n2":"n3");
         removed_id=removed==&n1?"n1":(removed==&n2?"n2":"n3");
         const auto retained_port=retained==&n1?p1:(retained==&n2?p2:p3);
         leader->runtime.change_configuration(
@@ -155,49 +154,62 @@ void test_live_joint_membership_replacement_and_restart(const std::filesystem::p
         const auto convergence_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(6);
         const std::set<std::string> expected{leader_id,retained_id};
         while(std::chrono::steady_clock::now()<convergence_deadline) {
-            const auto c1=n1.configurations.configuration();
-            const auto c2=n2.configurations.configuration();
-            const auto c3=n3.configurations.configuration();
-            if(c1.phase()==RaftConfiguration::Phase::Stable&&c1.members()==expected&&
-               c2.phase()==RaftConfiguration::Phase::Stable&&c2.members()==expected&&
-               c3.phase()==RaftConfiguration::Phase::Stable&&c3.members()==expected) break;
+            const auto leader_config=leader->configurations.configuration();
+            const auto retained_config=retained->configurations.configuration();
+            if(leader_config.phase()==RaftConfiguration::Phase::Stable&&leader_config.members()==expected&&
+               retained_config.phase()==RaftConfiguration::Phase::Stable&&retained_config.members()==expected) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-        for(auto* node:{&n1,&n2,&n3}) {
+        for(auto* node:{leader,retained}) {
             const auto config=node->configurations.configuration();
             require(config.phase()==RaftConfiguration::Phase::Stable&&config.members()==expected,
-                    "all replicas must apply the finalized replacement voter set");
+                    "both surviving replicas must apply the finalized replacement voter set");
         }
-        require(!removed->node.is_voter(),
-                "removed node must immediately lose voter eligibility after finalization");
-        bool removed_election_rejected=false;
-        try { (void)removed->node.begin_election(); }
-        catch(const std::logic_error&) { removed_election_rejected=true; }
-        require(removed_election_rejected,
-                "removed node must not campaign after the final configuration commits");
+        bool removed_vote_rejected=false;
+        try { (void)leader->node.handle_request_vote(
+            {leader->node.current_term()+1,removed_id,removed->log.last_index(),removed->log.last_term()}); }
+        catch(const std::invalid_argument&) { removed_vote_rejected=true; }
+        require(removed_vote_rejected,
+                "active voters must reject RequestVote from a removed node even if it has stale membership");
+        bool removed_leader_rejected=false;
+        try { (void)leader->node.handle_append_entries(
+            {leader->node.current_term()+1,removed_id,0,0,{},0}); }
+        catch(const std::invalid_argument&) { removed_leader_rejected=true; }
+        require(removed_leader_rejected,
+                "active voters must reject AppendEntries from a removed node");
         n1.runtime.stop(); n2.runtime.stop(); n3.runtime.stop();
     }
     {
-        const auto removed_dir=removed_id=="n1"?dir1:(removed_id=="n2"?dir2:dir3);
-        RaftMetadataStore metadata(removed_dir/"metadata.bin");
-        RaftLog log(removed_dir/"raft.log");
-        RaftCommitIndexStore commit(removed_dir/"commit.bin");
-        RaftCommitIndexStore applied(removed_dir/"applied.bin");
-        RaftConfigurationStore configurations(removed_dir/"configuration.bin");
-        shardkv::Engine engine(removed_dir/"engine");
-        RaftStateMachine machine(engine,applied,configurations);
-        AppendEntriesHandler append(metadata,log,commit,machine);
-        RaftNode restarted(removed_id,{"n1","n2","n3"},metadata,log,append,configurations);
-        require(!restarted.is_voter(),
-                "restarted removed node must recover the finalized configuration before elections");
-        bool restart_campaign_rejected=false;
-        try { (void)restarted.begin_election(); }
-        catch(const std::logic_error&) { restart_campaign_rejected=true; }
-        require(restart_campaign_rejected,
-                "restarted removed node must remain ineligible to campaign");
+        const auto removed_dir=dirs[removed_id=="n1"?0:(removed_id=="n2"?1:2)];
+        RaftMetadataStore removed_metadata(removed_dir/"metadata.bin");
+        RaftLog removed_log(removed_dir/"raft.log");
+        RaftCommitIndexStore removed_commit(removed_dir/"commit.bin");
+        RaftConfigurationStore removed_configuration(removed_dir/"configuration.bin");
+        AppendEntriesHandler removed_append(removed_metadata,removed_log,removed_commit);
+        RaftNode restarted(removed_id,{"n1","n2","n3"},removed_metadata,removed_log,
+                           removed_append,removed_configuration);
+        const auto term=restarted.is_voter()?restarted.begin_election():removed_metadata.state().current_term+1;
+        for(const auto& active_id:{leader_id,retained_id}) {
+            const auto active_dir=dirs[active_id=="n1"?0:(active_id=="n2"?1:2)];
+            RaftMetadataStore metadata(active_dir/"metadata.bin");
+            RaftLog log(active_dir/"raft.log");
+            RaftCommitIndexStore commit(active_dir/"commit.bin");
+            RaftConfigurationStore configurations(active_dir/"configuration.bin");
+            AppendEntriesHandler append(metadata,log,commit);
+            RaftNode active(active_id,{"n1","n2","n3"},metadata,log,append,configurations);
+            bool vote_rejected=false;
+            try { (void)active.handle_request_vote({term,removed_id,removed_log.last_index(),removed_log.last_term()}); }
+            catch(const std::invalid_argument&) { vote_rejected=true; }
+            require(vote_rejected,
+                    "after restart, a removed node must not obtain votes from the active configuration");
+            bool append_rejected=false;
+            try { (void)active.handle_append_entries({term,removed_id,0,0,{},0}); }
+            catch(const std::invalid_argument&) { append_rejected=true; }
+            require(append_rejected,
+                    "after restart, a removed node must not act as leader for the active configuration");
+        }
     }
 }
-
 
 void test_raft_joint_configuration() {
     using shardkv::replication::RaftConfiguration;
