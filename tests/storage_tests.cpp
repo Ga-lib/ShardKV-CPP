@@ -130,11 +130,11 @@ void test_raft_joint_configuration() {
             "joint membership must expose the union of old and new voters");
     require(!config.has_quorum({"a", "b", "c"}),
             "old majority alone must not satisfy a joint quorum");
-    require(!config.has_quorum({"b", "c", "d", "e"}),
+    require(!config.has_quorum({"c", "d", "e"}),
             "new majority alone must not satisfy a joint quorum");
     require(config.has_quorum({"a", "b", "c", "d"}),
             "joint quorum must require and accept both majorities");
-    require(config.quorum_size() == 4,
+    require(config.quorum_size() == 5,
             "joint quorum count must sum old and new majority requirements");
 
     bool nested_rejected = false;

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <filesystem>
+#include <mutex>
 #include <set>
 #include <optional>
 #include <string>
@@ -39,9 +41,6 @@ private:
     std::set<std::string> old_;
     std::set<std::string> next_;
 };
-
-#include <filesystem>
-#include <mutex>
 
 class RaftConfigurationStore {
 public:
