@@ -386,6 +386,11 @@ int main() {
                     static_cast<int>(n3.runtime.is_leader())==1,
                     "three-node cluster must elect exactly one leader");
             TestRaftRuntimeNode* leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
+            TestRaftRuntimeNode* initial_follower=leader==&n1?&n2:&n1;
+            bool follower_read_rejected=false;
+            try { (void)initial_follower->runtime.linearizable_get("cluster"); }
+            catch(const std::runtime_error&) { follower_read_rejected=true; }
+            require(follower_read_rejected,"followers must reject reads without a leader quorum barrier");
             require(shardkv::execute_command(leader->runtime,leader->engine,
                     shardkv::parse_command("SET cluster replicated"))=="OK",
                     "client SET must return only after durable quorum commit");
@@ -422,6 +427,12 @@ int main() {
             require(survivors[0]->engine.get("failover")=="recovered"&&
                     survivors[1]->engine.get("failover")=="recovered",
                     "post-failover committed write must eventually apply on both survivors");
+            auto* isolated_follower=replacement==survivors[0]?survivors[1]:survivors[0];
+            isolated_follower->runtime.stop();
+            bool minority_read_rejected=false;
+            try { (void)replacement->runtime.linearizable_get("failover"); }
+            catch(const std::runtime_error&) { minority_read_rejected=true; }
+            require(minority_read_rejected,"leader must fail closed when it cannot confirm a read quorum");
             n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
         }
 
