@@ -220,6 +220,13 @@ int main() {
                     "snapshot installation must durably advance commit and applied indexes");
             const auto stale=send_install_snapshot(endpoint,{1,"leader",incoming});
             require(!stale.success&&stale.term==2,"follower must reject stale-term snapshot installation");
+            (void)follower.begin_election();
+            RaftSnapshot future_term=incoming;future_term.last_included_term=5;
+            bool future_term_rejected=false;
+            try{(void)send_install_snapshot(endpoint,{4,"leader",future_term});}
+            catch(const std::runtime_error&){future_term_rejected=true;}
+            require(future_term_rejected&&follower.role()==RaftRole::Follower&&follower.current_term()==4,
+                    "higher-term InstallSnapshot must force step-down even when its boundary is invalid");
             rpc_server.stop();
         }
 

@@ -114,10 +114,10 @@ InstallSnapshotResponse RaftNode::handle_install_snapshot(const InstallSnapshotR
     const auto current=metadata_.state().current_term;
     if(request.term<current)return {current,false,request.snapshot.last_included_index};
     if(request.term>current)metadata_.persist(request.term,std::nullopt);
-    const auto response=append_entries_.install_snapshot(request,snapshots);
-    role_=RaftRole::Follower;election_term_=response.term;votes_.clear();leader_id_=request.leader_id;
+    // A valid-term leader contact forces step-down even if its snapshot is rejected.
+    role_=RaftRole::Follower;election_term_=request.term;votes_.clear();leader_id_=request.leader_id;
     activity_generation_.fetch_add(1);
-    return response;
+    return append_entries_.install_snapshot(request,snapshots);
 }
 
 RaftRole RaftNode::role() const { std::lock_guard lock(mutex_); return role_; }

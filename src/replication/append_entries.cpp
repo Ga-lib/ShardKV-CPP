@@ -97,10 +97,14 @@ InstallSnapshotResponse AppendEntriesHandler::install_snapshot(const InstallSnap
     if(request.term<state.current_term)return {state.current_term,false,request.snapshot.last_included_index};
     const auto index=request.snapshot.last_included_index;
     const auto term=request.snapshot.last_included_term;
+    if(term>request.term)
+        throw std::invalid_argument("snapshot boundary term exceeds the leader term");
     if(index<commit_index_||index<state_machine_->last_applied()||index<log_.base_index())
         return {state.current_term,false,index};
     if(index==log_.base_index()&&term!=log_.base_term())
         throw std::invalid_argument("snapshot conflicts with compacted log boundary");
+    if(index<=commit_index_&&index>log_.base_index()&&log_.term_at(index)!=term)
+        throw std::invalid_argument("snapshot conflicts with an already committed log entry");
     state_machine_->restore_snapshot(request.snapshot,snapshots);
     if(index>log_.base_index()) {
         if(index<=log_.last_index()&&log_.term_at(index)==term)log_.compact_prefix(index,term);
