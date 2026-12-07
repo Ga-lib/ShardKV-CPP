@@ -509,7 +509,11 @@ void RaftClusterRuntime::run(){
             }
             if(node_.role()==RaftRole::Leader){
                 if(now-last_heartbeat>=heartbeat_){(void)replicate_round();last_heartbeat=now;}
-                else { (void)progress_.advance_commit(); apply_committed(); }
+                else {
+                    std::lock_guard replication_lock(replication_mutex_);
+                    (void)progress_.advance_commit();
+                    apply_committed();
+                }
             }else if(election_timer_.expired(now)){
                 campaign();observed=node_.activity_generation();
             }
