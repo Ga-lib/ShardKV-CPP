@@ -70,7 +70,7 @@ std::vector<std::uint8_t> encode_install_response(const InstallSnapshotResponse&
  std::vector<std::uint8_t>b{0x83};put64(b,r.term);b.push_back(r.success?1:0);put64(b,r.last_included_index);return b;
 }
 std::vector<std::uint8_t> encode_append_response(const AppendEntriesResponse&r){std::vector<std::uint8_t>b{0x82};put64(b,r.term);b.push_back(r.success?1:0);put64(b,r.match_index);return b;}
-int connect_endpoint(const RaftEndpoint&e){
+int connect_endpoint(const RaftEndpoint&e,int timeout_seconds){
  if(e.host.empty()||e.port==0)throw std::invalid_argument("Raft RPC endpoint is required");
  addrinfo hints{};hints.ai_family=AF_UNSPEC;hints.ai_socktype=SOCK_STREAM;addrinfo*list=nullptr;
  auto service=std::to_string(e.port);const int rc=::getaddrinfo(e.host.c_str(),service.c_str(),&hints,&list);
@@ -90,15 +90,15 @@ int connect_endpoint(const RaftEndpoint&e){
    }
   }
   if(connected&&::fcntl(fd,F_SETFL,original_flags)==0){
-   timeval tv{60,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+   timeval tv{timeout_seconds,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
    return fd;
   }
   ::close(fd);
  }
  throw std::runtime_error("Raft RPC peer unavailable");
 }
-std::vector<std::uint8_t> call(const RaftEndpoint&e,const std::vector<std::uint8_t>&body){
- int fd=connect_endpoint(e);auto frame=envelope("SKR1",body);
+std::vector<std::uint8_t> call(const RaftEndpoint&e,const std::vector<std::uint8_t>&body,int timeout_seconds=1){
+ int fd=connect_endpoint(e,timeout_seconds);auto frame=envelope("SKR1",body);
  const bool sent=write_all(fd,frame.data(),frame.size());std::vector<std::uint8_t>response;
  const bool got=sent&&recv_frame(fd,"SKS1",response);::close(fd);
  if(!got)throw std::runtime_error("invalid or missing Raft RPC response");
@@ -133,7 +133,7 @@ AppendEntriesResponse send_append_entries(const RaftEndpoint&e,const AppendEntri
  auto b=call(e,encode_append(q));Reader r{b};if(r.byte()!=0x82)throw std::runtime_error("unexpected Raft append response");AppendEntriesResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid append response boolean");x.success=v!=0;x.match_index=r.u64();r.finish();return x;
 }
 InstallSnapshotResponse send_install_snapshot(const RaftEndpoint&e,const InstallSnapshotRequest&q){
- auto b=call(e,encode_install_snapshot(q));Reader r{b};if(r.byte()!=0x83)throw std::runtime_error("unexpected InstallSnapshot response");
+ auto b=call(e,encode_install_snapshot(q),60);Reader r{b};if(r.byte()!=0x83)throw std::runtime_error("unexpected InstallSnapshot response");
  InstallSnapshotResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid InstallSnapshot response boolean");
  x.success=v!=0;x.last_included_index=r.u64();r.finish();return x;
 }
