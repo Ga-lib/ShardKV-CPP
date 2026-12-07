@@ -104,8 +104,7 @@ void RaftClusterRuntime::replicate_round(){
         request.term=term;request.leader_id=node_id_;request.prev_log_index=prev;
         request.prev_log_term=log_.term_at(prev);request.leader_commit=progress_.commit_index();
         if(next<=last){
-            auto entries=log_.entries_from(next);
-            if(entries.size()>64)entries.resize(64);
+            auto entries=log_.entries_from(next,8);
             request.entries=std::move(entries);
         }
         try{

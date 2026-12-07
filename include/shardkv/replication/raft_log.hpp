@@ -26,6 +26,7 @@ public:
     [[nodiscard]] std::uint64_t last_term() const;
     [[nodiscard]] std::uint64_t term_at(std::uint64_t index) const;
     [[nodiscard]] std::vector<RaftLogEntry> entries_from(std::uint64_t index) const;
+    [[nodiscard]] std::vector<RaftLogEntry> entries_from(std::uint64_t index, std::size_t limit) const;
     [[nodiscard]] std::vector<RaftLogEntry> entries() const;
 
     // Replaces the suffix beginning at first_index. first_index is one-based.

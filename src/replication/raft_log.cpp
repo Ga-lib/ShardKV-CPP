@@ -72,10 +72,16 @@ std::uint64_t RaftLog::term_at(std::uint64_t index) const {
     return entries_[static_cast<std::size_t>(index-1)].term;
 }
 std::vector<RaftLogEntry> RaftLog::entries_from(std::uint64_t index) const {
+    return entries_from(index, std::numeric_limits<std::size_t>::max());
+}
+std::vector<RaftLogEntry> RaftLog::entries_from(std::uint64_t index,std::size_t limit) const {
     std::lock_guard lock(mutex_);
     if(index==0)throw std::invalid_argument("Raft log indices start at one");
     if(index>entries_.size()+1)throw std::out_of_range("Raft log start index is beyond the end");
-    return {entries_.begin()+static_cast<std::ptrdiff_t>(index-1),entries_.end()};
+    const auto begin=static_cast<std::size_t>(index-1);
+    const auto count=std::min(limit,entries_.size()-begin);
+    return {entries_.begin()+static_cast<std::ptrdiff_t>(begin),
+            entries_.begin()+static_cast<std::ptrdiff_t>(begin+count)};
 }
 std::vector<RaftLogEntry> RaftLog::entries() const {std::lock_guard lock(mutex_);return entries_;}
 void RaftLog::replace_suffix(std::uint64_t first_index,const std::vector<RaftLogEntry>& replacement){
