@@ -185,7 +185,7 @@ int main() {
         {
             using namespace shardkv::replication;
             const auto install_root=root/"raft-install-receiver";
-            Engine follower_engine(install_root/"engine");
+            shardkv::Engine follower_engine(install_root/"engine");
             follower_engine.put("stale","remove-me");
             RaftMetadataStore follower_metadata(install_root/"metadata.bin");
             RaftLog follower_log(install_root/"raft.log");
