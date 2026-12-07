@@ -14,6 +14,8 @@ public:
     RaftStateMachine(Engine& engine, RaftCommitIndexStore& applied_index)
         : engine_(engine), applied_index_(applied_index) {}
     RaftStateMachine(Engine& engine, RaftCommitIndexStore& applied_index,
+                     RaftConfigurationStore& configurations);
+    RaftStateMachine(Engine& engine, RaftCommitIndexStore& applied_index,
                      RaftSnapshotStore& snapshots);
     static void validate_command(std::string_view command);
     std::uint64_t apply_committed(const RaftLog& log, std::uint64_t commit_index);

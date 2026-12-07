@@ -1,4 +1,5 @@
 #include "shardkv/replication/raft_configuration_entry.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <stdexcept>

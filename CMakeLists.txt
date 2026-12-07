@@ -14,6 +14,7 @@ add_library(shardkv
     src/replication/outbox.cpp
     src/replication/raft_metadata.cpp
     src/replication/raft_configuration.cpp
+    src/replication/raft_configuration_entry.cpp
     src/replication/request_vote.cpp
     src/replication/raft_node.cpp
     src/replication/raft_election_timer.cpp
