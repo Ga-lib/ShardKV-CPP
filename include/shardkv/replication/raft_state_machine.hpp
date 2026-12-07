@@ -1,5 +1,6 @@
 #pragma once
-#include "shardkv/replication/raft_commit_index.hpp"\n#include "shardkv/replication/raft_configuration.hpp"
+#include "shardkv/replication/raft_commit_index.hpp"
+#include "shardkv/replication/raft_configuration.hpp"
 #include "shardkv/replication/raft_log.hpp"
 #include "shardkv/replication/raft_snapshot.hpp"
 #include "shardkv/storage/engine.hpp"
@@ -26,7 +27,8 @@ public:
 private:
     void apply_command(const std::string& command);
     Engine& engine_;
-    RaftCommitIndexStore& applied_index_;\n    RaftConfigurationStore* configurations_{nullptr};
+    RaftCommitIndexStore& applied_index_;
+    RaftConfigurationStore* configurations_{nullptr};
     mutable std::mutex mutex_;
 };
 } // namespace shardkv::replication

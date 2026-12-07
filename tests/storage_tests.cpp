@@ -1,7 +1,8 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/replication/outbox.hpp"
 #include "shardkv/replication/raft_metadata.hpp"
-#include "shardkv/replication/raft_configuration.hpp"\n#include "shardkv/replication/raft_configuration_entry.hpp"
+#include "shardkv/replication/raft_configuration.hpp"
+#include "shardkv/replication/raft_configuration_entry.hpp"
 #include "shardkv/replication/request_vote.hpp"
 #include "shardkv/replication/raft_node.hpp"
 #include "shardkv/replication/raft_runtime.hpp"
@@ -364,7 +365,8 @@ int main() {
     try {
         test_raft_joint_configuration();
         test_raft_joint_election_quorum(root);
-        test_raft_configuration_durability(root/"raft-config-test");\n        test_committed_raft_configuration_log_entry(root/"raft-config-entry-test");
+        test_raft_configuration_durability(root/"raft-config-test");
+        test_committed_raft_configuration_log_entry(root/"raft-config-entry-test");
         test_joint_consensus_commit_quorum(root/"raft-joint-quorum-test");
         test_resumable_snapshot_staging(root/"raft-transfer-test");
         {
