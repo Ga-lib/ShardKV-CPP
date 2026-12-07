@@ -23,6 +23,8 @@ public:
     [[nodiscard]] std::optional<std::string> get(std::string_view key) const;
     bool erase(std::string key);
     void flush();
+    // Atomically replace the complete keyspace and durably reset the WAL.
+    void replace_all(std::vector<std::pair<std::string, std::string>> values);
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> scan() const;
 
 private:

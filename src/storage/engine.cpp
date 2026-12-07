@@ -310,4 +310,31 @@ void Engine::flush() {
     }
 }
 
+
+void Engine::replace_all(std::vector<std::pair<std::string,std::string>> values) {
+    std::lock_guard lock(mutex_);
+    if (recovery_required_)
+        throw std::runtime_error("engine requires restart before installing a snapshot");
+    std::map<std::string,std::string,std::less<>> replacement;
+    for (auto& [key,value] : values) {
+        if (key.size() > kMaxField || value.size() > kMaxField)
+            throw std::length_error("snapshot key or value exceeds the storage field limit");
+        if (!replacement.emplace(std::move(key),std::move(value)).second)
+            throw std::invalid_argument("snapshot contains a duplicate key");
+    }
+    const auto boundary = std::filesystem::exists(wal_path_)
+        ? std::filesystem::file_size(wal_path_) : 0;
+    values_ = std::move(replacement);
+    try {
+        write_snapshot(boundary);
+        truncate_file(wal_path_);
+        sync_directory(directory_);
+        write_snapshot(0);
+        recovery_required_ = false;
+    } catch (...) {
+        recovery_required_ = true;
+        throw;
+    }
+}
+
 } // namespace shardkv

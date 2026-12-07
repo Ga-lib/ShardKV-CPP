@@ -179,6 +179,55 @@ int main() {
                 require(rollback_rejected, "durable Raft commit index must reject rollback");
             }
 
+
+        {
+            using namespace shardkv::replication;
+            const auto snapshot_root=root/"raft-state-snapshot";
+            const auto log_path_for_snapshot=snapshot_root/"raft.log";
+            const auto snapshot_path_for_state=snapshot_root/"raft-snapshot.bin";
+            const auto source_engine_path=snapshot_root/"source-engine";
+            {
+                shardkv::Engine source_engine(source_engine_path);
+                RaftCommitIndexStore source_applied(snapshot_root/"source-applied.bin");
+                RaftLog source_log(log_path_for_snapshot);
+                source_log.replace_suffix(1,{{1,"SET alpha one"},{1,"SET beta two"},{2,"DELETE alpha"}});
+                RaftStateMachine source_machine(source_engine,source_applied);
+                require(source_machine.apply_committed(source_log,3)==3,"source state machine should apply committed snapshot prefix");
+                RaftSnapshotStore snapshot_store(snapshot_path_for_state);
+                const auto created=source_machine.create_snapshot(source_log,snapshot_store);
+                require(created.last_included_index==3&&created.last_included_term==2,
+                        "snapshot must record exact applied log boundary and term");
+                require(source_machine.last_applied()==3,"snapshot creation must not change lastApplied");
+            }
+            const auto restored_engine_path=snapshot_root/"restored-engine";
+            {
+                shardkv::Engine restored_engine(restored_engine_path);
+                RaftCommitIndexStore restored_applied(snapshot_root/"restored-applied.bin");
+                RaftSnapshotStore snapshot_store(snapshot_path_for_state);
+                RaftStateMachine restored_machine(restored_engine,restored_applied,snapshot_store);
+                require(restored_machine.last_applied()==3,"startup must advance lastApplied to restored snapshot boundary");
+                require(!restored_machine.get("alpha")&&restored_machine.get("beta")=="two",
+                        "startup must restore exact snapshot keyspace");
+                RaftLog source_log(log_path_for_snapshot);
+                require(restored_machine.apply_committed(source_log,3)==0,"replaying snapshotted prefix must be a no-op");
+            }
+            {
+                shardkv::Engine recovered_engine(restored_engine_path);
+                require(!recovered_engine.get("alpha")&&recovered_engine.get("beta")=="two",
+                        "installed snapshot state must survive Engine restart");
+            }
+            bool rollback_rejected=false;
+            {
+                shardkv::Engine restored_engine(snapshot_root/"rollback-engine");
+                RaftCommitIndexStore restored_applied(snapshot_root/"rollback-applied.bin");
+                RaftSnapshotStore snapshot_store(snapshot_path_for_state);
+                RaftStateMachine machine(restored_engine,restored_applied,snapshot_store);
+                try{machine.restore_snapshot({2,1,{}},snapshot_store);}
+                catch(const std::invalid_argument&){rollback_rejected=true;}
+            }
+            require(rollback_rejected,"snapshot restore must reject applied-index rollback");
+        }
+
         {
             using namespace shardkv::replication;
             const auto snapshot_path = root / "raft-snapshot" / "state.bin";

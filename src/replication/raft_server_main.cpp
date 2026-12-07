@@ -5,6 +5,7 @@
 #include "shardkv/replication/raft_log.hpp"
 #include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
+#include "shardkv/replication/raft_snapshot.hpp"
 #include "shardkv/replication/append_entries.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
@@ -72,7 +73,14 @@ int main(int argc,char**argv){
         shardkv::replication::RaftLog log(directory/"raft.log");
         shardkv::replication::RaftCommitIndexStore commit(directory/"commit-index.bin");
         shardkv::replication::RaftCommitIndexStore applied(directory/"last-applied.bin");
-        shardkv::replication::RaftStateMachine machine(engine,applied);
+        shardkv::replication::RaftSnapshotStore snapshots(directory/"raft-snapshot.bin");
+        if (const auto snapshot = snapshots.load()) {
+            if (snapshot->last_included_index > log.last_index())
+                throw std::runtime_error("Raft snapshot is ahead of the un-compacted log; refusing unsafe startup");
+            if (snapshot->last_included_index > commit.value())
+                commit.persist(snapshot->last_included_index);
+        }
+        shardkv::replication::RaftStateMachine machine(engine,applied,snapshots);
         shardkv::replication::AppendEntriesHandler append(metadata,log,commit,machine);
         shardkv::replication::RaftNode node(node_id,peer_ids,metadata,log,append);
         shardkv::replication::RaftReplicationProgress progress(node_id,peer_ids,log,commit);
