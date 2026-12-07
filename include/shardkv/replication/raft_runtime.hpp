@@ -19,10 +19,11 @@
 namespace shardkv::replication {
 struct RaftPeerConfig { std::string id; RaftEndpoint endpoint; };
 
-// Owns the election/heartbeat loop and the RPC listener for one fixed-membership
-// node. propose() returns only after the command is committed by a quorum and
-// applied locally. This is a first operational cluster runtime, not a secure
-// internet-facing service; deployments still need authenticated transport.
+// Owns the election/heartbeat loop and RPC listener for one Raft node. Voter
+// membership is derived from the durable stable/joint configuration; endpoint
+// registration remains an operator responsibility. propose() returns only after
+// quorum commit and local application. This runtime is experimental and is not
+// a secure internet-facing service; deployments still need authenticated transport.
 class RaftClusterRuntime {
 public:
     RaftClusterRuntime(std::string node_id, std::vector<RaftPeerConfig> peers,
