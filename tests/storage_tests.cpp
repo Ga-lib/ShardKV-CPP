@@ -54,6 +54,16 @@ std::string request(std::uint16_t port,const std::string& command) {
     ::close(fd);
     return response;
 }
+int connect_idle(std::uint16_t port) {
+    const int fd=::socket(AF_INET,SOCK_STREAM,0);
+    if(fd<0) throw std::runtime_error("idle test socket failed");
+    sockaddr_in address{}; address.sin_family=AF_INET;
+    address.sin_addr.s_addr=htonl(INADDR_LOOPBACK); address.sin_port=htons(port);
+    if(::connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0) {
+        ::close(fd); throw std::runtime_error("idle test connection failed");
+    }
+    return fd;
+}
 std::uint16_t unused_port() {
     const int fd=::socket(AF_INET,SOCK_STREAM,0);
     if(fd<0) throw std::runtime_error("test socket failed");
@@ -503,10 +513,12 @@ int main() {
                     "outbox recovery must reject an acknowledgement ahead of its log");
         }
 
+        const int stalled_replica_client=connect_idle(port);
         ::kill(replica_pid,SIGTERM);
         int status=0; (void)::waitpid(replica_pid,&status,0); replica_pid=-1;
         require(WIFEXITED(status) && WEXITSTATUS(status)==0,
-                "replica server should exit cleanly after SIGTERM");
+                "replica server should exit cleanly after SIGTERM with an idle client");
+        ::close(stalled_replica_client);
         {
             shardkv::Engine follower(root/"tcp-node"/"data");
             require(follower.get("over-tcp")=="network-value","TCP replicated value must persist on disk");
@@ -616,12 +628,18 @@ int main() {
                 "gateway should route DELETE to the same key owner");
         require(request(gateway_port,"GET customer-77")=="NOT_FOUND",
                 "gateway should observe the delete on the owner node");
+        const int stalled_gateway_client=connect_idle(gateway_port);
+        const int stalled_node_a_client=connect_idle(node_a_port);
+        const int stalled_node_b_client=connect_idle(node_b_port);
         for(const auto child:gateway_children) {
             ::kill(child,SIGTERM);
             int child_status=0;(void)::waitpid(child,&child_status,0);
             require(WIFEXITED(child_status) && WEXITSTATUS(child_status)==0,
-                    "gateway and storage servers should exit cleanly after SIGTERM");
+                    "gateway and storage servers should exit cleanly after SIGTERM with idle clients");
         }
+        ::close(stalled_gateway_client);
+        ::close(stalled_node_a_client);
+        ::close(stalled_node_b_client);
         gateway_children.clear();
 
         bool unavailable=false;
