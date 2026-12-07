@@ -78,6 +78,8 @@ std::size_t RaftReplicationProgress::quorum_size() const {
 void RaftReplicationProgress::set_configuration(const RaftConfiguration& configuration) {
     std::lock_guard lock(mutex_);
     const auto members=configuration.members();
+    if (!members.contains(self_id_))
+        throw std::invalid_argument("a removed voter cannot retain a leader replication progress tracker");
     std::unordered_map<std::string,std::uint64_t> next_match;
     std::unordered_map<std::string,std::uint64_t> next_next;
     for(const auto& member:members) {

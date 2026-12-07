@@ -139,7 +139,8 @@ void RaftClusterRuntime::apply_committed_configuration(
         if(stopping_)throw std::runtime_error("cannot reconfigure a stopping Raft runtime");
     }
     node_.set_configuration(configuration);
-    progress_.set_configuration(configuration);
+    if (configuration.contains(node_id_))
+        progress_.set_configuration(configuration);
     {
         std::lock_guard peers_lock(peers_mutex_);
         peers_=std::move(peers);
