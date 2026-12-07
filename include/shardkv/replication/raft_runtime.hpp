@@ -25,6 +25,7 @@ public:
     RaftClusterRuntime(std::string node_id, std::vector<RaftPeerConfig> peers,
                        std::uint16_t listen_port, RaftNode& node, RaftLog& log,
                        RaftReplicationProgress& progress, RaftStateMachine& state_machine,
+                       RaftSnapshotStore& snapshots,
                        std::chrono::milliseconds election_min = std::chrono::milliseconds(250),
                        std::chrono::milliseconds election_max = std::chrono::milliseconds(500),
                        std::chrono::milliseconds heartbeat = std::chrono::milliseconds(50));
@@ -56,6 +57,7 @@ private:
     RaftLog& log_;
     RaftReplicationProgress& progress_;
     RaftStateMachine& state_machine_;
+    RaftSnapshotStore& snapshots_;
     RaftElectionTimer election_timer_;
     std::chrono::milliseconds heartbeat_;
     std::unique_ptr<RaftRpcServer> rpc_server_;

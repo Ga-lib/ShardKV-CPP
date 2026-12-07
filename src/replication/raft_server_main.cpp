@@ -75,10 +75,14 @@ int main(int argc,char**argv){
         shardkv::replication::RaftCommitIndexStore applied(directory/"last-applied.bin");
         shardkv::replication::RaftSnapshotStore snapshots(directory/"raft-snapshot.bin");
         if (const auto snapshot = snapshots.load()) {
-            if (snapshot->last_included_index > log.last_index())
-                throw std::runtime_error("Raft snapshot is ahead of the un-compacted log; refusing unsafe startup");
-            if (snapshot->last_included_index > commit.value())
-                commit.persist(snapshot->last_included_index);
+            const auto index=snapshot->last_included_index;
+            if(index==log.base_index()&&snapshot->last_included_term!=log.base_term())
+                throw std::runtime_error("Raft snapshot conflicts with recovered log boundary");
+            if(index>log.base_index()){
+                if(index<=log.last_index()&&log.term_at(index)==snapshot->last_included_term)log.compact_prefix(index,snapshot->last_included_term);
+                else log.install_snapshot_boundary(index,snapshot->last_included_term);
+            }
+            if(index>commit.value())commit.persist(index);
         }
         shardkv::replication::RaftStateMachine machine(engine,applied,snapshots);
         shardkv::replication::AppendEntriesHandler append(metadata,log,commit,machine);

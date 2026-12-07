@@ -90,6 +90,7 @@ struct TestRaftRuntimeNode {
     shardkv::replication::RaftLog log;
     shardkv::replication::RaftCommitIndexStore commit;
     shardkv::replication::RaftCommitIndexStore applied;
+    shardkv::replication::RaftSnapshotStore snapshots;
     shardkv::replication::RaftStateMachine machine;
     shardkv::replication::AppendEntriesHandler append;
     shardkv::replication::RaftNode node;
@@ -101,10 +102,10 @@ struct TestRaftRuntimeNode {
                         std::uint16_t port)
         : engine(dir / "engine"), metadata(dir / "metadata.bin"), log(dir / "raft.log"),
           commit(dir / "commit.bin"), applied(dir / "applied.bin"),
-          machine(engine, applied), append(metadata, log, commit, machine),
+          snapshots(dir / "snapshot.bin"), machine(engine, applied), append(metadata, log, commit, machine),
           node(id, peer_ids, metadata, log, append),
           progress(id, peer_ids, log, commit),
-          runtime(std::move(id), std::move(peers), port, node, log, progress, machine,
+          runtime(std::move(id), std::move(peers), port, node, log, progress, machine, snapshots,
                   std::chrono::milliseconds(120), std::chrono::milliseconds(240),
                   std::chrono::milliseconds(25)) {}
 };
@@ -180,6 +181,43 @@ int main() {
             }
 
 
+
+        {
+            using namespace shardkv::replication;
+            const auto install_root=root/"raft-install-receiver";
+            Engine follower_engine(install_root/"engine");
+            follower_engine.put("stale","remove-me");
+            RaftMetadataStore follower_metadata(install_root/"metadata.bin");
+            RaftLog follower_log(install_root/"raft.log");
+            RaftCommitIndexStore follower_commit(install_root/"commit.bin");
+            RaftCommitIndexStore follower_applied(install_root/"applied.bin");
+            RaftSnapshotStore follower_snapshots(install_root/"snapshot.bin");
+            RaftStateMachine follower_machine(follower_engine,follower_applied);
+            AppendEntriesHandler follower_append(follower_metadata,follower_log,follower_commit,follower_machine);
+            RaftNode follower("follower",{"leader"},follower_metadata,follower_log,follower_append);
+            follower_log.replace_suffix(1,{{1,"SET old value"},{2,"SET replaced value"},{3,"SET suffix retained"}});
+            RaftSnapshot incoming;
+            incoming.last_included_index=2;incoming.last_included_term=2;
+            const auto put32=[](std::vector<std::uint8_t>&out,std::uint32_t v){
+                for(int shift=24;shift>=0;shift-=8)out.push_back(static_cast<std::uint8_t>((v>>shift)&0xffU));
+            };
+            put32(incoming.state,5);
+            incoming.state.insert(incoming.state.end(),{'a','l','p','h','a'});
+            put32(incoming.state,5);
+            incoming.state.insert(incoming.state.end(),{'v','a','l','u','e'});
+            const auto installed=follower.handle_install_snapshot({2,"leader",incoming},follower_snapshots);
+            require(installed.success&&installed.term==2&&installed.last_included_index==2,
+                    "follower should acknowledge a valid current-term snapshot");
+            require(follower_engine.get("alpha")=="value"&&!follower_engine.get("stale"),
+                    "snapshot installation must replace the follower's complete keyspace");
+            require(follower_log.base_index()==2&&follower_log.base_term()==2&&follower_log.last_index()==3&&
+                    follower_log.entries_from(3).front().command=="SET suffix retained",
+                    "matching snapshot installation must compact only the covered log prefix");
+            require(follower_commit.value()==2&&follower_applied.value()==2,
+                    "snapshot installation must durably advance commit and applied indexes");
+            const auto stale=follower.handle_install_snapshot({1,"leader",incoming},follower_snapshots);
+            require(!stale.success&&stale.term==2,"follower must reject stale-term snapshot installation");
+        }
 
         {
             using namespace shardkv::replication;

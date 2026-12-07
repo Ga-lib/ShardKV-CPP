@@ -9,12 +9,13 @@ namespace shardkv::replication {
 RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig> peers,
                                        std::uint16_t port,RaftNode& node,RaftLog& log,
                                        RaftReplicationProgress& progress,RaftStateMachine& machine,
+                                       RaftSnapshotStore& snapshots,
                                        std::chrono::milliseconds election_min,
                                        std::chrono::milliseconds election_max,
                                        std::chrono::milliseconds heartbeat)
     : node_id_(std::move(id)),peers_(std::move(peers)),node_(node),log_(log),
-      progress_(progress),state_machine_(machine),election_timer_(election_min,election_max),
-      heartbeat_(heartbeat),rpc_server_(std::make_unique<RaftRpcServer>(port,node_)) {
+      progress_(progress),state_machine_(machine),snapshots_(snapshots),election_timer_(election_min,election_max),
+      heartbeat_(heartbeat),rpc_server_(std::make_unique<RaftRpcServer>(port,node_,snapshots_)) {
     if(node_id_.empty()||heartbeat_<=std::chrono::milliseconds::zero())
         throw std::invalid_argument("invalid Raft runtime identity or heartbeat interval");
     std::unordered_set<std::string> ids;
