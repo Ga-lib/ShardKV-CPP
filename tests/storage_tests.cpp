@@ -441,6 +441,23 @@ int main() {
 
         {
             using namespace shardkv::replication;
+            TestRaftRuntimeNode single(root/"cluster-single","solo",{}, {},unused_port());
+            single.runtime.start();
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            while(!single.runtime.is_leader()&&std::chrono::steady_clock::now()<deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            require(single.runtime.is_leader(),"single-node Raft runtime must elect itself");
+            require(!single.runtime.linearizable_get("missing").has_value(),
+                    "single-node leader must serve a linearizable missing-key read");
+            require(single.runtime.propose("SET solo ready")==2,
+                    "single-node runtime must commit its first client write after its no-op barrier");
+            require(single.runtime.linearizable_get("solo").value_or("")=="ready",
+                    "single-node linearizable read must observe the committed write");
+            single.runtime.stop();
+        }
+
+        {
+            using namespace shardkv::replication;
             const auto node_dir = root / "raft-node-election";
             std::filesystem::create_directories(node_dir);
             RaftMetadataStore metadata(node_dir / "metadata.bin");
