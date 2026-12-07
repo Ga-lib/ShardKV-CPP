@@ -1083,6 +1083,39 @@ int main() {
                     survivors[1]->engine.get("failover")=="recovered",
                     "post-failover committed write must eventually apply on both survivors");
             auto* isolated_follower=replacement==survivors[0]?survivors[1]:survivors[0];
+            const auto node_id=[](const TestRaftRuntimeNode* node) {
+                if (node->node.is_configured_peer("n1") && node->node.is_configured_peer("n2") &&
+                    node->node.is_configured_peer("n3")) return std::string("unknown");
+                return std::string{};
+            };
+            (void)node_id;
+            const auto id_of=[&](const TestRaftRuntimeNode* node) {
+                if (node==&n1) return std::string("n1");
+                if (node==&n2) return std::string("n2");
+                return std::string("n3");
+            };
+            const auto replacement_id=id_of(replacement);
+            const auto follower_id=id_of(isolated_follower);
+            std::vector<shardkv::replication::RaftPeerConfig> membership_endpoints;
+            for (const auto& peer : std::vector<shardkv::replication::RaftPeerConfig>{
+                    {"n1",endpoint(p1)},{"n2",endpoint(p2)},{"n3",endpoint(p3)}})
+                if (peer.id!=replacement_id) membership_endpoints.push_back(peer);
+            replacement->runtime.change_configuration(
+                {replacement_id,follower_id},std::move(membership_endpoints),std::chrono::seconds(12));
+            const auto membership_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            const std::set<std::string> expected_members{replacement_id,follower_id};
+            while(std::chrono::steady_clock::now()<membership_deadline) {
+                const auto config=replacement->configurations.configuration();
+                const auto follower_config=isolated_follower->configurations.configuration();
+                if(config.phase()==shardkv::replication::RaftConfiguration::Phase::Stable&&
+                   config.members()==expected_members&&
+                   follower_config.phase()==shardkv::replication::RaftConfiguration::Phase::Stable&&
+                   follower_config.members()==expected_members) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            require(replacement->configurations.configuration().members()==expected_members&&
+                    isolated_follower->configurations.configuration().members()==expected_members,
+                    "live cluster must commit joint consensus and converge on the two remaining voters");
             isolated_follower->runtime.stop();
             bool minority_read_rejected=false;
             try { (void)replacement->runtime.linearizable_get("failover"); }
