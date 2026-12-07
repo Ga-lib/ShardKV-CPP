@@ -12,13 +12,21 @@ ShardKV is a single-writer-per-partition educational storage system. A typical p
 
 The gateway and each server must use matching node IDs and virtual-node counts. The gateway does not discover membership or move data automatically.
 
-## Raft metadata groundwork
+## Raft cluster mode
 
-`RaftMetadataStore` durably records `currentTerm` and `votedFor` in a checksummed, atomically replaced file. It fsyncs the temporary file before rename and fsyncs the parent directory after publication. Terms cannot move backwards, and a persisted vote cannot be changed or cleared within the same term. The protocol groundwork now also includes a durable, checksummed `RaftLog` and unit-level `RequestVoteHandler` / `AppendEntriesHandler` implementations. RequestVote enforces term, vote-once, and candidate-log freshness rules. AppendEntries checks the previous index/term, reconciles conflicting uncommitted suffixes, refuses to overwrite committed entries, and advances an in-memory follower commit index up to `min(leaderCommit, lastLogIndex)`. These components are not yet exposed over the network or connected to the existing client write path. Commit-index persistence and applying committed commands to the Engine are implemented for the in-process follower path. `RaftNode` now provides a fixed-membership role/election core: durable self-votes, majority promotion, and higher-term step-down. `RaftClusterRuntime` now owns a bounded RPC listener, randomized election scheduling, periodic heartbeats, per-peer log catch-up, quorum commit advancement, and a proposal API that waits for quorum commit before returning. The legacy asynchronous `LeaderNode` remains a separate path and is not silently treated as consensus-backed. Runtime membership is fixed at startup. Transport currently has checksums and bounded frames but no TLS or peer authentication; operational hardening and broader failure testing remain outstanding.
+The experimental `shardkv-raft-node` executable runs a fixed-membership Raft node. Each process owns a durable `RaftMetadataStore`, checksummed `RaftLog`, durable commit index, last-applied index, local Engine, RPC listener, and client listener. `RaftClusterRuntime` runs randomized election deadlines, campaigns, heartbeats, and per-peer replication. RequestVote and AppendEntries use bounded, length-delimited, CRC-checked TCP frames. The listener uses a fixed worker pool and bounded queue.
 
-## Write path
+The runtime checks that its peer endpoints match the IDs configured in `RaftNode`. A granted vote is persisted before the response. A valid-term AppendEntries request resets the follower election deadline, checks the previous log index and term, reconciles an uncommitted suffix, and advances the durable commit index. When a state machine is attached, committed entries are applied in order and the last-applied marker is persisted after each durable Engine mutation.
 
-When replication is enabled, a client SET or DELETE is serialized by the leader node:
+On the leader, each peer has a `nextIndex` and `matchIndex`. The leader sends heartbeats and batches of at most 64 entries. Successful responses advance peer match progress; failed responses backtrack nextIndex. The leader advances commit only when a majority has replicated an entry from its current term. The commit index is persisted before the local state machine applies the committed prefix.
+
+The Raft client protocol sends SET and DELETE through `RaftClusterRuntime::propose`. The command is validated, appended to the durable Raft log, and returned to the client only after quorum commit and local application. Writes sent to followers are rejected. GET reads the local Engine and has no ReadIndex or lease barrier; follower reads can lag, and even leader reads are not guaranteed linearizable during a partition or leadership transition. Clients must discover the current leader themselves.
+
+Membership is static. All nodes must be started with the same peer IDs and endpoints. A three-node cluster tolerates one unavailable node for quorum writes; a two-node cluster cannot make progress after either node is lost. There is no dynamic membership, Raft-log snapshot installation/compaction, TLS, peer authentication, or formal safety proof. The runtime is for controlled experiments, not production deployment.
+
+## Asynchronous outbox mode
+
+The separate `shardkv-server` plus `LeaderOutbox` path remains available for single-writer asynchronous replication:
 
 1. Append the operation with the next contiguous sequence to the leader outbox.
 2. Flush and fsync the outbox record.
@@ -32,12 +40,11 @@ The outbox is replayed on leader startup to reconcile each key's latest state in
 
 ## Read and consistency behavior
 
-- GET through the gateway is routed to the configured key owner.
-- A successful write response means the leader's outbox and local WAL have been fsynced. It does not mean the follower has acknowledged the write.
-- Reads from the leader may observe a write before the follower does.
-- The follower may lag while disconnected; pending writes are retried in order after reconnection.
-- This is asynchronous single-leader replication. It is not quorum replication, consensus, or a linearizable multi-replica database.
-- The project assumes one active writer for a partition. There is no leader election or split-brain protection.
+- In Raft mode, SET/DELETE success means a majority committed the entry and the leader applied it locally. It does not mean every follower has already applied it.
+- In Raft mode, GET reads local state. Follower reads can lag; there is no linearizable read barrier.
+- In asynchronous outbox mode, successful writes mean the leader's outbox and local WAL were fsynced. They do not wait for follower acknowledgement.
+- The two replication modes must not share a data directory.
+- The gateway does not discover Raft leaders. Do not route Raft writes through a static hash owner unless that owner is the current leader.
 
 ## Snapshot and WAL protocol
 
