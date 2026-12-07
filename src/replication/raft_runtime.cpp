@@ -419,6 +419,10 @@ void RaftClusterRuntime::campaign(){
         activate_leadership(term);
         std::lock_guard replication_lock(replication_mutex_);
         apply_committed();
+    } else if (node_.role()==RaftRole::Follower) {
+        // A valid leader contact may arrive while this node is sending votes.
+        // Restart the deadline after the campaign returns.
+        election_timer_.reset();
     }
 }
 std::set<std::string> RaftClusterRuntime::replicate_round(){

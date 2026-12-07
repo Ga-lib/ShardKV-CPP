@@ -113,7 +113,7 @@ struct TestRaftRuntimeNode {
           node(id, peer_ids, metadata, log, append, configurations),
           progress(id, peer_ids, log, commit),
           runtime(std::move(id), std::move(peers), port, node, log, progress, machine, snapshots,
-                  std::chrono::milliseconds(750), std::chrono::milliseconds(1500),
+                  std::chrono::milliseconds(1000), std::chrono::milliseconds(2000),
                   std::chrono::milliseconds(25), snapshot_threshold, &transfers, &configurations) {}
 };
 }
