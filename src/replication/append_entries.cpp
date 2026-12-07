@@ -75,7 +75,7 @@ AppendEntriesResponse AppendEntriesHandler::handle(const AppendEntriesRequest& r
 
     const auto matched=request.prev_log_index+request.entries.size();
     const auto next_commit = std::max(commit_index_, std::min(request.leader_commit, log_.last_index()));
-    if (durable_commit_index_ && next_commit > commit_index_)
+    if (durable_commit_index_ && next_commit > durable_commit_index_->value())
         durable_commit_index_->persist(next_commit);
     commit_index_ = next_commit;
 
@@ -106,8 +106,8 @@ InstallSnapshotResponse AppendEntriesHandler::install_snapshot(const InstallSnap
         if(index<=log_.last_index()&&log_.term_at(index)==term)log_.compact_prefix(index,term);
         else log_.install_snapshot_boundary(index,term);
     }
-    if(index>commit_index_)durable_commit_index_->persist(index);
-    commit_index_=index;
+    if(index>durable_commit_index_->value())durable_commit_index_->persist(index);
+    commit_index_=std::max(commit_index_,index);
     return {state.current_term,true,index};
 }
 

@@ -626,6 +626,7 @@ int main() {
                     " follower_base="+std::to_string(initial_follower->log.base_index())+
                     " follower_last="+std::to_string(initial_follower->log.last_index())+
                     " follower_commit="+std::to_string(initial_follower->runtime.commit_index())+
+                    " handler_commit="+std::to_string(initial_follower->append.commit_index())+
                     " follower_applied="+std::to_string(initial_follower->runtime.last_applied())+
                     " key_present="+std::to_string(initial_follower->engine.get("snapshot-key").has_value()));
             }
