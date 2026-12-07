@@ -37,8 +37,7 @@ DecodedSnapshotState decode_state(const std::vector<std::uint8_t>& bytes) {
         const auto config_size=read_u32(bytes,offset);
         if(config_size>bytes.size()-offset)throw std::runtime_error("invalid snapshot configuration length");
         if(config_size!=0) {
-            std::vector<std::uint8_t> encoded(bytes.begin()+static_cast<std::ptrdiff_t>(offset),
-                                              bytes.begin()+static_cast<std::ptrdiff_t>(offset+config_size));
+            const std::string_view encoded(reinterpret_cast<const char*>(bytes.data()+offset),config_size);
             auto configuration=RaftConfigurationLogEntry::decode(encoded);
             if(!configuration)throw std::runtime_error("invalid configuration in Raft snapshot");
             decoded.configuration=std::move(*configuration);
@@ -133,7 +132,7 @@ RaftSnapshot RaftStateMachine::create_snapshot(const RaftLog& log,RaftSnapshotSt
     }
     constexpr std::array<std::uint8_t,5> magic{'S','K','S','M','1'};
     snapshot.state.insert(snapshot.state.end(),magic.begin(),magic.end());
-    std::vector<std::uint8_t> encoded_configuration;
+    std::string encoded_configuration;
     if(configurations_)
         encoded_configuration=RaftConfigurationLogEntry::encode(configurations_->configuration());
     append_u32(snapshot.state,static_cast<std::uint32_t>(encoded_configuration.size()));
