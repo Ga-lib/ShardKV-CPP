@@ -159,10 +159,11 @@ void RaftClusterRuntime::apply_committed_configuration(
 
 void RaftClusterRuntime::register_peer_endpoints(std::vector<RaftPeerConfig> peers) {
     std::lock_guard replication_lock(replication_mutex_);
+    std::unordered_set<std::string> ids;
     for (const auto& peer : peers) {
         if (peer.id.empty() || peer.id == node_id_ || peer.endpoint.host.empty() ||
-            peer.endpoint.port == 0)
-            throw std::invalid_argument("invalid prospective Raft peer endpoint");
+            peer.endpoint.port == 0 || !ids.insert(peer.id).second)
+            throw std::invalid_argument("invalid or duplicate prospective Raft peer endpoint");
     }
     for (const auto& peer : peers)
         known_endpoints_[peer.id] = peer.endpoint;
@@ -211,8 +212,8 @@ void RaftClusterRuntime::change_configuration(
         }
         (void)propose(RaftConfigurationLogEntry::encode(joint), timeout);
     } else {
-        const std::set<std::string> requested(new_members.begin(), new_members.end());
-        if (requested != current.new_members())
+        const RaftConfiguration requested(std::move(new_members));
+        if (requested.old_members() != current.new_members())
             throw std::logic_error("a different joint configuration is already committed");
         joint = current;
     }
