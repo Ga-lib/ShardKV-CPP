@@ -5,6 +5,7 @@
 #include "shardkv/storage/engine.hpp"
 
 #include <cstdint>
+#include <string_view>
 
 namespace shardkv::replication {
 
@@ -17,6 +18,7 @@ public:
         : engine_(engine), applied_index_(applied_index) {}
 
     // Returns the number of entries newly applied. Repeated calls are safe.
+    static void validate_command(std::string_view command);
     std::uint64_t apply_committed(const RaftLog& log, std::uint64_t commit_index);
     [[nodiscard]] std::uint64_t last_applied() const { return applied_index_.value(); }
 

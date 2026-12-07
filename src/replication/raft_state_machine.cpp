@@ -5,26 +5,36 @@
 
 namespace shardkv::replication {
 
-void RaftStateMachine::apply_command(const std::string& command) {
+void RaftStateMachine::validate_command(std::string_view command) {
     constexpr std::string_view set_prefix = "SET ";
     constexpr std::string_view delete_prefix = "DELETE ";
-
     if (command.starts_with(set_prefix)) {
         const auto separator = command.find(' ', set_prefix.size());
-        if (separator == std::string::npos || separator == set_prefix.size())
-            throw std::invalid_argument("SET command must contain a key and value");
-        engine_.put(command.substr(set_prefix.size(), separator - set_prefix.size()),
-                    command.substr(separator + 1));
+        if (separator == std::string_view::npos || separator == set_prefix.size() ||
+            separator + 1 == command.size())
+            throw std::invalid_argument("SET command must contain a key and non-empty value");
         return;
     }
     if (command.starts_with(delete_prefix)) {
         const auto key = command.substr(delete_prefix.size());
-        if (key.empty() || key.find(' ') != std::string::npos)
+        if (key.empty() || key.find(' ') != std::string_view::npos)
             throw std::invalid_argument("DELETE command must contain exactly one key");
-        (void)engine_.erase(key);
         return;
     }
     throw std::invalid_argument("unsupported Raft state-machine command");
+}
+void RaftStateMachine::apply_command(const std::string& command) {
+    validate_command(command);
+    constexpr std::string_view set_prefix = "SET ";
+    constexpr std::string_view delete_prefix = "DELETE ";
+    if (command.starts_with(set_prefix)) {
+        const auto separator = command.find(' ', set_prefix.size());
+        engine_.put(command.substr(set_prefix.size(), separator - set_prefix.size()),
+                    command.substr(separator + 1));
+        return;
+    }
+    const auto key = command.substr(delete_prefix.size());
+    (void)engine_.erase(key);
 }
 
 std::uint64_t RaftStateMachine::apply_committed(const RaftLog& log,

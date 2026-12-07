@@ -45,6 +45,7 @@ void RaftClusterRuntime::stop()noexcept{
 std::uint64_t RaftClusterRuntime::propose(std::string command,std::chrono::milliseconds timeout){
     if(command.empty()||command.size()>1024U*1024U||timeout<=std::chrono::milliseconds::zero())
         throw std::invalid_argument("invalid Raft proposal or timeout");
+    RaftStateMachine::validate_command(command);
     std::lock_guard proposal_lock(proposal_mutex_);
     { std::lock_guard lock(mutex_); if(!started_||stopping_) throw std::runtime_error("Raft runtime is not running"); }
     if(!is_leader())throw std::runtime_error("this Raft node is not the leader");

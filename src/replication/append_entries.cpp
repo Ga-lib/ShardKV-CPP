@@ -32,9 +32,11 @@ AppendEntriesResponse AppendEntriesHandler::handle(const AppendEntriesRequest& r
         throw std::invalid_argument("Raft leader ID must contain 1 to 1024 bytes");
     if(request.entries.size()>1024)
         throw std::length_error("AppendEntries batch exceeds 1024 entries");
-    for(const auto& entry:request.entries)
+    for(const auto& entry:request.entries) {
         if(entry.term==0||entry.term>request.term||entry.command.size()>1024U*1024U)
             throw std::invalid_argument("invalid AppendEntries entry");
+        if(state_machine_) RaftStateMachine::validate_command(entry.command);
+    }
 
     auto state=metadata_.state();
     if(request.term<state.current_term)return {state.current_term,false,log_.last_index()};

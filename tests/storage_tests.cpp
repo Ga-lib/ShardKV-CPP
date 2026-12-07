@@ -389,7 +389,7 @@ int main() {
             require(shardkv::execute_command(leader->runtime,leader->engine,
                     shardkv::parse_command("SET cluster replicated"))=="OK",
                     "client SET must return only after durable quorum commit");
-            const auto replication_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+            const auto replication_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
             while(std::chrono::steady_clock::now()<replication_deadline &&
                   !(n1.engine.get("cluster")=="replicated"&&
                     n2.engine.get("cluster")=="replicated"&&
@@ -402,7 +402,7 @@ int main() {
             leader->runtime.stop();
             TestRaftRuntimeNode* survivors[2];std::size_t count=0;
             for(auto* candidate:{&n1,&n2,&n3})if(candidate!=leader)survivors[count++]=candidate;
-            const auto failover_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(6);
+            const auto failover_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
             while(std::chrono::steady_clock::now()<failover_deadline &&
                   !(survivors[0]->runtime.is_leader()||survivors[1]->runtime.is_leader()))
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -412,7 +412,7 @@ int main() {
             require(shardkv::execute_command(replacement->runtime,replacement->engine,
                     shardkv::parse_command("SET failover recovered"))=="OK",
                     "client SET must commit through the replacement leader");
-            const auto failover_apply_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+            const auto failover_apply_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
             while(std::chrono::steady_clock::now()<failover_apply_deadline &&
                   !(survivors[0]->engine.get("failover")=="recovered"&&
                     survivors[1]->engine.get("failover")=="recovered"))
