@@ -276,6 +276,75 @@ void test_joint_configuration_leader_failover_and_resume(const std::filesystem::
     }
 }
 
+void test_live_non_voter_bootstrap_and_voter_addition(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto p1=unused_port(),p2=unused_port(),p3=unused_port(),p4=unused_port();
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    const auto d1=root/"membership-add-n1",d2=root/"membership-add-n2";
+    const auto d3=root/"membership-add-n3",d4=root/"membership-add-n4";
+    {
+        RaftConfigurationStore bootstrap(d4/"configuration.bin");
+        bootstrap.persist(RaftConfiguration({"n1","n2","n3"}));
+    }
+    TestRaftRuntimeNode n1(d1,"n1",{"n2","n3"},
+        {{"n2",endpoint(p2)},{"n3",endpoint(p3)},{"n4",endpoint(p4)}},p1);
+    TestRaftRuntimeNode n2(d2,"n2",{"n1","n3"},
+        {{"n1",endpoint(p1)},{"n3",endpoint(p3)},{"n4",endpoint(p4)}},p2);
+    TestRaftRuntimeNode n3(d3,"n3",{"n1","n2"},
+        {{"n1",endpoint(p1)},{"n2",endpoint(p2)},{"n4",endpoint(p4)}},p3);
+    TestRaftRuntimeNode n4(d4,"n4",{"n1","n2","n3"},
+        {{"n1",endpoint(p1)},{"n2",endpoint(p2)},{"n3",endpoint(p3)}},p4);
+    require(!n4.node.is_voter(),
+            "a bootstrapped prospective node must not campaign before membership commits");
+    n1.runtime.start(); n2.runtime.start(); n3.runtime.start(); n4.runtime.start();
+    const auto election_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    while(std::chrono::steady_clock::now()<election_deadline &&
+          static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+          static_cast<int>(n3.runtime.is_leader())!=1)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+            static_cast<int>(n3.runtime.is_leader())==1,
+            "original voters must elect a leader while the prospective node remains a non-voter");
+    TestRaftRuntimeNode* leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
+    require(shardkv::execute_command(leader->runtime,leader->engine,
+            shardkv::parse_command("SET before-join durable"))=="OK",
+            "leader must commit data before adding the prospective voter");
+    const auto leader_id=leader==&n1?std::string("n1"):(leader==&n2?std::string("n2"):std::string("n3"));
+    std::vector<RaftPeerConfig> endpoints;
+    for(const auto& peer:std::vector<RaftPeerConfig>{
+            {"n1",endpoint(p1)},{"n2",endpoint(p2)},{"n3",endpoint(p3)},{"n4",endpoint(p4)}})
+        if(peer.id!=leader_id) endpoints.push_back(peer);
+    leader->runtime.change_configuration(
+        {"n1","n2","n3","n4"},std::move(endpoints),std::chrono::seconds(12));
+    const auto convergence_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    const std::set<std::string> expected{"n1","n2","n3","n4"};
+    while(std::chrono::steady_clock::now()<convergence_deadline) {
+        if(n1.configurations.configuration().phase()==RaftConfiguration::Phase::Stable&&
+           n2.configurations.configuration().phase()==RaftConfiguration::Phase::Stable&&
+           n3.configurations.configuration().phase()==RaftConfiguration::Phase::Stable&&
+           n4.configurations.configuration().phase()==RaftConfiguration::Phase::Stable&&
+           n4.engine.get("before-join")=="durable") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    for(auto* node:{&n1,&n2,&n3,&n4}) {
+        const auto config=node->configurations.configuration();
+        require(config.phase()==RaftConfiguration::Phase::Stable&&config.members()==expected,
+                "all four nodes must converge on the finalized voter configuration");
+    }
+    require(n4.engine.get("before-join")=="durable",
+            "new voter must catch up pre-existing committed data before test completion");
+    require(shardkv::execute_command(leader->runtime,leader->engine,
+            shardkv::parse_command("SET after-join replicated"))=="OK",
+            "newly added voter must participate in subsequent quorum writes");
+    const auto apply_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(6);
+    while(std::chrono::steady_clock::now()<apply_deadline&&
+          n4.engine.get("after-join")!="replicated")
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(n4.engine.get("after-join")=="replicated",
+            "new voter must apply writes committed after promotion");
+    n1.runtime.stop(); n2.runtime.stop(); n3.runtime.stop(); n4.runtime.stop();
+}
+
 void test_raft_joint_configuration() {
     using shardkv::replication::RaftConfiguration;
     RaftConfiguration config({"a", "b", "c"});
@@ -694,6 +763,7 @@ int main() {
         test_raft_joint_configuration();
         test_live_joint_membership_replacement_and_restart(root);
         test_joint_configuration_leader_failover_and_resume(root);
+        test_live_non_voter_bootstrap_and_voter_addition(root);
         test_raft_joint_election_quorum(root);
         test_non_voter_bootstrap_does_not_vote(root);
         test_raft_configuration_durability(root/"raft-config-test");
