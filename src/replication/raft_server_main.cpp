@@ -78,7 +78,7 @@ int main(int argc,char**argv){
         shardkv::replication::RaftCommitIndexStore applied(directory/"last-applied.bin");
         shardkv::replication::RaftSnapshotStore snapshots(directory/"raft-snapshot.bin");
         shardkv::replication::RaftConfigurationStore configurations(directory/"raft-configuration.bin");
-        if (std::filesystem::exists(directory/"raft-configuration.bin")) {
+        if (configurations.initialized()) {
             const auto active_members = configurations.configuration().members();
             peer_ids.clear();
             for (const auto& member : active_members) {
@@ -89,6 +89,10 @@ int main(int argc,char**argv){
                     throw std::invalid_argument("startup endpoint registry is missing configured voter: " + member);
                 peer_ids.push_back(member);
             }
+        } else {
+            std::vector<std::string> initial_members{node_id};
+            initial_members.insert(initial_members.end(),peer_ids.begin(),peer_ids.end());
+            configurations.persist(shardkv::replication::RaftConfiguration(std::move(initial_members)));
         }
         shardkv::replication::RaftSnapshotTransferStore transfers(directory/"raft-snapshot.bin");
         if (const auto snapshot = snapshots.load()) {
