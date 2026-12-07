@@ -505,6 +505,8 @@ int main() {
 
         ::kill(replica_pid,SIGTERM);
         int status=0; (void)::waitpid(replica_pid,&status,0); replica_pid=-1;
+        require(WIFEXITED(status) && WEXITSTATUS(status)==0,
+                "replica server should exit cleanly after SIGTERM");
         {
             shardkv::Engine follower(root/"tcp-node"/"data");
             require(follower.get("over-tcp")=="network-value","TCP replicated value must persist on disk");
@@ -549,7 +551,9 @@ int main() {
                     "background worker should reconnect and deliver queued writes after follower recovery");
         }
         ::kill(managed_replica_pid,SIGTERM);
-        { int status=0; (void)::waitpid(managed_replica_pid,&status,0); }
+        { int status=0; (void)::waitpid(managed_replica_pid,&status,0);
+          require(WIFEXITED(status) && WEXITSTATUS(status)==0,
+                  "managed replica should exit cleanly after SIGTERM"); }
         managed_replica_pid=-1;
         {
             shardkv::Engine follower(managed_follower_dir/"data");
@@ -615,6 +619,8 @@ int main() {
         for(const auto child:gateway_children) {
             ::kill(child,SIGTERM);
             int child_status=0;(void)::waitpid(child,&child_status,0);
+            require(WIFEXITED(child_status) && WEXITSTATUS(child_status)==0,
+                    "gateway and storage servers should exit cleanly after SIGTERM");
         }
         gateway_children.clear();
 
