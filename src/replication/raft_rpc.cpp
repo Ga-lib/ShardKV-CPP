@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <stdexcept>
@@ -67,8 +68,21 @@ int connect_endpoint(const RaftEndpoint&e){
  struct Guard{addrinfo*p;~Guard(){if(p)freeaddrinfo(p);}}guard{list};
  for(auto*a=list;a;a=a->ai_next){
   int fd=::socket(a->ai_family,a->ai_socktype,a->ai_protocol);if(fd<0)continue;
-  timeval tv{2,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
-  if(::connect(fd,a->ai_addr,a->ai_addrlen)==0)return fd;
+  const int original_flags=::fcntl(fd,F_GETFL,0);
+  if(original_flags<0||::fcntl(fd,F_SETFL,original_flags|O_NONBLOCK)<0){::close(fd);continue;}
+  int connected=::connect(fd,a->ai_addr,a->ai_addrlen)==0;
+  if(!connected&&errno==EINPROGRESS){
+   pollfd ready{fd,POLLOUT,0};
+   const int wait=::poll(&ready,1,750);
+   if(wait>0&&(ready.revents&POLLOUT)){
+    int socket_error=0;socklen_t error_size=sizeof(socket_error);
+    if(::getsockopt(fd,SOL_SOCKET,SO_ERROR,&socket_error,&error_size)==0&&socket_error==0)connected=true;
+   }
+  }
+  if(connected&&::fcntl(fd,F_SETFL,original_flags)==0){
+   timeval tv{1,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+   return fd;
+  }
   ::close(fd);
  }
  throw std::runtime_error("Raft RPC peer unavailable");
