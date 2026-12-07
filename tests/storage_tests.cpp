@@ -240,6 +240,11 @@ void test_runtime_activates_committed_configuration(const std::filesystem::path&
         {{"b",endpoint(b_port)},{"c",endpoint(c_port)}},unused_port());
     RaftConfiguration joint({"a","b","c"});
     joint.begin_joint({"a","c","d"});
+    bool direct_configuration_proposal_rejected=false;
+    try { (void)node.runtime.propose(RaftConfigurationLogEntry::encode(joint)); }
+    catch(const std::invalid_argument&) { direct_configuration_proposal_rejected=true; }
+    require(direct_configuration_proposal_rejected,
+            "ordinary proposals must not bypass the joint-consensus membership workflow");
     node.log.replace_suffix(1,{{1,RaftConfigurationLogEntry::encode(joint)}});
     require(node.machine.apply_committed(node.log,1)==1,
             "committed joint configuration must apply to durable configuration store");
