@@ -28,8 +28,8 @@
 ## Not guaranteed
 
 - Membership is fixed at startup. There is no dynamic membership change protocol or joint-consensus transition.
-- Raft snapshots can restore the state machine and Raft logs can durably compact a prefix while retaining its global index and term. InstallSnapshot RPC and automatic leader-side snapshot scheduling are not yet implemented. Do not compact a live cluster while any follower may need the removed prefix.
-- Election, RPC, heartbeat, replication, and quorum commit are implemented in the experimental `shardkv-raft-node` runtime. Tests cover three-node election, quorum writes, and a replacement leader after stopping the original leader. They do not constitute a formal Raft proof or exhaustive partition/packet-loss testing.
+- Raft snapshots restore the state machine; log compaction preserves global indexes and the boundary term. A checksummed InstallSnapshot RPC transfers snapshots to lagging followers. Leaders automatically snapshot and compact after the configured retained-entry threshold (default 4,096). A follower installs state before moving its log boundary, and startup repairs the log boundary if a crash interrupts installation.
+- The TCP Raft runtime elects a leader, commits writes on a majority, transfers snapshots to a lagging follower, resumes AppendEntries after installation, and elects a replacement after leader failure. Tests cover three-node snapshot catch-up and automatic leader snapshots. They do not constitute a formal Raft proof or exhaustive partition/packet-loss testing.
 - Client requests sent to followers are rejected; there is no automatic leader redirect or discovery protocol. Leader GET requests first require a committed current-term no-op and then a fresh quorum confirmation before reading. The read fails closed without a majority.
 - The older `shardkv-server` plus `LeaderOutbox` mode remains asynchronous single-writer replication. It does not provide Raft quorum semantics.
 - Raft RPC uses bounded, checksummed TCP frames but has no TLS, peer authentication, client authentication, or authorization. Do not expose it to untrusted networks.
