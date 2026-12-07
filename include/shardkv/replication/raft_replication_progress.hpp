@@ -19,6 +19,9 @@ public:
     RaftReplicationProgress(std::string self_id, std::vector<std::string> peers,
                             RaftLog& log, RaftCommitIndexStore& commit_index);
     void become_leader(std::uint64_t term);
+    // Track a non-voting replication target. Targets never contribute to quorum.
+    void add_replication_target(const std::string& peer);
+    void remove_replication_target(const std::string& peer);
     void record_success(const std::string& peer, std::uint64_t match_index);
     void record_failure(const std::string& peer, std::uint64_t next_index);
     [[nodiscard]] std::uint64_t next_index(const std::string& peer) const;

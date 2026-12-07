@@ -30,6 +30,21 @@ void RaftReplicationProgress::become_leader(std::uint64_t term) {
     for(auto& [peer,index]:next_) { (void)peer; index=next; }
     for(auto& [peer,index]:match_) index=(peer==self_id_?log_.last_index():0);
 }
+void RaftReplicationProgress::add_replication_target(const std::string& peer) {
+    std::lock_guard lock(mutex_);
+    if (peer.empty() || peer == self_id_ || match_.contains(peer))
+        throw std::invalid_argument("invalid or duplicate Raft replication target");
+    match_.emplace(peer, 0);
+    next_.emplace(peer, log_.last_index() + 1);
+}
+void RaftReplicationProgress::remove_replication_target(const std::string& peer) {
+    std::lock_guard lock(mutex_);
+    if (configuration_->contains(peer))
+        throw std::invalid_argument("cannot remove an active voter replication target");
+    if (match_.erase(peer) == 0)
+        throw std::invalid_argument("unknown Raft replication target");
+    next_.erase(peer);
+}
 void RaftReplicationProgress::record_success(const std::string& peer,std::uint64_t matched) {
     std::lock_guard lock(mutex_);
     auto it=match_.find(peer);
@@ -86,6 +101,13 @@ void RaftReplicationProgress::set_configuration(const RaftConfiguration& configu
         throw std::invalid_argument("a removed voter cannot retain a leader replication progress tracker");
     std::unordered_map<std::string,std::uint64_t> next_match;
     std::unordered_map<std::string,std::uint64_t> next_next;
+    // Preserve registered learners while dropping peers removed from the voter set.
+    for (const auto& [peer, matched] : match_) {
+        if (peer != self_id_ && !configuration_->contains(peer) && !members.contains(peer)) {
+            next_match.emplace(peer, matched);
+            next_next.emplace(peer, next_.at(peer));
+        }
+    }
     for(const auto& member:members) {
         const auto old_match=match_.find(member);
         const auto matched=old_match==match_.end()?0:old_match->second;

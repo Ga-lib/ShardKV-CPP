@@ -57,6 +57,11 @@ public:
     [[nodiscard]] std::size_t peer_count() const;
     // Register addresses for prospective voters before their configuration commits.
     void register_peer_endpoints(std::vector<RaftPeerConfig> peers);
+    // Replicate to a non-voting learner without adding it to election or commit quorums.
+    void register_learner(RaftPeerConfig learner);
+    [[nodiscard]] std::uint64_t learner_match_index(const std::string& learner_id) const;
+    void promote_learner(const std::string& learner_id,
+                         std::chrono::milliseconds timeout = std::chrono::seconds(10));
     // Commit a joint configuration, then its stable successor. New voter endpoints
     // must be registered on every node before invoking this operation.
     void change_configuration(std::vector<std::string> new_members,
@@ -87,6 +92,7 @@ private:
 
     std::string node_id_;
     std::vector<RaftPeerConfig> peers_;
+    std::vector<RaftPeerConfig> learners_;
     std::unordered_map<std::string,RaftEndpoint> known_endpoints_;
     RaftNode& node_;
     RaftLog& log_;

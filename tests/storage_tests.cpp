@@ -310,12 +310,23 @@ void test_live_non_voter_bootstrap_and_voter_addition(const std::filesystem::pat
             shardkv::parse_command("SET before-join durable"))=="OK",
             "leader must commit data before adding the prospective voter");
     const auto leader_id=leader==&n1?std::string("n1"):(leader==&n2?std::string("n2"):std::string("n3"));
-    std::vector<RaftPeerConfig> endpoints;
-    for(const auto& peer:std::vector<RaftPeerConfig>{
-            {"n1",endpoint(p1)},{"n2",endpoint(p2)},{"n3",endpoint(p3)},{"n4",endpoint(p4)}})
-        if(peer.id!=leader_id) endpoints.push_back(peer);
-    leader->runtime.change_configuration(
-        {"n1","n2","n3","n4"},std::move(endpoints),std::chrono::seconds(12));
+    leader->runtime.register_learner({"n4", endpoint(p4)});
+    require(!leader->progress.has_quorum({"n4"}),
+            "a learner acknowledgement must never satisfy the voter quorum");
+    bool early_promotion_rejected = false;
+    try { leader->runtime.promote_learner("n4", std::chrono::seconds(2)); }
+    catch (const std::logic_error&) { early_promotion_rejected = true; }
+    require(early_promotion_rejected,
+            "a learner behind the committed log must not be promoted");
+    const auto catchup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (std::chrono::steady_clock::now() < catchup_deadline &&
+           leader->runtime.learner_match_index("n4") < leader->runtime.commit_index())
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(leader->runtime.learner_match_index("n4") >= leader->runtime.commit_index(),
+            "learner must replicate all committed entries before promotion");
+    require(n4.engine.get("before-join") == "durable",
+            "learner must apply replicated committed data before promotion");
+    leader->runtime.promote_learner("n4", std::chrono::seconds(12));
     const auto convergence_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
     const std::set<std::string> expected{"n1","n2","n3","n4"};
     while(std::chrono::steady_clock::now()<convergence_deadline) {

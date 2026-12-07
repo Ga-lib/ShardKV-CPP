@@ -192,6 +192,67 @@ void RaftClusterRuntime::register_peer_endpoints(std::vector<RaftPeerConfig> pee
     synchronize_committed_configuration();
     wake_.notify_all();
 }
+void RaftClusterRuntime::register_learner(RaftPeerConfig learner) {
+    if (learner.id.empty() || learner.id == node_id_ || learner.endpoint.host.empty() ||
+        learner.endpoint.port == 0)
+        throw std::invalid_argument("invalid Raft learner endpoint");
+    std::lock_guard replication_lock(replication_mutex_);
+    if (node_.is_configured_peer(learner.id))
+        throw std::invalid_argument("an active voter cannot be registered as a learner");
+    {
+        std::lock_guard peers_lock(peers_mutex_);
+        if (std::any_of(learners_.begin(), learners_.end(), [&](const auto& item) {
+                return item.id == learner.id;
+            }))
+            throw std::invalid_argument("Raft learner is already registered");
+    }
+    progress_.add_replication_target(learner.id);
+    known_endpoints_[learner.id] = learner.endpoint;
+    {
+        std::lock_guard peers_lock(peers_mutex_);
+        learners_.push_back(std::move(learner));
+    }
+    wake_.notify_all();
+}
+
+std::uint64_t RaftClusterRuntime::learner_match_index(const std::string& learner_id) const {
+    {
+        std::lock_guard peers_lock(peers_mutex_);
+        if (std::none_of(learners_.begin(), learners_.end(), [&](const auto& item) {
+                return item.id == learner_id;
+            }))
+            throw std::invalid_argument("unknown or already promoted Raft learner");
+    }
+    return progress_.match_index(learner_id);
+}
+
+void RaftClusterRuntime::promote_learner(const std::string& learner_id,
+                                          std::chrono::milliseconds timeout) {
+    if (!is_leader())
+        throw std::runtime_error("only the current Raft leader can promote a learner");
+    if (timeout <= std::chrono::milliseconds::zero())
+        throw std::invalid_argument("learner promotion timeout must be positive");
+    if (learner_match_index(learner_id) < progress_.commit_index())
+        throw std::logic_error("learner is not caught up to the leader commit index");
+    if (!configurations_)
+        throw std::logic_error("learner promotion requires durable membership");
+    auto configuration = configurations_->configuration();
+    if (configuration.phase() != RaftConfiguration::Phase::Stable)
+        throw std::logic_error("cannot promote a learner during another joint configuration");
+    auto members = configuration.members();
+    if (!members.insert(learner_id).second)
+        throw std::logic_error("learner is already a voter");
+    std::vector<RaftPeerConfig> endpoints;
+    {
+        std::lock_guard replication_lock(replication_mutex_);
+        endpoints.reserve(known_endpoints_.size());
+        for (const auto& [id, endpoint] : known_endpoints_)
+            if (id != node_id_) endpoints.push_back({id, endpoint});
+    }
+    change_configuration(std::vector<std::string>(members.begin(), members.end()),
+                         std::move(endpoints), timeout);
+}
+
 void RaftClusterRuntime::synchronize_committed_configuration() {
     if (!configurations_) return;
     const auto configuration = configurations_->configuration();
@@ -209,6 +270,8 @@ void RaftClusterRuntime::synchronize_committed_configuration() {
     {
         std::lock_guard peers_lock(peers_mutex_);
         peers_ = std::move(active);
+        learners_.erase(std::remove_if(learners_.begin(), learners_.end(),
+            [&](const auto& learner) { return members.contains(learner.id); }), learners_.end());
     }
 }
 
@@ -431,7 +494,11 @@ std::set<std::string> RaftClusterRuntime::replicate_round(){
     std::set<std::string> acknowledgements{node_id_};
     const auto term=node_.current_term();
     std::vector<RaftPeerConfig> peers;
-    {std::lock_guard peers_lock(peers_mutex_);peers=peers_;}
+    {
+        std::lock_guard peers_lock(peers_mutex_);
+        peers = peers_;
+        peers.insert(peers.end(), learners_.begin(), learners_.end());
+    }
     // Contact the best-caught-up peers first. A slow or unavailable endpoint
     // must not delay heartbeats to the voters currently keeping quorum alive.
     std::stable_sort(peers.begin(),peers.end(),[&](const auto& left,const auto& right) {
