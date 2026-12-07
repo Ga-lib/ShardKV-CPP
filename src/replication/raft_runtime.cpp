@@ -23,6 +23,11 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
            p.endpoint.host.empty()||p.endpoint.port==0)
             throw std::invalid_argument("invalid or duplicate Raft peer configuration");
     }
+    if(ids.size()!=node_.peer_count())
+        throw std::invalid_argument("runtime peers do not match RaftNode membership");
+    for(const auto& peer:ids)
+        if(!node_.is_configured_peer(peer))
+            throw std::invalid_argument("runtime peer is absent from RaftNode membership");
 }
 RaftClusterRuntime::~RaftClusterRuntime(){stop();}
 void RaftClusterRuntime::start(){
@@ -63,6 +68,7 @@ std::uint64_t RaftClusterRuntime::propose(std::string command,std::chrono::milli
     throw std::runtime_error("Raft leadership lost before proposal committed");
 }
 bool RaftClusterRuntime::is_leader()const{return node_.role()==RaftRole::Leader;}
+RaftRole RaftClusterRuntime::role()const{return node_.role();}
 std::uint64_t RaftClusterRuntime::current_term()const{return node_.current_term();}
 std::uint64_t RaftClusterRuntime::commit_index()const{return progress_.commit_index();}
 std::uint64_t RaftClusterRuntime::last_applied()const{return state_machine_.last_applied();}

@@ -95,7 +95,10 @@ std::string execute_command(replication::RaftClusterRuntime& runtime, Engine& en
         return "OK";
     case Command::Type::Flush: engine.flush(); return "OK";
     case Command::Type::Info:
-        return std::string("INFO role=") + (runtime.is_leader() ? "leader" : "follower") +
+        const auto role = runtime.role();
+        const auto role_name = role == replication::RaftRole::Leader ? "leader" :
+                               role == replication::RaftRole::Candidate ? "candidate" : "follower";
+        return std::string("INFO role=") + role_name +
                " term=" + std::to_string(runtime.current_term()) +
                " commit_index=" + std::to_string(runtime.commit_index()) +
                " last_applied=" + std::to_string(runtime.last_applied());
