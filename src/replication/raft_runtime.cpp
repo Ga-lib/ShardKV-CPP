@@ -223,7 +223,11 @@ void RaftClusterRuntime::change_configuration(
                 if (!known_endpoints_.contains(id))
                     throw std::invalid_argument("missing endpoint for voter in joint configuration: " + id);
         }
-        (void)propose_impl(RaftConfigurationLogEntry::encode(joint), timeout, true);
+        try {
+            (void)propose_impl(RaftConfigurationLogEntry::encode(joint), timeout, true);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string("joint configuration phase failed: ") + error.what());
+        }
     } else {
         const RaftConfiguration requested(std::move(new_members));
         if (requested.old_members() != current.new_members())
