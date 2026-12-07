@@ -77,6 +77,7 @@ int main(int argc,char**argv){
         shardkv::replication::RaftCommitIndexStore commit(directory/"commit-index.bin");
         shardkv::replication::RaftCommitIndexStore applied(directory/"last-applied.bin");
         shardkv::replication::RaftSnapshotStore snapshots(directory/"raft-snapshot.bin");
+        const auto startup_snapshot = snapshots.load();
         shardkv::replication::RaftConfigurationStore configurations(directory/"raft-configuration.bin");
         if (configurations.initialized()) {
             const auto active_members = configurations.configuration().members();
@@ -90,17 +91,20 @@ int main(int argc,char**argv){
                 peer_ids.push_back(member);
             }
         } else {
+            if (startup_snapshot && applied.value() > startup_snapshot->last_included_index)
+                throw std::runtime_error("Raft configuration store is missing behind the applied index; refusing unsafe membership recovery");
             std::vector<std::string> initial_members{node_id};
             initial_members.insert(initial_members.end(),peer_ids.begin(),peer_ids.end());
             configurations.persist(shardkv::replication::RaftConfiguration(std::move(initial_members)));
         }
         shardkv::replication::RaftSnapshotTransferStore transfers(directory/"raft-snapshot.bin");
-        if (const auto snapshot = snapshots.load()) {
-            const auto index=snapshot->last_included_index;
-            if(index==log.base_index()&&snapshot->last_included_term!=log.base_term())
+        if (startup_snapshot) {
+            const auto& snapshot = *startup_snapshot;
+            const auto index=snapshot.last_included_index;
+            if(index==log.base_index()&&snapshot.last_included_term!=log.base_term())
                 throw std::runtime_error("Raft snapshot conflicts with recovered log boundary");
             if(index>log.base_index()){
-                if(index<=log.last_index()&&log.term_at(index)==snapshot->last_included_term)log.compact_prefix(index,snapshot->last_included_term);
+                if(index<=log.last_index()&&log.term_at(index)==snapshot.last_included_term)log.compact_prefix(index,snapshot->last_included_term);
                 else log.install_snapshot_boundary(index,snapshot->last_included_term);
             }
             if(index>commit.value())commit.persist(index);
