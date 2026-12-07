@@ -604,6 +604,34 @@ int main() {
                     n2.engine.get("cluster")=="replicated"&&
                     n3.engine.get("cluster")=="replicated",
                     "committed Raft write must eventually apply on all three nodes");
+
+            // Take one follower offline, compact the leader's committed prefix,
+            // then verify InstallSnapshot followed by AppendEntries catch-up.
+            initial_follower->runtime.stop();
+            require(shardkv::execute_command(leader->runtime,leader->engine,
+                    shardkv::parse_command("SET snapshot-key snapshot-value"))=="OK",
+                    "leader must continue committing while one follower is offline");
+            const auto snapshot=leader->machine.create_snapshot(leader->log,leader->snapshots);
+            require(snapshot.last_included_index>0&&snapshot.last_included_index==leader->runtime.last_applied(),
+                    "leader snapshot must cover its complete applied prefix");
+            leader->log.compact_prefix(snapshot.last_included_index,snapshot.last_included_term);
+            initial_follower->runtime.start();
+            const auto snapshot_catchup_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+            while(std::chrono::steady_clock::now()<snapshot_catchup_deadline &&
+                  initial_follower->engine.get("snapshot-key")!="snapshot-value")
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            require(initial_follower->engine.get("snapshot-key")=="snapshot-value"&&
+                    initial_follower->log.base_index()==snapshot.last_included_index,
+                    "lagging follower must install the leader snapshot and compact its old log");
+            require(shardkv::execute_command(leader->runtime,leader->engine,
+                    shardkv::parse_command("SET after-snapshot replicated"))=="OK",
+                    "leader must append new entries after snapshot transfer");
+            const auto suffix_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+            while(std::chrono::steady_clock::now()<suffix_deadline &&
+                  initial_follower->engine.get("after-snapshot")!="replicated")
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            require(initial_follower->engine.get("after-snapshot")=="replicated",
+                    "lagging follower must resume AppendEntries after snapshot installation");
             leader->runtime.stop();
             TestRaftRuntimeNode* survivors[2];std::size_t count=0;
             for(auto* candidate:{&n1,&n2,&n3})if(candidate!=leader)survivors[count++]=candidate;
