@@ -477,7 +477,7 @@ int main() {
             const auto ahead_ack = root / "outbox-ack-ahead.ack";
             std::filesystem::copy_file(valid_ack_source, ahead_ack,
                                        std::filesystem::copy_options::overwrite_existing);
-            std::array<std::uint8_t, 8> sequence_bytes{0,0,0,0,0,0,0,3};
+            std::array<std::uint8_t, 8> sequence_bytes{0,0,0,0,0,0,0,4};
             std::uint32_t crc = 0xffffffffU;
             for (const auto byte : sequence_bytes) {
                 crc ^= byte;
