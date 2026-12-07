@@ -87,6 +87,18 @@ void RaftLog::compact_prefix(std::uint64_t index,std::uint64_t term){
  (void)encode(index,term,remaining);
  publish(index,term,remaining);base_index_=index;base_term_=term;entries_=std::move(remaining);
 }
+void RaftLog::install_snapshot_boundary(std::uint64_t index,std::uint64_t term){
+ std::lock_guard lock(mutex_);
+ if((index==0)!=(term==0))throw std::invalid_argument("invalid Raft snapshot boundary");
+ if(index<base_index_)throw std::invalid_argument("Raft snapshot boundary cannot move backwards");
+ if(index==base_index_){
+  if(term!=base_term_)throw std::invalid_argument("Raft snapshot conflicts with existing compacted boundary");
+  return;
+ }
+ (void)encode(index,term,{});
+ publish(index,term,{});
+ base_index_=index;base_term_=term;entries_.clear();
+}
 void RaftLog::publish(std::uint64_t base_index,std::uint64_t base_term,const std::vector<RaftLogEntry>&entries){
  const auto bytes=encode(base_index,base_term,entries);
  const auto temp=path_.string()+".tmp."+std::to_string(::getpid());

@@ -34,6 +34,8 @@ public:
 
     // Durably discard a prefix already represented by a persisted state snapshot.
     void compact_prefix(std::uint64_t last_included_index, std::uint64_t last_included_term);
+    void install_snapshot_boundary(std::uint64_t last_included_index,
+                                   std::uint64_t last_included_term);
 
     // Replaces the suffix beginning at first_index. first_index is one-based.
     void replace_suffix(std::uint64_t first_index,

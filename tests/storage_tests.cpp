@@ -209,6 +209,27 @@ int main() {
                 require(recovered.last_index()==4&&recovered.term_at(4)==3,
                         "suffix replacement must remain correctly indexed after compaction");
             }
+            const auto install_path=root/"raft-compact-install"/"raft.log";
+            {
+                RaftLog log(install_path);
+                log.replace_suffix(1,{{1,"SET old value"},{2,"SET stale value"}});
+                log.install_snapshot_boundary(8,4);
+                require(log.base_index()==8&&log.base_term()==4&&log.last_index()==8&&log.entries().empty(),
+                        "installing a non-matching snapshot must discard the old suffix at a global boundary");
+                require(log.term_at(8)==4&&log.term_at(7)==std::numeric_limits<std::uint64_t>::max(),
+                        "installed snapshot boundary must define the retained log's global index range");
+                bool rollback_rejected=false;
+                try{log.install_snapshot_boundary(7,3);}catch(const std::invalid_argument&){rollback_rejected=true;}
+                require(rollback_rejected,"snapshot boundary installation must reject rollback");
+            }
+            {
+                RaftLog recovered(install_path);
+                require(recovered.base_index()==8&&recovered.base_term()==4&&recovered.last_index()==8,
+                        "installed snapshot boundary must survive log restart");
+                recovered.replace_suffix(9,{{5,"SET after snapshot value"}});
+                require(recovered.last_index()==9&&recovered.term_at(9)==5,
+                        "new entries must append after the installed snapshot's global boundary");
+            }
         }
 
         {
