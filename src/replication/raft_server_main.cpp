@@ -105,7 +105,7 @@ int main(int argc,char**argv){
                 throw std::runtime_error("Raft snapshot conflicts with recovered log boundary");
             if(index>log.base_index()){
                 if(index<=log.last_index()&&log.term_at(index)==snapshot.last_included_term)log.compact_prefix(index,snapshot.last_included_term);
-                else log.install_snapshot_boundary(index,snapshot->last_included_term);
+                else log.install_snapshot_boundary(index,snapshot.last_included_term);
             }
             if(index>commit.value())commit.persist(index);
         }
