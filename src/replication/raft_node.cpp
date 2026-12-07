@@ -41,6 +41,8 @@ RaftNode::RaftNode(std::string node_id, std::vector<std::string> peers,
 
 std::uint64_t RaftNode::begin_election() {
     std::lock_guard lock(mutex_);
+    if (!configuration_->contains(node_id_))
+        throw std::logic_error("a non-voter cannot start a Raft election");
     const auto current = metadata_.state().current_term;
     if (current == std::numeric_limits<std::uint64_t>::max())
         throw std::overflow_error("Raft term counter exhausted");
