@@ -3,6 +3,7 @@
 #include "shardkv/replication/raft_metadata.hpp"
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace shardkv::replication {
@@ -32,6 +33,7 @@ public:
 
 private:
     RaftMetadataStore& metadata_;
+    std::mutex mutex_;
 };
 
 } // namespace shardkv::replication

@@ -8,6 +8,7 @@ RequestVoteResponse RequestVoteHandler::handle(
     const RequestVoteRequest& request,
     std::uint64_t local_last_log_index,
     std::uint64_t local_last_log_term) {
+    std::lock_guard lock(mutex_);
     if (request.candidate_id.empty() || request.candidate_id.size() > 1024)
         throw std::invalid_argument("Raft candidate ID must contain 1 to 1024 bytes");
 
