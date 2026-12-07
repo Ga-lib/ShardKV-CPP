@@ -10,6 +10,7 @@
 #include "shardkv/replication/raft_snapshot_transfer.hpp"
 #include "shardkv/replication/append_entries.hpp"
 #include <arpa/inet.h>
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -77,6 +78,18 @@ int main(int argc,char**argv){
         shardkv::replication::RaftCommitIndexStore applied(directory/"last-applied.bin");
         shardkv::replication::RaftSnapshotStore snapshots(directory/"raft-snapshot.bin");
         shardkv::replication::RaftConfigurationStore configurations(directory/"raft-configuration.bin");
+        if (std::filesystem::exists(directory/"raft-configuration.bin")) {
+            const auto active_members = configurations.configuration().members();
+            peer_ids.clear();
+            for (const auto& member : active_members) {
+                if (member == node_id) continue;
+                const auto found = std::find_if(peers.begin(), peers.end(),
+                    [&](const auto& peer) { return peer.id == member; });
+                if (found == peers.end())
+                    throw std::invalid_argument("startup endpoint registry is missing configured voter: " + member);
+                peer_ids.push_back(member);
+            }
+        }
         shardkv::replication::RaftSnapshotTransferStore transfers(directory/"raft-snapshot.bin");
         if (const auto snapshot = snapshots.load()) {
             const auto index=snapshot->last_included_index;

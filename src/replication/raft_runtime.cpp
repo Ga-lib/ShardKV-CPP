@@ -39,11 +39,12 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
             throw std::invalid_argument("invalid or duplicate Raft peer configuration");
         known_endpoints_.emplace(p.id,p.endpoint);
     }
-    if(ids.size()!=node_.peer_count())
-        throw std::invalid_argument("runtime peers do not match RaftNode membership");
-    for(const auto& peer:ids)
-        if(!node_.is_configured_peer(peer))
-            throw std::invalid_argument("runtime peer is absent from RaftNode membership");
+    std::vector<RaftPeerConfig> active_peers;
+    for (const auto& peer : peers_)
+        if (node_.is_configured_peer(peer.id)) active_peers.push_back(peer);
+    if (active_peers.size() != node_.peer_count())
+        throw std::invalid_argument("runtime endpoint registry is missing a configured Raft voter");
+    peers_ = std::move(active_peers);
 }
 RaftClusterRuntime::~RaftClusterRuntime(){stop();}
 void RaftClusterRuntime::start(){
