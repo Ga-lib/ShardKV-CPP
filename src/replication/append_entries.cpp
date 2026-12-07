@@ -1,4 +1,5 @@
 #include "shardkv/replication/append_entries.hpp"
+#include "shardkv/replication/raft_configuration_entry.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -35,7 +36,12 @@ AppendEntriesResponse AppendEntriesHandler::handle(const AppendEntriesRequest& r
     for(const auto& entry:request.entries) {
         if(entry.term==0||entry.term>request.term||entry.command.size()>1024U*1024U)
             throw std::invalid_argument("invalid AppendEntries entry");
-        if(state_machine_) RaftStateMachine::validate_command(entry.command);
+        if (RaftConfigurationLogEntry::is_entry(entry.command)) {
+            if (!RaftConfigurationLogEntry::decode(entry.command))
+                throw std::invalid_argument("invalid Raft configuration entry in AppendEntries");
+        } else if (state_machine_) {
+            RaftStateMachine::validate_command(entry.command);
+        }
     }
 
     auto state=metadata_.state();
