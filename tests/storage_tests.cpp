@@ -195,7 +195,7 @@ int main() {
                 catch (const std::invalid_argument&) { rollback_rejected = true; }
                 require(rollback_rejected, "Raft snapshot store must reject index rollback");
                 bool same_index_rejected = false;
-                try { store.persist({12, 4, {'d', 'ifferent'}}); }
+                try { store.persist({12, 4, {'x'}}); }
                 catch (const std::invalid_argument&) { same_index_rejected = true; }
                 require(same_index_rejected, "Raft snapshot store must reject conflicting same-index data");
                 store.persist({18, 6, {'n', 'e', 'w'}});
