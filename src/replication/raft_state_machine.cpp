@@ -21,9 +21,28 @@ void append_field(std::vector<std::uint8_t>& out,const std::string& value) {
     append_u32(out,static_cast<std::uint32_t>(value.size()));
     out.insert(out.end(),value.begin(),value.end());
 }
-std::vector<std::pair<std::string,std::string>> decode_state(const std::vector<std::uint8_t>& bytes) {
+struct DecodedSnapshotState {
+    std::vector<std::pair<std::string,std::string>> values;
+    std::optional<RaftConfiguration> configuration;
+};
+DecodedSnapshotState decode_state(const std::vector<std::uint8_t>& bytes) {
     if(bytes.size()>kMaxSnapshotState)throw std::length_error("Raft snapshot state exceeds 256 MiB");
-    std::size_t offset=0; std::vector<std::pair<std::string,std::string>> values;
+    constexpr std::array<std::uint8_t,5> magic{'S','K','S','M','1'};
+    std::size_t offset=0;
+    DecodedSnapshotState decoded;
+    if(bytes.size()>=magic.size()&&std::equal(magic.begin(),magic.end(),bytes.begin())) {
+        offset=magic.size();
+        const auto config_size=read_u32(bytes,offset);
+        if(config_size>bytes.size()-offset)throw std::runtime_error("invalid snapshot configuration length");
+        if(config_size!=0) {
+            std::vector<std::uint8_t> encoded(bytes.begin()+static_cast<std::ptrdiff_t>(offset),
+                                              bytes.begin()+static_cast<std::ptrdiff_t>(offset+config_size));
+            auto configuration=RaftConfigurationLogEntry::decode(encoded);
+            if(!configuration)throw std::runtime_error("invalid configuration in Raft snapshot");
+            decoded.configuration=std::move(*configuration);
+        }
+        offset+=config_size;
+    }
     while(offset<bytes.size()) {
         const auto key_size=read_u32(bytes,offset);
         if(key_size>kMaxSnapshotField||key_size>bytes.size()-offset)throw std::runtime_error("invalid Raft snapshot key length");
@@ -31,9 +50,9 @@ std::vector<std::pair<std::string,std::string>> decode_state(const std::vector<s
         const auto value_size=read_u32(bytes,offset);
         if(value_size>kMaxSnapshotField||value_size>bytes.size()-offset)throw std::runtime_error("invalid Raft snapshot value length");
         std::string value(reinterpret_cast<const char*>(bytes.data()+offset),value_size); offset+=value_size;
-        values.emplace_back(std::move(key),std::move(value));
+        decoded.values.emplace_back(std::move(key),std::move(value));
     }
-    return values;
+    return decoded;
 }
 }
 RaftStateMachine::RaftStateMachine(Engine& engine,RaftCommitIndexStore& applied_index,RaftConfigurationStore& configurations)
@@ -105,10 +124,20 @@ RaftSnapshot RaftStateMachine::create_snapshot(const RaftLog& log,RaftSnapshotSt
     if(index!=0&&(term==0||term==std::numeric_limits<std::uint64_t>::max()))
         throw std::runtime_error("cannot determine term for the applied snapshot boundary");
     RaftSnapshot snapshot; snapshot.last_included_index=index; snapshot.last_included_term=term;
+    std::vector<std::uint8_t> values;
     for(const auto& [key,value]:engine_.scan()) {
-        append_field(snapshot.state,key); append_field(snapshot.state,value);
-        if(snapshot.state.size()>kMaxSnapshotState)throw std::length_error("Raft snapshot state exceeds 256 MiB");
+        append_field(values,key); append_field(values,value);
+        if(values.size()>kMaxSnapshotState)throw std::length_error("Raft snapshot state exceeds 256 MiB");
     }
+    constexpr std::array<std::uint8_t,5> magic{'S','K','S','M','1'};
+    snapshot.state.insert(snapshot.state.end(),magic.begin(),magic.end());
+    std::vector<std::uint8_t> encoded_configuration;
+    if(configurations_)
+        encoded_configuration=RaftConfigurationLogEntry::encode(configurations_->configuration());
+    append_u32(snapshot.state,static_cast<std::uint32_t>(encoded_configuration.size()));
+    snapshot.state.insert(snapshot.state.end(),encoded_configuration.begin(),encoded_configuration.end());
+    snapshot.state.insert(snapshot.state.end(),values.begin(),values.end());
+    if(snapshot.state.size()>kMaxSnapshotState)throw std::length_error("Raft snapshot state exceeds 256 MiB");
     snapshots.persist(snapshot); return snapshot;
 }
 void RaftStateMachine::restore_snapshot(const RaftSnapshot& snapshot,RaftSnapshotStore& snapshots) {
@@ -117,9 +146,12 @@ void RaftStateMachine::restore_snapshot(const RaftSnapshot& snapshot,RaftSnapsho
         throw std::invalid_argument("invalid Raft snapshot boundary");
     if(snapshot.last_included_index<applied_index_.value())
         throw std::invalid_argument("Raft snapshot would roll back the applied state");
-    const auto values=decode_state(snapshot.state);
+    auto decoded=decode_state(snapshot.state);
+    if(decoded.configuration&&!configurations_)
+        throw std::runtime_error("Raft snapshot contains membership but no configuration store is configured");
     snapshots.persist(snapshot);
-    engine_.replace_all(values);
+    if(decoded.configuration)configurations_->persist(*decoded.configuration);
+    engine_.replace_all(decoded.values);
     applied_index_.persist(snapshot.last_included_index);
 }
 } // namespace shardkv::replication
