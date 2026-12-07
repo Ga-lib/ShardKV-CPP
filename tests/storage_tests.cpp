@@ -253,6 +253,26 @@ void test_raft_joint_election_quorum(const std::filesystem::path& root) {
             "removed voters must not receive votes after final configuration");
 }
 
+void test_follower_activates_configuration_on_append_entries(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto dir=root/"follower-config-activation";
+    shardkv::Engine engine(dir/"engine");
+    RaftMetadataStore metadata(dir/"metadata.bin");
+    RaftLog log(dir/"raft.log");
+    RaftCommitIndexStore commit(dir/"commit.bin"),applied(dir/"applied.bin");
+    RaftConfigurationStore configurations(dir/"configuration.bin");
+    configurations.persist(RaftConfiguration({"a","b","c"}));
+    RaftStateMachine machine(engine,applied,configurations);
+    AppendEntriesHandler append(metadata,log,commit,machine);
+    RaftNode node("a",{"b","c"},metadata,log,append,configurations);
+    RaftConfiguration joint({"a","b","c"});
+    joint.begin_joint({"a","c","d"});
+    const auto response=node.handle_append_entries(
+        {1,"b",0,0,{{1,RaftConfigurationLogEntry::encode(joint)}},1});
+    require(response.success&&node.is_configured_peer("d")&&node.is_configured_peer("b")&&
+            node.is_voter()&&configurations.configuration().phase()==RaftConfiguration::Phase::Joint,
+            "follower must activate newly committed joint membership before acknowledging AppendEntries");
+}
 void test_runtime_activates_committed_configuration(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
@@ -508,7 +528,7 @@ int main() {
         test_committed_raft_configuration_log_entry(root/"raft-config-entry-test");
         test_replay_committed_configuration_after_restart(root);
         test_snapshot_restores_voter_configuration(root/"raft-snapshot-config-test");
-        test_runtime_activates_committed_configuration(root/"raft-runtime-config-test");
+        test_follower_activates_configuration_on_append_entries(root);\n        test_runtime_activates_committed_configuration(root/"raft-runtime-config-test");
 
         test_joint_consensus_commit_quorum(root/"raft-joint-quorum-test");
         test_resumable_snapshot_staging(root/"raft-transfer-test");
