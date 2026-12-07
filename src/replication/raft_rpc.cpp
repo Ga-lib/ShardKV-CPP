@@ -1,0 +1,140 @@
+#include "shardkv/replication/raft_rpc.hpp"
+#include "shardkv/network/server_runtime.hpp"
+#include <arpa/inet.h>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <netdb.h>
+#include <poll.h>
+#include <stdexcept>
+#include <string_view>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+#include <utility>
+
+namespace shardkv::replication {
+namespace {
+constexpr std::uint32_t kMaxRpcFrame=16U*1024U*1024U;
+constexpr std::uint32_t kMaxString=1024U*1024U;
+void put32(std::vector<std::uint8_t>& b,std::uint32_t v){for(int s=24;s>=0;s-=8)b.push_back(static_cast<std::uint8_t>(v>>s));}
+void put64(std::vector<std::uint8_t>& b,std::uint64_t v){for(int s=56;s>=0;s-=8)b.push_back(static_cast<std::uint8_t>(v>>s));}
+std::uint32_t get32(const std::uint8_t*p){return(std::uint32_t(p[0])<<24U)|(std::uint32_t(p[1])<<16U)|(std::uint32_t(p[2])<<8U)|p[3];}
+std::uint64_t get64(const std::uint8_t*p){std::uint64_t v=0;for(int i=0;i<8;++i)v=(v<<8U)|p[i];return v;}
+std::uint32_t crc32(const std::uint8_t*p,std::size_t n){std::uint32_t c=0xffffffffU;for(std::size_t i=0;i<n;++i){c^=p[i];for(int j=0;j<8;++j)c=(c>>1U)^(0xedb88320U&(0U-(c&1U)));}return ~c;}
+void put_string(std::vector<std::uint8_t>&b,const std::string&s){if(s.size()>kMaxString)throw std::length_error("Raft RPC string too large");put32(b,static_cast<std::uint32_t>(s.size()));b.insert(b.end(),s.begin(),s.end());}
+struct Reader{
+ const std::vector<std::uint8_t>&b;std::size_t p{0};
+ void need(std::size_t n){if(n>b.size()-p)throw std::runtime_error("truncated Raft RPC payload");}
+ std::uint8_t byte(){need(1);return b[p++];}
+ std::uint32_t u32(){need(4);auto v=get32(b.data()+p);p+=4;return v;}
+ std::uint64_t u64(){need(8);auto v=get64(b.data()+p);p+=8;return v;}
+ std::string str(){auto n=u32();if(n>kMaxString)throw std::runtime_error("Raft RPC string exceeds limit");need(n);std::string s(reinterpret_cast<const char*>(b.data()+p),n);p+=n;return s;}
+ void finish(){if(p!=b.size())throw std::runtime_error("trailing bytes in Raft RPC payload");}
+};
+bool read_all(int fd,void*data,std::size_t n){auto*p=static_cast<char*>(data);std::size_t d=0;while(d<n){auto r=::recv(fd,p+d,n-d,0);if(r<=0)return false;d+=static_cast<std::size_t>(r);}return true;}
+bool write_all(int fd,const void*data,std::size_t n){auto*p=static_cast<const char*>(data);std::size_t d=0;while(d<n){auto r=::send(fd,p+d,n-d,MSG_NOSIGNAL);if(r<=0)return false;d+=static_cast<std::size_t>(r);}return true;}
+std::vector<std::uint8_t> envelope(const char magic[4],const std::vector<std::uint8_t>&body){
+ if(body.empty()||body.size()>kMaxRpcFrame)throw std::length_error("Raft RPC frame size outside bounds");
+ std::vector<std::uint8_t> f(magic,magic+4);put32(f,static_cast<std::uint32_t>(body.size()));
+ f.insert(f.end(),body.begin(),body.end());put32(f,crc32(body.data(),body.size()));return f;
+}
+bool recv_frame(int fd,const char magic[4],std::vector<std::uint8_t>&body){
+ std::array<std::uint8_t,8>h{};if(!read_all(fd,h.data(),h.size()))return false;
+ if(std::memcmp(h.data(),magic,4)!=0)return false;
+ const auto n=get32(h.data()+4);if(n==0||n>kMaxRpcFrame)return false;
+ std::vector<std::uint8_t> all(n+4);if(!read_all(fd,all.data(),all.size()))return false;
+ if(crc32(all.data(),n)!=get32(all.data()+n))return false;
+ body.assign(all.begin(),all.begin()+n);return true;
+}
+std::vector<std::uint8_t> encode_vote(const RequestVoteRequest&r){std::vector<std::uint8_t>b{1};put64(b,r.term);put_string(b,r.candidate_id);put64(b,r.last_log_index);put64(b,r.last_log_term);return b;}
+std::vector<std::uint8_t> encode_append(const AppendEntriesRequest&r){
+ if(r.entries.size()>1024)throw std::length_error("AppendEntries batch exceeds 1024 entries");
+ std::vector<std::uint8_t>b{2};put64(b,r.term);put_string(b,r.leader_id);put64(b,r.prev_log_index);put64(b,r.prev_log_term);put64(b,r.leader_commit);put32(b,static_cast<std::uint32_t>(r.entries.size()));
+ for(const auto&e:r.entries){put64(b,e.term);put_string(b,e.command);}return b;
+}
+std::vector<std::uint8_t> encode_vote_response(const RequestVoteResponse&r){std::vector<std::uint8_t>b{0x81};put64(b,r.term);b.push_back(r.vote_granted?1:0);return b;}
+std::vector<std::uint8_t> encode_append_response(const AppendEntriesResponse&r){std::vector<std::uint8_t>b{0x82};put64(b,r.term);b.push_back(r.success?1:0);put64(b,r.match_index);return b;}
+int connect_endpoint(const RaftEndpoint&e){
+ if(e.host.empty()||e.port==0)throw std::invalid_argument("Raft RPC endpoint is required");
+ addrinfo hints{};hints.ai_family=AF_UNSPEC;hints.ai_socktype=SOCK_STREAM;addrinfo*list=nullptr;
+ auto service=std::to_string(e.port);const int rc=::getaddrinfo(e.host.c_str(),service.c_str(),&hints,&list);
+ if(rc)throw std::runtime_error(std::string("Raft RPC DNS failure: ")+gai_strerror(rc));
+ struct Guard{addrinfo*p;~Guard(){if(p)freeaddrinfo(p);}}guard{list};
+ for(auto*a=list;a;a=a->ai_next){
+  int fd=::socket(a->ai_family,a->ai_socktype,a->ai_protocol);if(fd<0)continue;
+  timeval tv{2,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+  if(::connect(fd,a->ai_addr,a->ai_addrlen)==0)return fd;::close(fd);
+ }
+ throw std::runtime_error("Raft RPC peer unavailable");
+}
+std::vector<std::uint8_t> call(const RaftEndpoint&e,const std::vector<std::uint8_t>&body){
+ int fd=connect_endpoint(e);auto frame=envelope("SKR1",body);
+ const bool sent=write_all(fd,frame.data(),frame.size());std::vector<std::uint8_t>response;
+ const bool got=sent&&recv_frame(fd,"SKS1",response);::close(fd);
+ if(!got)throw std::runtime_error("invalid or missing Raft RPC response");
+ return response;
+}
+void serve_one(int fd,RaftNode&node){
+ timeval tv{3,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+ std::vector<std::uint8_t>body;
+ if(!recv_frame(fd,"SKR1",body))return;
+ std::vector<std::uint8_t>response;
+ try{
+  Reader r{body};const auto type=r.byte();
+  if(type==1){RequestVoteRequest q;q.term=r.u64();q.candidate_id=r.str();q.last_log_index=r.u64();q.last_log_term=r.u64();r.finish();response=encode_vote_response(node.handle_request_vote(q));}
+  else if(type==2){AppendEntriesRequest q;q.term=r.u64();q.leader_id=r.str();q.prev_log_index=r.u64();q.prev_log_term=r.u64();q.leader_commit=r.u64();const auto n=r.u32();if(n>1024)throw std::length_error("AppendEntries batch exceeds limit");q.entries.reserve(n);for(std::uint32_t i=0;i<n;++i)q.entries.push_back({r.u64(),r.str()});r.finish();response=encode_append_response(node.handle_append_entries(q));}
+  else throw std::runtime_error("unknown Raft RPC method");
+ }catch(const std::exception&e){response={0xff};put_string(response,e.what());}
+ auto frame=envelope("SKS1",response);(void)write_all(fd,frame.data(),frame.size());
+}
+}
+RequestVoteResponse send_request_vote(const RaftEndpoint&e,const RequestVoteRequest&q){
+ auto b=call(e,encode_vote(q));Reader r{b};if(r.byte()!=0x81)throw std::runtime_error("unexpected Raft vote response");RequestVoteResponse x{x.term=r.u64(),false};const auto v=r.byte();if(v>1)throw std::runtime_error("invalid vote response boolean");x.vote_granted=v!=0;r.finish();return x;
+}
+AppendEntriesResponse send_append_entries(const RaftEndpoint&e,const AppendEntriesRequest&q){
+ auto b=call(e,encode_append(q));Reader r{b};if(r.byte()!=0x82)throw std::runtime_error("unexpected Raft append response");AppendEntriesResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid append response boolean");x.success=v!=0;x.match_index=r.u64();r.finish();return x;
+}
+struct RaftRpcServer::Impl{
+ std::uint16_t requested_port;std::uint16_t bound_port{0};RaftNode&node;std::size_t worker_count,queue_limit;
+ std::atomic<bool>stopping{false};int listener{-1};std::thread accept_thread;
+ std::unique_ptr<shardkv::network::TcpWorkerPool>pool;
+ Impl(std::uint16_t p,RaftNode&n,std::size_t w,std::size_t q):requested_port(p),node(n),worker_count(w),queue_limit(q){}
+};
+RaftRpcServer::RaftRpcServer(std::uint16_t p,RaftNode&n,std::size_t w,std::size_t q):impl_(std::make_unique<Impl>(p,n,w,q)){
+ if(!w||!q)throw std::invalid_argument("Raft RPC worker and queue limits must be positive");
+}
+RaftRpcServer::~RaftRpcServer(){stop();}
+void RaftRpcServer::start(){
+ auto&i=*impl_;if(i.listener>=0)throw std::logic_error("Raft RPC server already started");
+ i.listener=::socket(AF_INET,SOCK_STREAM,0);if(i.listener<0)throw std::runtime_error("Raft RPC socket creation failed");
+ int reuse=1;(void)::setsockopt(i.listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
+ sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_ANY);a.sin_port=htons(i.requested_port);
+ if(::bind(i.listener,reinterpret_cast<sockaddr*>(&a),sizeof(a))<0||::listen(i.listener,128)<0){auto e=errno;::close(i.listener);i.listener=-1;throw std::runtime_error(std::string("Raft RPC bind/listen failed: ")+std::strerror(e));}
+ socklen_t n=sizeof(a);if(::getsockname(i.listener,reinterpret_cast<sockaddr*>(&a),&n)<0){auto e=errno;::close(i.listener);i.listener=-1;throw std::runtime_error(std::string("Raft RPC getsockname failed: ")+std::strerror(e));}
+ i.bound_port=ntohs(a.sin_port);
+ i.pool=std::make_unique<shardkv::network::TcpWorkerPool>(i.worker_count,i.queue_limit,[&i](int fd){serve_one(fd,i.node);});
+ i.stopping=false;
+ i.accept_thread=std::thread([&i]{
+  while(!i.stopping){
+   pollfd p{i.listener,POLLIN,0};const int rc=::poll(&p,1,200);
+   if(rc<0){if(errno==EINTR)continue;break;}if(rc==0)continue;
+   if(!(p.revents&POLLIN)){if(p.revents&(POLLERR|POLLHUP|POLLNVAL))break;continue;}
+   int fd=::accept(i.listener,nullptr,nullptr);if(fd<0){if(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK)continue;break;}
+   if(!i.pool->submit(fd))::close(fd);
+  }
+ });
+}
+void RaftRpcServer::stop()noexcept{
+ if(!impl_||impl_->listener<0)return;auto&i=*impl_;i.stopping=true;
+ (void)::shutdown(i.listener,SHUT_RDWR);::close(i.listener);i.listener=-1;
+ if(i.accept_thread.joinable())i.accept_thread.join();
+ if(i.pool){i.pool->stop();i.pool.reset();}
+ i.bound_port=0;
+}
+std::uint16_t RaftRpcServer::port()const noexcept{return impl_?impl_->bound_port:0;}
+} // namespace shardkv::replication
