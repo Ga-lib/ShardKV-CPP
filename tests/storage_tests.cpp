@@ -119,6 +119,53 @@ struct TestRaftRuntimeNode {
 }
 
 
+void test_raft_unavailable_follower_catchup(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto p1=unused_port(),p2=unused_port(),p3=unused_port(),unreachable=unused_port();
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    TestRaftRuntimeNode n1(root/"fault-n1","n1",{"n2","n3"},
+        {{"n2",endpoint(p2)},{"n3",endpoint(p3)}},p1);
+    TestRaftRuntimeNode n2(root/"fault-n2","n2",{"n1","n3"},
+        {{"n1",endpoint(p1)},{"n3",endpoint(p3)}},p2);
+    TestRaftRuntimeNode n3(root/"fault-n3","n3",{"n1","n2"},
+        {{"n1",endpoint(p1)},{"n2",endpoint(p2)}},p3);
+    n1.runtime.start(); n2.runtime.start(); n3.runtime.start();
+    const auto election_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    while(std::chrono::steady_clock::now()<election_deadline &&
+          static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+          static_cast<int>(n3.runtime.is_leader())!=1)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+            static_cast<int>(n3.runtime.is_leader())==1,
+            "fault-injection cluster must elect exactly one leader");
+    TestRaftRuntimeNode* leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
+    TestRaftRuntimeNode* isolated=leader==&n1?&n2:&n1;
+    const auto isolated_id=isolated==&n1?std::string("n1"):"n2";
+    const auto isolated_port=isolated==&n1?p1:p2;
+    require(shardkv::execute_command(leader->runtime,leader->engine,
+            shardkv::parse_command("SET before-partition baseline"))=="OK",
+            "cluster must commit baseline before isolating one follower");
+    leader->runtime.register_peer_endpoints({{isolated_id,endpoint(unreachable)}});
+    require(shardkv::execute_command(leader->runtime,leader->engine,
+            shardkv::parse_command("SET during-partition first"))=="OK",
+            "remaining majority must commit while one follower is unreachable");
+    require(shardkv::execute_command(leader->runtime,leader->engine,
+            shardkv::parse_command("SET during-partition second"))=="OK",
+            "remaining majority must continue committing while one follower is unreachable");
+    require(leader->runtime.is_leader(),
+            "leader must retain leadership with the other voter maintaining quorum");
+    leader->runtime.register_peer_endpoints({{isolated_id,endpoint(isolated_port)}});
+    const auto catchup_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    while(std::chrono::steady_clock::now()<catchup_deadline &&
+          isolated->engine.get("during-partition")!="second")
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(isolated->engine.get("during-partition")=="second",
+            "reconnected follower must catch up the committed suffix");
+    require(isolated->engine.get("before-partition")=="baseline",
+            "reconnected follower must retain the pre-partition committed state");
+    n1.runtime.stop(); n2.runtime.stop(); n3.runtime.stop();
+}
+
 void test_live_joint_membership_replacement_and_restart(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto p1=unused_port(),p2=unused_port(),p3=unused_port();
@@ -772,6 +819,7 @@ int main() {
     std::vector<pid_t> gateway_children;
     try {
         test_raft_joint_configuration();
+        test_raft_unavailable_follower_catchup(root/"raft-unavailable-follower");
         test_live_joint_membership_replacement_and_restart(root);
         test_joint_configuration_leader_failover_and_resume(root);
         test_live_non_voter_bootstrap_and_voter_addition(root);
