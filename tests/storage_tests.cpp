@@ -225,8 +225,8 @@ void test_raft_joint_election_quorum(const std::filesystem::path& root) {
             "joint election must succeed after both old and new voter majorities respond");
     RaftConfiguration finalized({"b","c","d","e"});
     node.set_configuration(finalized);
-    require(node.role()==RaftRole::Follower,
-            "a leader removed by the finalized configuration must step down");
+    require(node.role()==RaftRole::Follower && !node.is_voter(),
+            "a leader removed by the finalized configuration must step down and lose voter status");
     bool removed_candidate_rejected=false;
     try { (void)node.handle_request_vote({term+1,"a",0,0}); }
     catch(const std::invalid_argument&) { removed_candidate_rejected=true; }
