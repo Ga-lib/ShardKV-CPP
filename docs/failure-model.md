@@ -24,23 +24,28 @@
 
 ## Not guaranteed
 
-- Raft RequestVote and AppendEntries currently exist as in-process handlers only. They are not transported between nodes or integrated with the production write path.
-- Commit index is currently in-memory in the AppendEntries handler; durable commit-index recovery and applying committed log entries to the Engine are not implemented.
-- There is no election timer/campaign loop, quorum-based leader promotion, leader lease, distributed fencing token, or split-brain prevention. The directory lock protects only one local data directory; it is not a distributed leader lock.
-- No automatic failover or promotion of a follower.
-- No online rebalancing or dual-write handoff during membership changes.
-- No distributed transactions, multi-key atomicity, or cross-shard ordering.
-- No TLS, client authentication, authorization, or encryption at rest.
-- No multi-host chaos testing or verified power-loss testing on physical storage.
-- No promise that a follower is current when a client receives a successful write response.
-- No production SLO or benchmark claim.
+- Membership is fixed at startup. There is no dynamic membership change protocol or joint-consensus transition.
+- The Raft log has durable checksummed records and suffix replacement, but no Raft snapshot installation or log compaction. Long-running clusters can accumulate log data.
+- Election, RPC, heartbeat, replication, and quorum commit are implemented in the experimental `shardkv-raft-node` runtime. Tests cover three-node election, quorum writes, and a replacement leader after stopping the original leader. They do not constitute a formal Raft proof or exhaustive partition/packet-loss testing.
+- Client writes sent to followers are rejected; there is no automatic leader redirect or discovery protocol.
+- GET reads local state. Follower reads may lag, and leader reads do not use a ReadIndex/lease barrier, so they are not guaranteed linearizable during partitions or leadership transitions.
+- The older `shardkv-server` plus `LeaderOutbox` mode remains asynchronous single-writer replication. It does not provide Raft quorum semantics.
+- Raft RPC uses bounded, checksummed TCP frames but has no TLS, peer authentication, client authentication, or authorization. Do not expose it to untrusted networks.
+- No distributed transactions, multi-key atomicity, cross-shard ordering, online rebalancing, or dual-write membership handoff.
+- No encryption at rest, production SLO, multi-host chaos test suite, or physical power-loss certification.
+
+## Operating modes
+
+- **Asynchronous mode:** `shardkv-server` with an optional follower endpoint uses the durable outbox. Designate one writer per partition and expect follower lag.
+- **Experimental Raft mode:** run three or more `shardkv-raft-node` processes with identical static membership. SET/DELETE responses wait for a quorum commit. A two-node cluster cannot make progress after losing either node because it cannot form a majority.
+- Do not run asynchronous outbox replication and Raft replication against the same data directory.
 
 ## Safe operating procedure
 
-1. Use one designated writer per partition.
+1. In asynchronous mode, use one designated writer per partition. In Raft mode, keep the configured membership identical on every node.
 2. Keep the gateway and storage nodes on identical ring configuration.
 3. Monitor pending outbox records and follower availability.
 4. Back up node data directories before membership changes.
 5. Stop all storage servers before running shardkv-rebalance.
 6. Validate the new node configuration before restarting the gateway and servers.
-7. Do not promote a follower manually without first fencing the old writer and reconciling sequence state.
+7. In Raft mode, connect writes to the elected leader; follower writes are rejected. Do not manually change membership or reuse a node ID without a coordinated recovery plan.
