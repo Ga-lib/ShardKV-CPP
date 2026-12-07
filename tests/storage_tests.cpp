@@ -215,6 +215,67 @@ void test_live_joint_membership_replacement_and_restart(const std::filesystem::p
     }
 }
 
+void test_joint_configuration_leader_failover_and_resume(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto p1=unused_port(),p2=unused_port(),p3=unused_port();
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    const std::vector<std::filesystem::path> dirs{
+        root/"joint-failover-n1",root/"joint-failover-n2",root/"joint-failover-n3"};
+    RaftConfiguration joint({"n1","n2","n3"});
+    joint.begin_joint({"n2","n3"});
+    const auto encoded=RaftConfigurationLogEntry::encode(joint);
+    // Simulate a crash after the joint entry was committed and applied,
+    // before the previous leader could append the stable successor.
+    for(const auto& dir:dirs) {
+        std::filesystem::create_directories(dir);
+        RaftConfigurationStore configurations(dir/"configuration.bin");
+        configurations.persist(RaftConfiguration({"n1","n2","n3"}));
+        RaftLog log(dir/"raft.log");
+        log.replace_suffix(1,{{1,encoded}});
+        RaftCommitIndexStore commit(dir/"commit.bin");
+        commit.persist(1);
+        RaftCommitIndexStore applied(dir/"applied.bin");
+        shardkv::Engine engine(dir/"engine");
+        RaftStateMachine machine(engine,applied,configurations);
+        require(machine.apply_committed(log,1)==1,
+                "joint configuration must be durable before failover recovery starts");
+    }
+    {
+        // The old leader n1 is unavailable. The two new voters must elect
+        // a leader under dual-majority rules and finish the same transition.
+        TestRaftRuntimeNode n2(dirs[1],"n2",{"n1","n3"},
+            {{"n1",endpoint(p1)},{"n3",endpoint(p3)}},p2);
+        TestRaftRuntimeNode n3(dirs[2],"n3",{"n1","n2"},
+            {{"n1",endpoint(p1)},{"n2",endpoint(p2)}},p3);
+        n2.runtime.start(); n3.runtime.start();
+        const auto election_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+        while(std::chrono::steady_clock::now()<election_deadline &&
+              n2.runtime.is_leader()==n3.runtime.is_leader())
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        require(n2.runtime.is_leader()!=n3.runtime.is_leader(),
+                "remaining joint voters must elect exactly one replacement leader");
+        auto* leader=n2.runtime.is_leader()?&n2:&n3;
+        const auto leader_id=leader==&n2?std::string("n2"):std::string("n3");
+        const auto other_id=leader==&n2?std::string("n3"):std::string("n2");
+        const auto other_port=leader==&n2?p3:p2;
+        leader->runtime.change_configuration(
+            {"n2","n3"},{{other_id,endpoint(other_port)}},std::chrono::seconds(10));
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        const std::set<std::string> expected{"n2","n3"};
+        while(std::chrono::steady_clock::now()<deadline &&
+              (n2.configurations.configuration().phase()!=RaftConfiguration::Phase::Stable||
+               n3.configurations.configuration().phase()!=RaftConfiguration::Phase::Stable))
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        require(n2.configurations.configuration().phase()==RaftConfiguration::Phase::Stable&&
+                n2.configurations.configuration().members()==expected&&
+                n3.configurations.configuration().phase()==RaftConfiguration::Phase::Stable&&
+                n3.configurations.configuration().members()==expected,
+                "replacement leader must finalize and replicate the stable configuration after failover");
+        n2.runtime.stop(); n3.runtime.stop();
+        (void)leader_id;
+    }
+}
+
 void test_raft_joint_configuration() {
     using shardkv::replication::RaftConfiguration;
     RaftConfiguration config({"a", "b", "c"});
@@ -632,6 +693,7 @@ int main() {
     try {
         test_raft_joint_configuration();
         test_live_joint_membership_replacement_and_restart(root);
+        test_joint_configuration_leader_failover_and_resume(root);
         test_raft_joint_election_quorum(root);
         test_non_voter_bootstrap_does_not_vote(root);
         test_raft_configuration_durability(root/"raft-config-test");
