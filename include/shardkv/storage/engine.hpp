@@ -15,6 +15,7 @@ namespace shardkv {
 class Engine {
 public:
     explicit Engine(std::filesystem::path directory);
+    ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
@@ -35,6 +36,7 @@ private:
     std::filesystem::path directory_;
     std::filesystem::path wal_path_;
     std::filesystem::path snapshot_path_;
+    int directory_lock_fd_{-1};
     mutable std::mutex mutex_;
     std::map<std::string, std::string, std::less<>> values_;
     std::uint64_t snapshot_wal_boundary_{0};

@@ -85,6 +85,27 @@ int main() {
     std::vector<pid_t> gateway_children;
     try {
         {
+            const auto exclusive_dir = root / "exclusive-storage";
+            {
+                shardkv::Engine owner(exclusive_dir);
+                bool rejected = false;
+                try {
+                    shardkv::Engine duplicate(exclusive_dir);
+                } catch (const std::runtime_error&) {
+                    rejected = true;
+                }
+                require(rejected,
+                        "opening one storage directory twice must fail instead of allowing concurrent writers");
+                owner.put("lock-owner", "preserved");
+            }
+            {
+                shardkv::Engine reopened(exclusive_dir);
+                require(reopened.get("lock-owner") == "preserved",
+                        "storage directory lock must be released when its owner closes");
+            }
+        }
+
+        {
             shardkv::Engine engine(dir);
             engine.put("alpha", "one");
             engine.put("space", "two words");

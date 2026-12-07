@@ -3,6 +3,7 @@
 ## Covered by tests
 
 - Process restart and WAL replay.
+- Exclusive advisory lock prevents two Engine instances from opening the same data directory concurrently; the lock is released on clean close and automatically by the OS after process exit.
 - Torn trailing WAL records.
 - Snapshot checksum validation and legacy snapshot loading.
 - Crash window where a snapshot is published before the covered WAL is truncated.
@@ -18,7 +19,7 @@
 
 ## Not guaranteed
 
-- No quorum commit, consensus, leader election, fencing token, or split-brain prevention.
+- No quorum commit, consensus, leader election, distributed fencing token, or split-brain prevention. The directory lock protects only one local data directory; it is not a distributed leader lock.
 - No automatic failover or promotion of a follower.
 - No online rebalancing or dual-write handoff during membership changes.
 - No distributed transactions, multi-key atomicity, or cross-shard ordering.

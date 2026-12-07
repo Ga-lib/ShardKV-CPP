@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -119,8 +120,34 @@ Engine::Engine(std::filesystem::path directory)
       wal_path_(directory_/"wal.log"),
       snapshot_path_(directory_/"snapshot.sst") {
     std::filesystem::create_directories(directory_);
-    load_snapshot();
-    recover();
+    const auto lock_path = directory_ / ".shardkv.lock";
+    directory_lock_fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0644);
+    if (directory_lock_fd_ < 0)
+        throw std::system_error(errno, std::generic_category(), "open storage directory lock");
+    if (::flock(directory_lock_fd_, LOCK_EX | LOCK_NB) < 0) {
+        const int saved = errno;
+        ::close(directory_lock_fd_);
+        directory_lock_fd_ = -1;
+        if (saved == EWOULDBLOCK || saved == EAGAIN)
+            throw std::runtime_error("storage directory is already open by another process");
+        throw std::system_error(saved, std::generic_category(), "lock storage directory");
+    }
+    try {
+        load_snapshot();
+        recover();
+    } catch (...) {
+        ::flock(directory_lock_fd_, LOCK_UN);
+        ::close(directory_lock_fd_);
+        directory_lock_fd_ = -1;
+        throw;
+    }
+}
+
+Engine::~Engine() {
+    if (directory_lock_fd_ >= 0) {
+        (void)::flock(directory_lock_fd_, LOCK_UN);
+        (void)::close(directory_lock_fd_);
+    }
 }
 
 void Engine::append_wal(Op op,std::string_view key,std::string_view value) {
