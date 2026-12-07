@@ -221,6 +221,9 @@ void RaftClusterRuntime::change_configuration(
         throw std::invalid_argument("configuration transition timeout must be positive");
     register_peer_endpoints(std::move(endpoints));
     auto current = configurations_->configuration();
+    const RaftConfiguration requested(new_members);
+    if (current.phase()==RaftConfiguration::Phase::Stable &&
+        requested.old_members()==current.members()) return;
     RaftConfiguration joint = current;
     const auto wait_for_configuration = [&](const RaftConfiguration& expected,
                                             std::uint64_t proposal_index,
@@ -271,7 +274,6 @@ void RaftClusterRuntime::change_configuration(
         }
         wait_for_configuration(joint,joint_index,true);
     } else {
-        const RaftConfiguration requested(std::move(new_members));
         if (requested.old_members() != current.new_members())
             throw std::logic_error("a different joint configuration is already committed");
         joint = current;
