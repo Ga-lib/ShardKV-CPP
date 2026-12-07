@@ -180,6 +180,37 @@ int main() {
             }
 
 
+
+        {
+            using namespace shardkv::replication;
+            const auto compact_path=root/"raft-compact"/"raft.log";
+            {
+                RaftLog log(compact_path);
+                log.replace_suffix(1,{{1,"SET a one"},{1,"SET b two"},{2,"SET c three"},{2,"SET d four"}});
+                log.compact_prefix(2,1);
+                require(log.base_index()==2&&log.base_term()==1&&log.last_index()==4,
+                        "Raft compaction must advance the durable base without changing the log end");
+                require(log.term_at(2)==1&&log.term_at(3)==2&&log.entries_from(3).front().command=="SET c three",
+                        "compacted log must retain the boundary term and later entries");
+                bool compacted_prefix_rejected=false;
+                try{(void)log.entries_from(2);}catch(const std::out_of_range&){compacted_prefix_rejected=true;}
+                require(compacted_prefix_rejected,"compacted entries must not be exposed as retained entries");
+                bool wrong_term_rejected=false;
+                try{log.compact_prefix(3,1);}catch(const std::invalid_argument&){wrong_term_rejected=true;}
+                require(wrong_term_rejected,"compaction must reject a mismatched boundary term");
+            }
+            {
+                RaftLog recovered(compact_path);
+                require(recovered.base_index()==2&&recovered.base_term()==1&&recovered.last_index()==4,
+                        "compacted Raft log base and suffix must survive restart");
+                require(recovered.term_at(4)==2&&recovered.entries_from(4).front().command=="SET d four",
+                        "recovered compacted suffix must preserve global Raft indexes");
+                recovered.replace_suffix(4,{{3,"SET d replacement"}});
+                require(recovered.last_index()==4&&recovered.term_at(4)==3,
+                        "suffix replacement must remain correctly indexed after compaction");
+            }
+        }
+
         {
             using namespace shardkv::replication;
             const auto snapshot_root=root/"raft-state-snapshot";

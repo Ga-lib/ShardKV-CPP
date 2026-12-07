@@ -28,7 +28,7 @@
 ## Not guaranteed
 
 - Membership is fixed at startup. There is no dynamic membership change protocol or joint-consensus transition.
-- Raft snapshot storage is currently an independent durable envelope. It is not yet wired into state-machine recovery, InstallSnapshot RPC, or Raft-log compaction. Long-running clusters can still accumulate log data.
+- Raft snapshots can restore the state machine and Raft logs can durably compact a prefix while retaining its global index and term. InstallSnapshot RPC and automatic leader-side snapshot scheduling are not yet implemented. Do not compact a live cluster while any follower may need the removed prefix.
 - Election, RPC, heartbeat, replication, and quorum commit are implemented in the experimental `shardkv-raft-node` runtime. Tests cover three-node election, quorum writes, and a replacement leader after stopping the original leader. They do not constitute a formal Raft proof or exhaustive partition/packet-loss testing.
 - Client requests sent to followers are rejected; there is no automatic leader redirect or discovery protocol. Leader GET requests first require a committed current-term no-op and then a fresh quorum confirmation before reading. The read fails closed without a majority.
 - The older `shardkv-server` plus `LeaderOutbox` mode remains asynchronous single-writer replication. It does not provide Raft quorum semantics.

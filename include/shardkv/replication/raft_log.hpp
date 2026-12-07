@@ -29,6 +29,11 @@ public:
     [[nodiscard]] std::vector<RaftLogEntry> entries_from(std::uint64_t index) const;
     [[nodiscard]] std::vector<RaftLogEntry> entries_from(std::uint64_t index, std::size_t limit) const;
     [[nodiscard]] std::vector<RaftLogEntry> entries() const;
+    [[nodiscard]] std::uint64_t base_index() const;
+    [[nodiscard]] std::uint64_t base_term() const;
+
+    // Durably discard a prefix already represented by a persisted state snapshot.
+    void compact_prefix(std::uint64_t last_included_index, std::uint64_t last_included_term);
 
     // Replaces the suffix beginning at first_index. first_index is one-based.
     void replace_suffix(std::uint64_t first_index,
@@ -36,10 +41,13 @@ public:
 
 private:
     void recover();
-    void publish(const std::vector<RaftLogEntry>& entries);
+    void publish(std::uint64_t base_index, std::uint64_t base_term,
+                 const std::vector<RaftLogEntry>& entries);
 
     std::filesystem::path path_;
     mutable std::mutex mutex_;
+    std::uint64_t base_index_{0};
+    std::uint64_t base_term_{0};
     std::vector<RaftLogEntry> entries_;
 };
 
