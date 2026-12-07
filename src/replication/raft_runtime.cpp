@@ -58,6 +58,7 @@ void RaftClusterRuntime::stop()noexcept{
     }
     wake_.notify_all();
     if(thread_.joinable())thread_.join();
+    stop_snapshot_transfers();
     rpc_server_->stop();
     std::lock_guard lock(mutex_);started_=false;
 }
@@ -119,6 +120,70 @@ void RaftClusterRuntime::apply_committed(){
     maybe_snapshot();
     wake_.notify_all();
 }
+void RaftClusterRuntime::start_snapshot_transfer(const RaftPeerConfig& peer,RaftSnapshot snapshot,std::uint64_t term){
+    std::lock_guard lock(snapshot_workers_mutex_);
+    if(snapshot_workers_.contains(peer.id))return;
+    auto task=std::make_shared<SnapshotTransferTask>();task->term=term;
+    snapshot_workers_.emplace(peer.id,task);
+    try {
+        task->worker=std::thread([this,peer,snapshot=std::move(snapshot),term,task]() mutable {
+            try {
+                if(node_.role()!=RaftRole::Leader||node_.current_term()!=term){task->done.store(true,std::memory_order_release);return;}
+                if(transfers_) {
+                    const auto checksum=snapshot_crc32(snapshot.state);
+                    const auto transfer_id=snapshot_transfer_id(term,snapshot,checksum);
+                    SnapshotTransferStatus descriptor{transfer_id,snapshot.last_included_index,snapshot.last_included_term,static_cast<std::uint64_t>(snapshot.state.size()),0,checksum};
+                    const auto begun=send_begin_snapshot(peer.endpoint,term,node_id_,descriptor);
+                    if(begun.term>term)task->higher_term=begun.term;
+                    else if(begun.success&&begun.durable_offset<=descriptor.total_bytes) {
+                        std::uint64_t offset=begun.durable_offset;bool valid=true;
+                        while(offset<descriptor.total_bytes) {
+                            if(node_.role()!=RaftRole::Leader||node_.current_term()!=term){valid=false;break;}
+                            const auto count=std::min<std::uint64_t>(RaftSnapshotTransferStore::max_chunk_bytes,descriptor.total_bytes-offset);
+                            const auto chunk=std::span<const std::uint8_t>(snapshot.state.data()+static_cast<std::ptrdiff_t>(offset),static_cast<std::size_t>(count));
+                            const auto ack=send_snapshot_chunk(peer.endpoint,term,node_id_,transfer_id,offset,chunk);
+                            if(ack.term>term){task->higher_term=ack.term;valid=false;break;}
+                            if(!ack.success||ack.durable_offset!=offset+count){valid=false;break;}
+                            offset=ack.durable_offset;
+                        }
+                        if(valid&&node_.role()==RaftRole::Leader&&node_.current_term()==term) {
+                            const auto finished=send_finish_snapshot(peer.endpoint,term,node_id_,transfer_id);
+                            if(finished.term>term)task->higher_term=finished.term;
+                            else if(finished.success&&finished.last_included_index==snapshot.last_included_index)task->installed_index=snapshot.last_included_index;
+                        }
+                    }
+                } else {
+                    const auto installed=send_install_snapshot(peer.endpoint,{term,node_id_,snapshot});
+                    if(installed.term>term)task->higher_term=installed.term;
+                    else if(installed.success&&installed.last_included_index==snapshot.last_included_index)task->installed_index=snapshot.last_included_index;
+                }
+            } catch(const std::exception&) { /* next replication round resumes from durable offset */ }
+            task->done.store(true,std::memory_order_release);
+        });
+    } catch(...) { snapshot_workers_.erase(peer.id);throw; }
+}
+void RaftClusterRuntime::reap_snapshot_transfers(){
+    std::vector<std::pair<std::string,std::shared_ptr<SnapshotTransferTask>>> completed;
+    {
+        std::lock_guard lock(snapshot_workers_mutex_);
+        for(auto it=snapshot_workers_.begin();it!=snapshot_workers_.end();) {
+            if(it->second->done.load(std::memory_order_acquire)){completed.emplace_back(it->first,it->second);it=snapshot_workers_.erase(it);}
+            else ++it;
+        }
+    }
+    for(auto&entry:completed){
+        const auto&peer=entry.first;const auto&task=entry.second;
+        if(task->worker.joinable())task->worker.join();
+        if(task->higher_term>node_.current_term()){node_.record_vote_response(peer,{task->higher_term,false});continue;}
+        if(task->installed_index&&node_.role()==RaftRole::Leader&&node_.current_term()==task->term)
+            progress_.record_success(peer,task->installed_index);
+    }
+}
+void RaftClusterRuntime::stop_snapshot_transfers() noexcept {
+    std::vector<std::shared_ptr<SnapshotTransferTask>> tasks;
+    {std::lock_guard lock(snapshot_workers_mutex_);for(auto&entry:snapshot_workers_)tasks.push_back(entry.second);snapshot_workers_.clear();}
+    for(auto&task:tasks)if(task->worker.joinable())task->worker.join();
+}
 void RaftClusterRuntime::maybe_snapshot(){
     if(node_.role()!=RaftRole::Leader)return;
     std::lock_guard snapshot_lock(snapshot_mutex_);
@@ -152,6 +217,7 @@ void RaftClusterRuntime::campaign(){
 }
 std::size_t RaftClusterRuntime::replicate_round(){
     std::lock_guard replication_lock(replication_mutex_);
+    reap_snapshot_transfers();
     std::size_t acknowledgements=1;
     const auto term=node_.current_term();
     for(const auto&peer:peers_){
@@ -163,36 +229,8 @@ std::size_t RaftClusterRuntime::replicate_round(){
         if(next<=log_.base_index()) {
             const auto snapshot=snapshots_.load();
             if(!snapshot||snapshot->last_included_index<log_.base_index())continue;
-            if(transfers_) {
-                const auto checksum=snapshot_crc32(snapshot->state);
-                const auto transfer_id=snapshot_transfer_id(term,*snapshot,checksum);
-                SnapshotTransferStatus descriptor{transfer_id,snapshot->last_included_index,
-                    snapshot->last_included_term,static_cast<std::uint64_t>(snapshot->state.size()),0,checksum};
-                const auto begun=send_begin_snapshot(peer.endpoint,term,node_id_,descriptor);
-                if(begun.term>term){node_.record_vote_response(peer.id,{begun.term,false});return acknowledgements;}
-                if(!begun.success||begun.durable_offset>descriptor.total_bytes)continue;
-                std::uint64_t offset=begun.durable_offset;
-                while(offset<descriptor.total_bytes) {
-                    const auto count=std::min<std::uint64_t>(RaftSnapshotTransferStore::max_chunk_bytes,descriptor.total_bytes-offset);
-                    const auto chunk=std::span<const std::uint8_t>(snapshot->state.data()+static_cast<std::ptrdiff_t>(offset),static_cast<std::size_t>(count));
-                    const auto ack=send_snapshot_chunk(peer.endpoint,term,node_id_,transfer_id,offset,chunk);
-                    if(ack.term>term){node_.record_vote_response(peer.id,{ack.term,false});return acknowledgements;}
-                    if(!ack.success||ack.durable_offset!=offset+count)throw std::runtime_error("follower did not durably acknowledge snapshot chunk");
-                    offset=ack.durable_offset;
-                    if(node_.role()!=RaftRole::Leader||node_.current_term()!=term)return acknowledgements;
-                }
-                const auto finished=send_finish_snapshot(peer.endpoint,term,node_id_,transfer_id);
-                if(finished.term>term){node_.record_vote_response(peer.id,{finished.term,false});return acknowledgements;}
-                if(!finished.success||finished.last_included_index!=snapshot->last_included_index)continue;
-                progress_.record_success(peer.id,finished.last_included_index);
-            } else {
-                const auto installed=send_install_snapshot(peer.endpoint,{term,node_id_,*snapshot});
-                if(installed.term>term){node_.record_vote_response(peer.id,{installed.term,false});return acknowledgements;}
-                if(!installed.success||installed.last_included_index!=snapshot->last_included_index)continue;
-                progress_.record_success(peer.id,installed.last_included_index);
-            }
-            ++acknowledgements;peer_acknowledged=true;
-            next=progress_.next_index(peer.id);
+            start_snapshot_transfer(peer,*snapshot,term);
+            continue;
         }
         const auto append_prev=next-1;
         AppendEntriesRequest request;
