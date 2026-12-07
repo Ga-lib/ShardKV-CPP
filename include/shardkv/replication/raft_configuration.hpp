@@ -1,0 +1,42 @@
+#pragma once
+
+#include <cstddef>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace shardkv::replication {
+
+// Raft's voter set. During a joint transition, a decision must satisfy a
+// majority of both the old and the new configurations.
+class RaftConfiguration {
+public:
+    enum class Phase { Stable, Joint };
+
+    explicit RaftConfiguration(std::vector<std::string> members);
+
+    [[nodiscard]] Phase phase() const noexcept { return phase_; }
+    [[nodiscard]] const std::set<std::string>& old_members() const noexcept { return old_; }
+    [[nodiscard]] const std::set<std::string>& new_members() const noexcept { return next_; }
+    [[nodiscard]] std::set<std::string> members() const;
+    [[nodiscard]] bool contains(const std::string& id) const;
+    [[nodiscard]] std::size_t quorum_size() const noexcept;
+    [[nodiscard]] bool has_quorum(const std::set<std::string>& acknowledgements) const;
+
+    // Enter joint consensus. The transition itself must be committed using
+    // the current stable configuration before callers activate this phase.
+    void begin_joint(std::vector<std::string> new_members);
+    // Leave joint consensus only after the joint configuration is committed.
+    void finalize();
+
+private:
+    static std::set<std::string> validate(std::vector<std::string> members);
+    static bool majority(const std::set<std::string>& voters,
+                         const std::set<std::string>& acknowledgements) noexcept;
+
+    Phase phase_{Phase::Stable};
+    std::set<std::string> old_;
+    std::set<std::string> next_;
+};
+
+} // namespace shardkv::replication

@@ -1,6 +1,7 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/replication/outbox.hpp"
 #include "shardkv/replication/raft_metadata.hpp"
+#include "shardkv/replication/raft_configuration.hpp"
 #include "shardkv/replication/request_vote.hpp"
 #include "shardkv/replication/raft_node.hpp"
 #include "shardkv/replication/raft_runtime.hpp"
@@ -114,6 +115,47 @@ struct TestRaftRuntimeNode {
 }
 
 
+void test_raft_joint_configuration() {
+    using shardkv::replication::RaftConfiguration;
+    RaftConfiguration config({"a", "b", "c"});
+    require(config.phase() == RaftConfiguration::Phase::Stable &&
+            config.quorum_size() == 2,
+            "stable Raft configuration must require a simple majority");
+    require(config.has_quorum({"a", "c"}) && !config.has_quorum({"a"}),
+            "stable quorum must count only configured voters");
+
+    config.begin_joint({"b", "c", "d", "e"});
+    require(config.phase() == RaftConfiguration::Phase::Joint &&
+            config.members() == std::set<std::string>({"a", "b", "c", "d", "e"}),
+            "joint membership must expose the union of old and new voters");
+    require(!config.has_quorum({"a", "b", "c"}),
+            "old majority alone must not satisfy a joint quorum");
+    require(!config.has_quorum({"b", "c", "d", "e"}),
+            "new majority alone must not satisfy a joint quorum");
+    require(config.has_quorum({"a", "b", "c", "d"}),
+            "joint quorum must require and accept both majorities");
+    require(config.quorum_size() == 4,
+            "joint quorum count must sum old and new majority requirements");
+
+    bool nested_rejected = false;
+    try { config.begin_joint({"x", "y", "z"}); }
+    catch (const std::logic_error&) { nested_rejected = true; }
+    require(nested_rejected, "a second joint transition must be rejected");
+
+    config.finalize();
+    require(config.phase() == RaftConfiguration::Phase::Stable &&
+            config.members() == std::set<std::string>({"b", "c", "d", "e"}) &&
+            config.quorum_size() == 3,
+            "finalizing joint consensus must activate only the new voter set");
+    require(!config.contains("a") && config.contains("e"),
+            "removed voters must leave membership after finalization");
+
+    bool empty_rejected = false;
+    try { config.begin_joint({}); }
+    catch (const std::invalid_argument&) { empty_rejected = true; }
+    require(empty_rejected, "empty next configurations must be rejected");
+}
+
 void test_resumable_snapshot_staging(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto path=root/"resumable-snapshot.bin";
@@ -174,6 +216,7 @@ int main() {
     pid_t managed_replica_pid=-1;
     std::vector<pid_t> gateway_children;
     try {
+        test_raft_joint_configuration();
         test_resumable_snapshot_staging(root/"raft-transfer-test");
         {
             using namespace shardkv::replication;
