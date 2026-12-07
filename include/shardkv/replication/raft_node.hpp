@@ -43,6 +43,11 @@ public:
     [[nodiscard]] InstallSnapshotResponse handle_install_snapshot(
         const InstallSnapshotRequest& request, RaftSnapshotStore& snapshots);
 
+    // Records authenticated-by-membership leader contact without requiring a
+    // log match. Used by chunked snapshot RPCs before any staged bytes are accepted.
+    [[nodiscard]] bool observe_leader_contact(const std::string& leader_id,
+                                               std::uint64_t term);
+
     [[nodiscard]] RaftRole role() const;
     [[nodiscard]] std::uint64_t current_term() const;
     [[nodiscard]] std::optional<std::string> leader_id() const;

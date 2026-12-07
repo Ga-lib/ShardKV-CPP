@@ -106,6 +106,22 @@ AppendEntriesResponse RaftNode::handle_append_entries(const AppendEntriesRequest
     return response;
 }
 
+bool RaftNode::observe_leader_contact(const std::string& leader_id, std::uint64_t term) {
+    std::lock_guard lock(mutex_);
+    if (!peers_.contains(leader_id))
+        throw std::invalid_argument("leader contact is outside configured membership");
+    if (term == 0) throw std::invalid_argument("leader contact term must be positive");
+    const auto current = metadata_.state().current_term;
+    if (term < current) return false;
+    if (term > current) metadata_.persist(term, std::nullopt);
+    role_ = RaftRole::Follower;
+    election_term_ = term;
+    votes_.clear();
+    leader_id_ = leader_id;
+    activity_generation_.fetch_add(1);
+    return true;
+}
+
 InstallSnapshotResponse RaftNode::handle_install_snapshot(const InstallSnapshotRequest& request,
                                                           RaftSnapshotStore& snapshots) {
     std::lock_guard lock(mutex_);
