@@ -94,7 +94,7 @@ std::string execute_command(replication::RaftClusterRuntime& runtime, Engine& en
         (void)runtime.propose("DELETE " + command.key);
         return "OK";
     case Command::Type::Flush: engine.flush(); return "OK";
-    case Command::Type::Info:
+    case Command::Type::Info: {
         const auto role = runtime.role();
         const auto role_name = role == replication::RaftRole::Leader ? "leader" :
                                role == replication::RaftRole::Candidate ? "candidate" : "follower";
@@ -102,6 +102,7 @@ std::string execute_command(replication::RaftClusterRuntime& runtime, Engine& en
                " term=" + std::to_string(runtime.current_term()) +
                " commit_index=" + std::to_string(runtime.commit_index()) +
                " last_applied=" + std::to_string(runtime.last_applied());
+    }
     case Command::Type::Invalid: return "ERROR " + command.error;
     }
     return "ERROR invalid command";
