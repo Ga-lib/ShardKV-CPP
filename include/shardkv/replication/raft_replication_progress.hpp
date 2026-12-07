@@ -1,8 +1,10 @@
 #pragma once
 #include "shardkv/replication/raft_log.hpp"
+#include "shardkv/replication/raft_configuration.hpp"
 #include "shardkv/replication/raft_commit_index.hpp"
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -23,7 +25,10 @@ public:
     [[nodiscard]] std::uint64_t match_index(const std::string& peer) const;
     [[nodiscard]] std::uint64_t advance_commit();
     [[nodiscard]] std::uint64_t commit_index() const;
-    [[nodiscard]] std::size_t quorum_size() const noexcept { return (match_.size()/2)+1; }
+    [[nodiscard]] std::size_t quorum_size() const;
+    // Replace the active voter set after the corresponding configuration
+    // entry has been committed and applied by the embedding Raft runtime.
+    void set_configuration(const RaftConfiguration& configuration);
 private:
     std::string self_id_;
     RaftLog& log_;
@@ -32,6 +37,7 @@ private:
     std::uint64_t term_{0};
     std::unordered_map<std::string,std::uint64_t> next_;
     std::unordered_map<std::string,std::uint64_t> match_;
+    std::optional<RaftConfiguration> configuration_;
 };
 
 } // namespace shardkv::replication

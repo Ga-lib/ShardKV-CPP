@@ -17,6 +17,10 @@ RaftReplicationProgress::RaftReplicationProgress(std::string self_id,std::vector
     }
     if(commit_store_.value()>log_.last_index())
         throw std::runtime_error("commit index exceeds Raft log end");
+    std::vector<std::string> members;
+    members.reserve(match_.size());
+    for(const auto& [id,index]:match_){(void)index;members.push_back(id);}
+    configuration_.emplace(std::move(members));
 }
 void RaftReplicationProgress::become_leader(std::uint64_t term) {
     std::lock_guard lock(mutex_);
@@ -53,15 +57,42 @@ std::uint64_t RaftReplicationProgress::match_index(const std::string& peer) cons
 std::uint64_t RaftReplicationProgress::advance_commit() {
     std::lock_guard lock(mutex_);
     match_[self_id_] = log_.last_index();
-    const auto quorum=(match_.size()/2)+1;
-    std::vector<std::uint64_t> matched;
-    matched.reserve(match_.size());
-    for(const auto& [peer,index]:match_) { (void)peer; matched.push_back(index); }
-    std::sort(matched.begin(),matched.end(),std::greater<>());
-    const auto candidate=matched[quorum-1];
     const auto current=commit_store_.value();
-    if(candidate>current && log_.term_at(candidate)==term_) commit_store_.persist(candidate);
+    for(auto candidate=log_.last_index();candidate>current;--candidate) {
+        if(log_.term_at(candidate)!=term_) continue;
+        std::set<std::string> acknowledgements;
+        for(const auto& [peer,index]:match_)
+            if(index>=candidate) acknowledgements.insert(peer);
+        if(configuration_->has_quorum(acknowledgements)) {
+            commit_store_.persist(candidate);
+            break;
+        }
+    }
     return commit_store_.value();
 }
 std::uint64_t RaftReplicationProgress::commit_index() const { return commit_store_.value(); }
+std::size_t RaftReplicationProgress::quorum_size() const {
+    std::lock_guard lock(mutex_);
+    return configuration_->quorum_size();
+}
+void RaftReplicationProgress::set_configuration(const RaftConfiguration& configuration) {
+    std::lock_guard lock(mutex_);
+    const auto members=configuration.members();
+    if(!members.contains(self_id_))
+        throw std::invalid_argument("active Raft leader must remain in the voter configuration");
+    std::unordered_map<std::string,std::uint64_t> next_match;
+    std::unordered_map<std::string,std::uint64_t> next_next;
+    for(const auto& member:members) {
+        const auto old_match=match_.find(member);
+        const auto matched=old_match==match_.end()?0:old_match->second;
+        next_match.emplace(member,matched);
+        if(member!=self_id_) {
+            const auto old_next=next_.find(member);
+            next_next.emplace(member,old_next==next_.end()?matched+1:old_next->second);
+        }
+    }
+    match_=std::move(next_match);
+    next_=std::move(next_next);
+    configuration_=configuration;
+}
 } // namespace shardkv::replication

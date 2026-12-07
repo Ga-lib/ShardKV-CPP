@@ -157,6 +157,37 @@ void test_raft_joint_configuration() {
 }
 
 
+
+void test_joint_consensus_commit_quorum(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    RaftLog log(root/"joint-quorum.log");
+    RaftCommitIndexStore commit(root/"joint-quorum.commit");
+    RaftReplicationProgress progress("a",{"b","c","d"},log,commit);
+    progress.become_leader(1);
+    log.replace_suffix(1,{{1,"SET quorum value"}});
+    RaftConfiguration joint({"a","b","c"});
+    joint.begin_joint({"b","c","d"});
+    progress.set_configuration(joint);
+
+    progress.record_success("b",1);
+    progress.record_success("c",0);
+    progress.record_success("d",0);
+    require(progress.advance_commit()==0,
+            "old configuration majority alone must not commit a joint-consensus entry");
+
+    progress.record_success("c",1);
+    progress.record_success("d",1);
+    require(progress.advance_commit()==1,
+            "entry must commit after both old and new configurations acknowledge it");
+
+    RaftConfiguration next({"b","c","d"});
+    bool removed_leader_rejected=false;
+    try { progress.set_configuration(next); }
+    catch(const std::invalid_argument&) { removed_leader_rejected=true; }
+    require(removed_leader_rejected,
+            "a leader removed by final configuration must not continue using its progress tracker");
+}
+
 void test_raft_configuration_durability(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto path=root/"raft-configuration.bin";
@@ -253,6 +284,7 @@ int main() {
     try {
         test_raft_joint_configuration();
         test_raft_configuration_durability(root/"raft-config-test");
+        test_joint_consensus_commit_quorum(root/"raft-joint-quorum-test");
         test_resumable_snapshot_staging(root/"raft-transfer-test");
         {
             using namespace shardkv::replication;
