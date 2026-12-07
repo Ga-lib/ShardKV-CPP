@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(std::string("server accept failed: ")+std::strerror(failure));
             }
             if(!workers.submit(client)) {
-                const std::string busy="ERROR server busy\\n";
+                const std::string busy="ERROR server busy\n";
                 (void)::send(client,busy.data(),busy.size(),MSG_NOSIGNAL);
                 ::close(client);
             }

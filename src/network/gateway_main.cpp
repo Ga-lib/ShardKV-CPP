@@ -158,7 +158,7 @@ int main(int argc,char** argv) {
                 throw std::runtime_error(std::string("gateway accept failed: ")+std::strerror(failure));
             }
             if(!workers.submit(client)) {
-                (void)send_all(client,"ERROR gateway busy\\n");
+                (void)send_all(client,"ERROR gateway busy\n");
                 ::close(client);
             }
         }
