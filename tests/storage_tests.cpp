@@ -695,12 +695,10 @@ int main() {
                     "leader must continue committing while one follower is offline");
             // Force the live RPC path to use multiple 1 MiB chunks.
             const std::string snapshot_payload(100U*1024U,'s');
-            for(int i=0;i<14;++i) {
-                const auto command="SET chunked-"+std::to_string(i)+" "+snapshot_payload;
-                require(shardkv::execute_command(leader->runtime,leader->engine,
-                        shardkv::parse_command(command))=="OK",
-                        "leader must commit data used by the multi-chunk snapshot test");
-            }
+            // Seed the backing engine directly: this test targets snapshot
+            // transport, not the latency of fourteen separate proposals.
+            for(int i=0;i<14;++i)
+                leader->engine.put("chunked-"+std::to_string(i),snapshot_payload);
             const auto snapshot=leader->machine.create_snapshot(leader->log,leader->snapshots);
             require(snapshot.last_included_index>0&&snapshot.last_included_index==leader->runtime.last_applied(),
                     "leader snapshot must cover its complete applied prefix");
@@ -723,6 +721,8 @@ int main() {
                     " follower_applied="+std::to_string(initial_follower->runtime.last_applied())+
                     " key_present="+std::to_string(initial_follower->engine.get("snapshot-key").has_value()));
             }
+            require(initial_follower->engine.get("chunked-13")==snapshot_payload,
+                    "multi-megabyte snapshot must transfer all chunks without truncation");
             require(shardkv::execute_command(leader->runtime,leader->engine,
                     shardkv::parse_command("SET after-snapshot replicated"))=="OK",
                     "leader must append new entries after snapshot transfer");
