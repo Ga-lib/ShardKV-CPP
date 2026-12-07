@@ -16,7 +16,7 @@ A compact C++20 learning project exploring storage-engine and distributed-system
 - Integration checks that storage, gateway, and replica processes exit cleanly after SIGTERM.
 - Concurrent mixed-workload benchmark with throughput and p50/p95/p99 latency output.
 - Durable, checksummed Raft snapshots with state-machine export/restore, SKL2 log compaction, and automatic leader-side snapshot scheduling (default threshold: 4,096 retained entries). Lagging followers receive snapshots through bounded 1 MiB chunks over Begin/Chunk/Finish RPCs; each acknowledged offset is fsynced and resumes after receiver restart, with whole-snapshot CRC verification before installation. Snapshot state is capped at 256 MiB.
-- A fixed-membership Raft runtime with randomized elections, bounded RequestVote/AppendEntries TCP RPCs, heartbeats, log catch-up, quorum commit, and a quorum-gated client write path.
+- A Raft runtime with randomized elections, bounded RequestVote/AppendEntries TCP RPCs, log catch-up, quorum commit, and a quorum-gated client write path. Voter configurations use stable/joint phases, checksummed committed log entries, durable recovery, and snapshot-carried membership. The C++ runtime API can commit joint then stable membership changes after prospective endpoints are registered.
 - Automated tests for local persistence, replica replay, TCP replication, Raft elections, three-node quorum writes, leader failover, gateway routing, and offline migration.
 
 ## Build
@@ -69,9 +69,9 @@ With the optional follower endpoint configured, SET/DELETE append to the leader 
 The outbox log and acknowledgement checkpoint are fsynced before their progress is reported. Compaction is explicit and only removes records already acknowledged by the follower. This path does not provide leader election, quorum acknowledgements, or consensus.
 
 
-## Fixed-membership Raft cluster (experimental)
+## Raft cluster (experimental)
 
-Build includes `shardkv-raft-node`, which combines a Raft RPC listener and a client TCP listener. Each node needs a unique ID, data directory, client port, Raft port, and identical static peer membership. Peer arguments use `peer-id@host:raft-port`.
+Build includes `shardkv-raft-node`, which combines a Raft RPC listener and a client TCP listener. Each node needs a unique ID, data directory, client port, Raft port, and a peer endpoint registry. Peer arguments use `peer-id@host:raft-port`. The registry may include prospective voters; active voters are recovered from the durable committed configuration.
 
 Run each command in a separate terminal:
 
@@ -83,7 +83,7 @@ Run each command in a separate terminal:
 
 Connect clients to the elected leader's client port, for example `nc 127.0.0.1 7001`. `SET` and `DELETE` return success only after quorum commit and local application. Writes sent to followers return an error; clients must discover the current leader and reconnect. `GET` reads local state, so follower reads may lag and are not linearizable. `INFO` reports role, term, commit index, and last-applied index. Integration tests exercise three-node election, quorum writes, and replacement-leader writes after stopping the original leader.
 
-This runtime uses static membership and unencrypted, unauthenticated TCP. It is for controlled experiments, not untrusted networks or production deployment. Dynamic membership, TLS, peer authentication, and broader partition/power-loss testing remain outstanding. Snapshot transfer is synchronous and limited to 256 MiB per snapshot.
+Membership changes are available through the C++ `RaftClusterRuntime::change_configuration` API. Register prospective voter endpoints on every participating node before starting a transition. The API commits a joint configuration, waits for its joint quorum, then commits the stable successor. If the process stops while joint consensus is active, retry the same target configuration after restart. New nodes must be bootstrapped with the current committed configuration and the cluster's endpoint registry; there is no learner role or automated bootstrap/discovery. This remains experimental. TCP is unencrypted and unauthenticated, and broader partition/power-loss testing remains outstanding. Snapshot state carries the committed voter configuration and is limited to 256 MiB.
 
 ## Consistent-hash routing and gateway
 
@@ -134,7 +134,7 @@ Snapshots use a versioned checksummed format with a WAL byte boundary. A flush f
 
 ## Scope and limitations
 
-This is an educational system, not a production database. The experimental fixed-membership Raft runtime implements quorum-committed writes, while the legacy outbox path remains asynchronous. Dynamic membership, TLS, peer authentication, distributed transactions, and production-grade operational verification are not implemented.
+This is an educational system, not a production database. The experimental fixed-membership Raft runtime implements quorum-committed writes, while the legacy outbox path remains asynchronous. Automated learner catch-up/promotion, endpoint discovery, TLS, peer authentication, distributed transactions, and production-grade operational verification are not implemented.
 
 ## Remaining engineering work
 

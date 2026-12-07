@@ -27,8 +27,8 @@
 
 ## Not guaranteed
 
-- Membership is fixed at startup. There is no dynamic membership change protocol or joint-consensus transition.
-- Raft snapshots restore the state machine; log compaction preserves global indexes and the boundary term. A checksummed InstallSnapshot RPC transfers snapshots to lagging followers. Leaders automatically snapshot and compact after the configured retained-entry threshold (default 4,096). A follower installs state before moving its log boundary, and startup repairs the log boundary if a crash interrupts installation.
+- Stable/joint voter configurations, checksummed configuration log entries, durable configuration recovery, runtime quorum/endpoint synchronization, and a two-phase `change_configuration` API are implemented. The API requires prospective endpoints to be registered on every node. There is no learner role, automated new-node bootstrap, endpoint discovery/gossip, or catch-up-before-promotion workflow.
+- Raft snapshots restore the state machine and committed voter configuration; log compaction preserves global indexes and the boundary term. A checksummed InstallSnapshot RPC transfers snapshots to lagging followers. Leaders automatically snapshot and compact after the configured retained-entry threshold (default 4,096). A follower installs state and membership before moving its log boundary, and startup repairs the log boundary if a crash interrupts installation.
 - The TCP Raft runtime elects a leader, commits writes on a majority, transfers snapshots to a lagging follower, resumes AppendEntries after installation, and elects a replacement after leader failure. Tests cover three-node snapshot catch-up and automatic leader snapshots. They do not constitute a formal Raft proof or exhaustive partition/packet-loss testing.
 - Client requests sent to followers are rejected; there is no automatic leader redirect or discovery protocol. Leader GET requests first require a committed current-term no-op and then a fresh quorum confirmation before reading. The read fails closed without a majority.
 - The older `shardkv-server` plus `LeaderOutbox` mode remains asynchronous single-writer replication. It does not provide Raft quorum semantics.
@@ -44,7 +44,7 @@
 
 ## Safe operating procedure
 
-1. In asynchronous mode, use one designated writer per partition. In Raft mode, keep the configured membership identical on every node.
+1. In asynchronous mode, use one designated writer per partition. In Raft mode, keep every node's endpoint registry current, bootstrap new nodes with the committed configuration, and use `change_configuration` rather than editing local membership files.
 2. Keep the gateway and storage nodes on identical ring configuration.
 3. Monitor pending outbox records and follower availability.
 4. Back up node data directories before membership changes.
