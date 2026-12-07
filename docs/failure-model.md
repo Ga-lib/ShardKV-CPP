@@ -4,6 +4,7 @@
 
 - Raft persistent metadata starts at term zero, survives restart, enforces monotonic terms and one vote per term, and rejects truncated or checksum-corrupt state.
 - Raft log entries are checksummed and survive restart; suffix replacement is atomically published.
+- Raft snapshot envelopes persist the last-included index/term and opaque state with a checksum, size bound, monotonic metadata checks, and fsync/atomic-rename publication. Recovery rejects truncation and corruption.
 - RequestVote rejects stale terms and stale candidate logs, grants at most one vote per term, and persists granted votes.
 - AppendEntries validates previous-log index/term, rejects stale leaders, reconciles conflicting uncommitted suffixes, protects committed entries, and can apply its durable committed prefix to the Engine.
 - RaftNode role transitions persist self-votes, require a majority before leader promotion, and step down on higher-term responses.
@@ -27,7 +28,7 @@
 ## Not guaranteed
 
 - Membership is fixed at startup. There is no dynamic membership change protocol or joint-consensus transition.
-- The Raft log has durable checksummed records and suffix replacement, but no Raft snapshot installation or log compaction. Long-running clusters can accumulate log data.
+- Raft snapshot storage is currently an independent durable envelope. It is not yet wired into state-machine recovery, InstallSnapshot RPC, or Raft-log compaction. Long-running clusters can still accumulate log data.
 - Election, RPC, heartbeat, replication, and quorum commit are implemented in the experimental `shardkv-raft-node` runtime. Tests cover three-node election, quorum writes, and a replacement leader after stopping the original leader. They do not constitute a formal Raft proof or exhaustive partition/packet-loss testing.
 - Client requests sent to followers are rejected; there is no automatic leader redirect or discovery protocol. Leader GET requests first require a committed current-term no-op and then a fresh quorum confirmation before reading. The read fails closed without a majority.
 - The older `shardkv-server` plus `LeaderOutbox` mode remains asynchronous single-writer replication. It does not provide Raft quorum semantics.

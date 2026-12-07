@@ -1,0 +1,174 @@
+#include "shardkv/replication/raft_snapshot.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <fcntl.h>
+#include <limits>
+#include <stdexcept>
+#include <system_error>
+#include <unistd.h>
+
+namespace shardkv::replication {
+namespace {
+constexpr std::array<std::uint8_t, 4> kMagic{'S', 'K', 'S', '1'};
+constexpr std::size_t kHeaderSize = 28;
+constexpr std::size_t kChecksumSize = 4;
+constexpr std::uint64_t kMaxSnapshotBytes = 256ULL * 1024ULL * 1024ULL;
+std::atomic<std::uint64_t> temp_sequence{0};
+
+void put_u64(std::vector<std::uint8_t>& out, std::uint64_t value) {
+    for (int shift = 56; shift >= 0; shift -= 8)
+        out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xffU));
+}
+std::uint64_t get_u64(const std::uint8_t* in) {
+    std::uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) value = (value << 8U) | in[i];
+    return value;
+}
+std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
+    std::uint32_t crc = 0xffffffffU;
+    for (std::size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1U) ^ (0xedb88320U & (0U - (crc & 1U)));
+    }
+    return ~crc;
+}
+void sync_path(const std::filesystem::path& path, bool directory = false) {
+    const int fd = ::open(path.c_str(), directory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Raft snapshot for fsync");
+    const int result = ::fsync(fd);
+    const int saved = errno;
+    ::close(fd);
+    if (result < 0) throw std::system_error(saved, std::generic_category(), "fsync Raft snapshot");
+}
+std::vector<std::uint8_t> encode(const RaftSnapshot& snapshot) {
+    if ((snapshot.last_included_index == 0) != (snapshot.last_included_term == 0))
+        throw std::invalid_argument("empty Raft snapshot must have both index and term zero");
+    if (snapshot.state.size() > kMaxSnapshotBytes)
+        throw std::length_error("Raft snapshot exceeds 256 MiB");
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(kHeaderSize + snapshot.state.size() + kChecksumSize);
+    bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
+    put_u64(bytes, snapshot.last_included_index);
+    put_u64(bytes, snapshot.last_included_term);
+    put_u64(bytes, static_cast<std::uint64_t>(snapshot.state.size()));
+    bytes.insert(bytes.end(), snapshot.state.begin(), snapshot.state.end());
+    const auto checksum = crc32(bytes.data(), bytes.size());
+    bytes.push_back(static_cast<std::uint8_t>(checksum >> 24U));
+    bytes.push_back(static_cast<std::uint8_t>(checksum >> 16U));
+    bytes.push_back(static_cast<std::uint8_t>(checksum >> 8U));
+    bytes.push_back(static_cast<std::uint8_t>(checksum));
+    return bytes;
+}
+void write_all(int fd, const std::vector<std::uint8_t>& bytes) {
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        const auto count = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) throw std::system_error(errno, std::generic_category(), "write Raft snapshot");
+        offset += static_cast<std::size_t>(count);
+    }
+}
+} // namespace
+
+RaftSnapshotStore::RaftSnapshotStore(std::filesystem::path path) : path_(std::move(path)) {
+    if (!path_.parent_path().empty()) std::filesystem::create_directories(path_.parent_path());
+    recover();
+}
+
+std::optional<RaftSnapshot> RaftSnapshotStore::load() const {
+    std::lock_guard lock(mutex_);
+    return snapshot_;
+}
+
+void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
+    const auto bytes = encode(snapshot);
+    std::lock_guard lock(mutex_);
+    if (snapshot_) {
+        if (snapshot.last_included_index < snapshot_->last_included_index ||
+            snapshot.last_included_term < snapshot_->last_included_term)
+            throw std::invalid_argument("Raft snapshot metadata cannot move backwards");
+        if (snapshot.last_included_index == snapshot_->last_included_index) {
+            if (snapshot == *snapshot_) return;
+            throw std::invalid_argument("different Raft snapshot already exists at this index");
+        }
+    }
+
+    const auto temp = path_.string() + ".tmp." + std::to_string(::getpid()) + "." +
+                      std::to_string(temp_sequence.fetch_add(1, std::memory_order_relaxed));
+    const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft snapshot");
+    try {
+        write_all(fd, bytes);
+        if (::fsync(fd) < 0)
+            throw std::system_error(errno, std::generic_category(), "fsync temporary Raft snapshot");
+        if (::close(fd) < 0)
+            throw std::system_error(errno, std::generic_category(), "close temporary Raft snapshot");
+    } catch (...) {
+        ::close(fd);
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
+        throw;
+    }
+
+    std::error_code ec;
+    std::filesystem::rename(temp, path_, ec);
+    if (ec) {
+        std::filesystem::remove(temp);
+        throw std::filesystem::filesystem_error("publish Raft snapshot failed", temp, path_, ec);
+    }
+    const auto parent = path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path();
+    sync_path(parent, true);
+    snapshot_ = snapshot;
+}
+
+void RaftSnapshotStore::recover() {
+    if (!std::filesystem::exists(path_)) return;
+    const auto size = std::filesystem::file_size(path_);
+    if (size < kHeaderSize + kChecksumSize ||
+        size > kHeaderSize + kMaxSnapshotBytes + kChecksumSize)
+        throw std::runtime_error("invalid or truncated Raft snapshot size");
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    const int fd = ::open(path_.c_str(), O_RDONLY);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Raft snapshot");
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        const auto count = ::read(fd, bytes.data() + offset, bytes.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            const int saved = errno;
+            ::close(fd);
+            throw std::system_error(saved, std::generic_category(), "read Raft snapshot");
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    ::close(fd);
+
+    if (!std::equal(kMagic.begin(), kMagic.end(), bytes.begin()))
+        throw std::runtime_error("invalid Raft snapshot header");
+    const auto index = get_u64(bytes.data() + 4);
+    const auto term = get_u64(bytes.data() + 12);
+    const auto payload_size = get_u64(bytes.data() + 20);
+    if (payload_size > kMaxSnapshotBytes ||
+        payload_size != bytes.size() - kHeaderSize - kChecksumSize ||
+        ((index == 0) != (term == 0)))
+        throw std::runtime_error("invalid Raft snapshot metadata or payload length");
+    const auto checksum_offset = bytes.size() - kChecksumSize;
+    const auto stored = (std::uint32_t(bytes[checksum_offset]) << 24U) |
+                        (std::uint32_t(bytes[checksum_offset + 1]) << 16U) |
+                        (std::uint32_t(bytes[checksum_offset + 2]) << 8U) |
+                        bytes[checksum_offset + 3];
+    if (crc32(bytes.data(), checksum_offset) != stored)
+        throw std::runtime_error("Raft snapshot checksum mismatch");
+    RaftSnapshot recovered;
+    recovered.last_included_index = index;
+    recovered.last_included_term = term;
+    recovered.state.assign(bytes.begin() + static_cast<std::ptrdiff_t>(kHeaderSize),
+                           bytes.begin() + static_cast<std::ptrdiff_t>(checksum_offset));
+    snapshot_ = std::move(recovered);
+}
+
+} // namespace shardkv::replication

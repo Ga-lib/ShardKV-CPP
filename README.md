@@ -15,6 +15,7 @@ A compact C++20 learning project exploring storage-engine and distributed-system
 - Fixed-size TCP worker pools with bounded pending queues, receive timeouts, and SIGINT/SIGTERM shutdown handling.
 - Integration checks that storage, gateway, and replica processes exit cleanly after SIGTERM.
 - Concurrent mixed-workload benchmark with throughput and p50/p95/p99 latency output.
+- A durable, checksummed Raft snapshot envelope with atomic publication and monotonic metadata validation (log compaction and snapshot installation are not yet connected).
 - A fixed-membership Raft runtime with randomized elections, bounded RequestVote/AppendEntries TCP RPCs, heartbeats, log catch-up, quorum commit, and a quorum-gated client write path.
 - Automated tests for local persistence, replica replay, TCP replication, Raft elections, three-node quorum writes, leader failover, gateway routing, and offline migration.
 
@@ -82,7 +83,7 @@ Run each command in a separate terminal:
 
 Connect clients to the elected leader's client port, for example `nc 127.0.0.1 7001`. `SET` and `DELETE` return success only after quorum commit and local application. Writes sent to followers return an error; clients must discover the current leader and reconnect. `GET` reads local state, so follower reads may lag and are not linearizable. `INFO` reports role, term, commit index, and last-applied index. Integration tests exercise three-node election, quorum writes, and replacement-leader writes after stopping the original leader.
 
-This runtime uses static membership and unencrypted, unauthenticated TCP. It is for controlled experiments, not untrusted networks or production deployment. Dynamic membership, TLS, peer authentication, Raft-log snapshots/compaction, and broader partition/power-loss testing remain outstanding.
+This runtime uses static membership and unencrypted, unauthenticated TCP. It is for controlled experiments, not untrusted networks or production deployment. Dynamic membership, TLS, peer authentication, Raft snapshot installation and log compaction remain outstanding, along with broader partition/power-loss testing.
 
 ## Consistent-hash routing and gateway
 

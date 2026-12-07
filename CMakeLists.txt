@@ -20,6 +20,7 @@ add_library(shardkv
     src/replication/raft_rpc.cpp
     src/replication/raft_runtime.cpp
     src/replication/raft_log.cpp
+    src/replication/raft_snapshot.cpp
     src/replication/raft_commit_index.cpp
     src/replication/raft_state_machine.cpp
     src/replication/append_entries.cpp

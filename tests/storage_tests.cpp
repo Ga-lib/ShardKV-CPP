@@ -8,6 +8,7 @@
 #include "shardkv/replication/raft_replication_progress.hpp"
 #include "shardkv/replication/raft_log.hpp"
 #include "shardkv/replication/raft_commit_index.hpp"
+#include "shardkv/replication/raft_snapshot.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
 #include "shardkv/replication/append_entries.hpp"
 #include "shardkv/replication/leader_node.hpp"
@@ -177,6 +178,57 @@ int main() {
                 catch (const std::invalid_argument&) { rollback_rejected = true; }
                 require(rollback_rejected, "durable Raft commit index must reject rollback");
             }
+
+        {
+            using namespace shardkv::replication;
+            const auto snapshot_path = root / "raft-snapshot" / "state.bin";
+            const RaftSnapshot first{12, 4, {'s', 't', 'a', 't', 'e', 0, 'x'}};
+            {
+                RaftSnapshotStore store(snapshot_path);
+                require(!store.load().has_value(), "new Raft snapshot store should be empty");
+                store.persist(first);
+                require(store.load() == std::optional<RaftSnapshot>(first),
+                        "Raft snapshot store should expose the published snapshot");
+                store.persist(first);
+                bool rollback_rejected = false;
+                try { store.persist({11, 4, {'o', 'l', 'd'}}); }
+                catch (const std::invalid_argument&) { rollback_rejected = true; }
+                require(rollback_rejected, "Raft snapshot store must reject index rollback");
+                bool same_index_rejected = false;
+                try { store.persist({12, 4, {'d', 'ifferent'}}); }
+                catch (const std::invalid_argument&) { same_index_rejected = true; }
+                require(same_index_rejected, "Raft snapshot store must reject conflicting same-index data");
+                store.persist({18, 6, {'n', 'e', 'w'}});
+            }
+            {
+                RaftSnapshotStore recovered(snapshot_path);
+                require(recovered.load() == std::optional<RaftSnapshot>(
+                            RaftSnapshot{18, 6, {'n', 'e', 'w'}}),
+                        "Raft snapshot metadata and opaque state must survive restart");
+            }
+            const auto corrupt_path = root / "raft-snapshot" / "corrupt.bin";
+            std::filesystem::copy_file(snapshot_path, corrupt_path);
+            {
+                std::fstream file(corrupt_path, std::ios::binary | std::ios::in | std::ios::out);
+                file.seekg(30);
+                char byte{};
+                file.get(byte);
+                file.seekp(30);
+                file.put(static_cast<char>(byte ^ 0x40));
+            }
+            bool checksum_rejected = false;
+            try { RaftSnapshotStore corrupt(corrupt_path); }
+            catch (const std::runtime_error&) { checksum_rejected = true; }
+            require(checksum_rejected, "Raft snapshot recovery must reject checksum corruption");
+            const auto truncated_path = root / "raft-snapshot" / "truncated.bin";
+            std::filesystem::copy_file(snapshot_path, truncated_path);
+            std::filesystem::resize_file(truncated_path, 10);
+            bool truncation_rejected = false;
+            try { RaftSnapshotStore truncated(truncated_path); }
+            catch (const std::runtime_error&) { truncation_rejected = true; }
+            require(truncation_rejected, "Raft snapshot recovery must reject truncated files");
+        }
+
             const auto damaged_commit=root/"raft"/"damaged-commit.bin";
             std::filesystem::copy_file(commit_path, damaged_commit);
             {

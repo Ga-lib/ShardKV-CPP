@@ -1,0 +1,37 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <optional>
+#include <vector>
+
+namespace shardkv::replication {
+
+struct RaftSnapshot {
+    std::uint64_t last_included_index{0};
+    std::uint64_t last_included_term{0};
+    std::vector<std::uint8_t> state;
+    bool operator==(const RaftSnapshot&) const = default;
+};
+
+// Durable checksummed snapshot envelope. State bytes are opaque to this store.
+// Publishing uses fsync + atomic rename; log truncation is deliberately separate.
+class RaftSnapshotStore {
+public:
+    explicit RaftSnapshotStore(std::filesystem::path path);
+    RaftSnapshotStore(const RaftSnapshotStore&) = delete;
+    RaftSnapshotStore& operator=(const RaftSnapshotStore&) = delete;
+
+    [[nodiscard]] std::optional<RaftSnapshot> load() const;
+    void persist(const RaftSnapshot& snapshot);
+
+private:
+    void recover();
+
+    std::filesystem::path path_;
+    mutable std::mutex mutex_;
+    std::optional<RaftSnapshot> snapshot_;
+};
+
+} // namespace shardkv::replication
