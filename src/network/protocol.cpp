@@ -81,13 +81,14 @@ std::string execute_command(replication::LeaderNode& leader, const Command& comm
 
 std::string execute_command(replication::RaftClusterRuntime& runtime, Engine& engine,
                             const Command& command) {
+    (void)engine; // Raft reads use the runtime's quorum-confirmed read barrier.
     switch (command.type) {
     case Command::Type::Ping: return "PONG";
     case Command::Type::Set:
         (void)runtime.propose("SET " + command.key + " " + command.value);
         return "OK";
     case Command::Type::Get: {
-        const auto value = engine.get(command.key);
+        const auto value = runtime.linearizable_get(command.key);
         return value ? "VALUE " + *value : "NOT_FOUND";
     }
     case Command::Type::Delete:

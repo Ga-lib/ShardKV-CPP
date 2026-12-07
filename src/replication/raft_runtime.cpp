@@ -171,7 +171,7 @@ void RaftClusterRuntime::run(){
             const auto generation=node_.activity_generation();
             if(generation!=observed){observed=generation;election_timer_.reset(now);}
             if(node_.role()==RaftRole::Leader){
-                if(now-last_heartbeat>=heartbeat_){replicate_round();last_heartbeat=now;}
+                if(now-last_heartbeat>=heartbeat_){(void)replicate_round();last_heartbeat=now;}
                 else { (void)progress_.advance_commit(); apply_committed(); }
             }else if(election_timer_.expired(now)){
                 campaign();observed=node_.activity_generation();
