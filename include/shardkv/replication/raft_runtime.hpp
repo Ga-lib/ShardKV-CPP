@@ -28,7 +28,8 @@ public:
                        RaftSnapshotStore& snapshots,
                        std::chrono::milliseconds election_min = std::chrono::milliseconds(250),
                        std::chrono::milliseconds election_max = std::chrono::milliseconds(500),
-                       std::chrono::milliseconds heartbeat = std::chrono::milliseconds(50));
+                       std::chrono::milliseconds heartbeat = std::chrono::milliseconds(50),
+                       std::size_t snapshot_threshold = 4096);
     ~RaftClusterRuntime();
     RaftClusterRuntime(const RaftClusterRuntime&) = delete;
     RaftClusterRuntime& operator=(const RaftClusterRuntime&) = delete;
@@ -50,6 +51,7 @@ private:
     [[nodiscard]] std::size_t replicate_round();
     void activate_leadership(std::uint64_t term);
     void apply_committed();
+    void maybe_snapshot();
 
     std::string node_id_;
     std::vector<RaftPeerConfig> peers_;
@@ -58,6 +60,8 @@ private:
     RaftReplicationProgress& progress_;
     RaftStateMachine& state_machine_;
     RaftSnapshotStore& snapshots_;
+    const std::size_t snapshot_threshold_;
+    std::mutex snapshot_mutex_;
     RaftElectionTimer election_timer_;
     std::chrono::milliseconds heartbeat_;
     std::unique_ptr<RaftRpcServer> rpc_server_;

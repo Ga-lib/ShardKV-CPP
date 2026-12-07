@@ -99,7 +99,7 @@ struct TestRaftRuntimeNode {
     TestRaftRuntimeNode(const std::filesystem::path& dir, std::string id,
                         std::vector<std::string> peer_ids,
                         std::vector<shardkv::replication::RaftPeerConfig> peers,
-                        std::uint16_t port)
+                        std::uint16_t port, std::size_t snapshot_threshold = 4096)
         : engine(dir / "engine"), metadata(dir / "metadata.bin"), log(dir / "raft.log"),
           commit(dir / "commit.bin"), applied(dir / "applied.bin"),
           snapshots(dir / "snapshot.bin"), machine(engine, applied), append(metadata, log, commit, machine),
@@ -107,7 +107,7 @@ struct TestRaftRuntimeNode {
           progress(id, peer_ids, log, commit),
           runtime(std::move(id), std::move(peers), port, node, log, progress, machine, snapshots,
                   std::chrono::milliseconds(120), std::chrono::milliseconds(240),
-                  std::chrono::milliseconds(25)) {}
+                  std::chrono::milliseconds(25), snapshot_threshold) {}
 };
 }
 
@@ -664,7 +664,7 @@ int main() {
 
         {
             using namespace shardkv::replication;
-            TestRaftRuntimeNode single(root/"cluster-single","solo",{}, {},unused_port());
+            TestRaftRuntimeNode single(root/"cluster-single","solo",{}, {},unused_port(),1);
             single.runtime.start();
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
             while(!single.runtime.is_leader()&&std::chrono::steady_clock::now()<deadline)
@@ -674,6 +674,9 @@ int main() {
                     "single-node leader must serve a linearizable missing-key read");
             require(single.runtime.propose("SET solo ready")==2,
                     "single-node runtime must commit its first client write after its no-op barrier");
+            const auto auto_snapshot=single.snapshots.load();
+            require(auto_snapshot&&auto_snapshot->last_included_index==2&&single.log.base_index()==2,
+                    "leader must automatically snapshot and compact after the configured entry threshold");
             require(single.runtime.linearizable_get("solo").value_or("")=="ready",
                     "single-node linearizable read must observe the committed write");
             single.runtime.stop();

@@ -12,11 +12,12 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
                                        RaftSnapshotStore& snapshots,
                                        std::chrono::milliseconds election_min,
                                        std::chrono::milliseconds election_max,
-                                       std::chrono::milliseconds heartbeat)
+                                       std::chrono::milliseconds heartbeat,
+                                       std::size_t snapshot_threshold)
     : node_id_(std::move(id)),peers_(std::move(peers)),node_(node),log_(log),
-      progress_(progress),state_machine_(machine),snapshots_(snapshots),election_timer_(election_min,election_max),
+      progress_(progress),state_machine_(machine),snapshots_(snapshots),snapshot_threshold_(snapshot_threshold),election_timer_(election_min,election_max),
       heartbeat_(heartbeat),rpc_server_(std::make_unique<RaftRpcServer>(port,node_,snapshots_)) {
-    if(node_id_.empty()||heartbeat_<=std::chrono::milliseconds::zero())
+    if(node_id_.empty()||heartbeat_<=std::chrono::milliseconds::zero()||snapshot_threshold_==0)
         throw std::invalid_argument("invalid Raft runtime identity or heartbeat interval");
     std::unordered_set<std::string> ids;
     for(const auto&p:peers_){
@@ -103,7 +104,18 @@ std::uint16_t RaftClusterRuntime::listen_port()const noexcept{return rpc_server_
 void RaftClusterRuntime::apply_committed(){
     const auto committed=progress_.commit_index();
     if(committed>state_machine_.last_applied())(void)state_machine_.apply_committed(log_,committed);
+    maybe_snapshot();
     wake_.notify_all();
+}
+void RaftClusterRuntime::maybe_snapshot(){
+    if(node_.role()!=RaftRole::Leader)return;
+    std::lock_guard snapshot_lock(snapshot_mutex_);
+    const auto base=log_.base_index();
+    const auto last=log_.last_index();
+    if(last<=base||last-base<snapshot_threshold_)return;
+    const auto snapshot=state_machine_.create_snapshot(log_,snapshots_);
+    if(snapshot.last_included_index>base)
+        log_.compact_prefix(snapshot.last_included_index,snapshot.last_included_term);
 }
 void RaftClusterRuntime::activate_leadership(std::uint64_t term){
     progress_.become_leader(term);
