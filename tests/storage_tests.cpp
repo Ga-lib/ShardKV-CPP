@@ -174,7 +174,7 @@ void test_joint_consensus_commit_quorum(const std::filesystem::path& root) {
     progress.set_configuration(joint);
     require(progress.has_quorum({"a","c"}),
             "linearizable-read quorum must accept overlapping old/new majorities");
-    require(!progress.has_quorum({"a","b","c"}),
+    require(!progress.has_quorum({"a","b"}),
             "linearizable-read quorum must reject an old-only majority");
 
     progress.record_success("b",1);
