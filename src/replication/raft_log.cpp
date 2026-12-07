@@ -1,5 +1,6 @@
 #include "shardkv/replication/raft_log.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <fcntl.h>

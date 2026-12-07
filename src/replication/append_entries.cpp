@@ -36,7 +36,9 @@ AppendEntriesResponse AppendEntriesHandler::handle(const AppendEntriesRequest& r
         if(local.term!=request.entries[incoming].term){
             if(index<=commit_index_)
                 return {state.current_term,false,index-1};
-            log_.replace_suffix(index,{request.entries.begin()+static_cast<std::ptrdiff_t>(incoming),request.entries.end()});
+            std::vector<RaftLogEntry> replacement(
+                request.entries.begin()+static_cast<std::ptrdiff_t>(incoming),request.entries.end());
+            log_.replace_suffix(index,replacement);
             incoming=request.entries.size();
             break;
         }
