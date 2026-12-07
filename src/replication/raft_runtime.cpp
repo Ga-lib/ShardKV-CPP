@@ -98,7 +98,8 @@ std::uint64_t RaftClusterRuntime::propose(std::string command,std::chrono::milli
     return propose_impl(std::move(command),timeout,false);
 }
 std::uint64_t RaftClusterRuntime::propose_impl(
-    std::string command,std::chrono::milliseconds timeout,bool allow_configuration){
+    std::string command,std::chrono::milliseconds timeout,bool allow_configuration,
+    std::uint64_t* proposed_index){
     if(command.empty()||command.size()>1024U*1024U||timeout<=std::chrono::milliseconds::zero())
         throw std::invalid_argument("invalid Raft proposal or timeout");
     if (RaftConfigurationLogEntry::is_entry(command)) {
@@ -113,6 +114,7 @@ std::uint64_t RaftClusterRuntime::propose_impl(
     const auto term=node_.current_term();
     const auto index=log_.last_index()+1;
     log_.replace_suffix(index,{{term,std::move(command)}});
+    if (proposed_index) *proposed_index = index;
     wake_.notify_one();
     std::unique_lock lock(mutex_);
     const bool committed=wake_.wait_for(lock,timeout,[&]{
@@ -220,6 +222,37 @@ void RaftClusterRuntime::change_configuration(
     register_peer_endpoints(std::move(endpoints));
     auto current = configurations_->configuration();
     RaftConfiguration joint = current;
+    const auto wait_for_configuration = [&](const RaftConfiguration& expected,
+                                            std::uint64_t proposal_index,
+                                            bool joint_phase) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (true) {
+            const auto durable = configurations_->configuration();
+            const bool exact = durable.phase()==expected.phase() &&
+                durable.old_members()==expected.old_members() &&
+                durable.new_members()==expected.new_members();
+            if (exact) return;
+            if (joint_phase) {
+                if (durable.phase()==RaftConfiguration::Phase::Stable &&
+                    durable.members()==expected.new_members()) return;
+                if (durable.phase()!=RaftConfiguration::Phase::Stable ||
+                    durable.members()!=expected.old_members())
+                    throw std::logic_error("cluster committed a conflicting voter configuration");
+            } else {
+                if (durable.phase()!=RaftConfiguration::Phase::Joint ||
+                    durable.new_members()!=expected.old_members())
+                    throw std::logic_error("cluster left the expected joint configuration");
+            }
+            if (is_leader()) {
+                try { (void)replicate_round(); }
+                catch (const std::exception&) { /* retry while the proposal remains recoverable */ }
+            }
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("timed out waiting for committed configuration at log index " +
+                                         std::to_string(proposal_index));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
     if (current.phase() == RaftConfiguration::Phase::Stable) {
         joint.begin_joint(std::move(new_members));
         std::set<std::string> required = joint.members();
@@ -230,11 +263,13 @@ void RaftClusterRuntime::change_configuration(
                 if (!known_endpoints_.contains(id))
                     throw std::invalid_argument("missing endpoint for voter in joint configuration: " + id);
         }
+        std::uint64_t joint_index=0;
         try {
-            (void)propose_impl(RaftConfigurationLogEntry::encode(joint), timeout, true);
-        } catch (const std::exception& error) {
-            throw std::runtime_error(std::string("joint configuration phase failed: ") + error.what());
+            (void)propose_impl(RaftConfigurationLogEntry::encode(joint), timeout, true, &joint_index);
+        } catch (const std::exception&) {
+            if (joint_index==0) throw;
         }
+        wait_for_configuration(joint,joint_index,true);
     } else {
         const RaftConfiguration requested(std::move(new_members));
         if (requested.old_members() != current.new_members())
@@ -247,11 +282,13 @@ void RaftClusterRuntime::change_configuration(
         throw std::runtime_error("joint configuration was not durably applied");
     auto finalized = committed_joint;
     finalized.finalize();
+    std::uint64_t final_index=0;
     try {
-        (void)propose_impl(RaftConfigurationLogEntry::encode(finalized), timeout, true);
-    } catch (const std::exception& error) {
-        throw std::runtime_error(std::string("stable configuration phase failed: ") + error.what());
+        (void)propose_impl(RaftConfigurationLogEntry::encode(finalized), timeout, true, &final_index);
+    } catch (const std::exception&) {
+        if (final_index==0) throw;
     }
+    wait_for_configuration(finalized,final_index,false);
     const auto committed_final = configurations_->configuration();
     if (committed_final.phase() != RaftConfiguration::Phase::Stable ||
         committed_final.members() != finalized.members())

@@ -71,7 +71,8 @@ private:
     void maybe_snapshot();
     [[nodiscard]] std::uint64_t propose_impl(std::string command,
                                              std::chrono::milliseconds timeout,
-                                             bool allow_configuration);
+                                             bool allow_configuration,
+                                             std::uint64_t* proposed_index = nullptr);
     struct SnapshotTransferTask {
         std::thread worker;
         std::atomic<bool> done{false};
