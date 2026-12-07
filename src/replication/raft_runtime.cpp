@@ -136,9 +136,21 @@ std::size_t RaftClusterRuntime::replicate_round(){
         const auto last=log_.last_index();
         if(next>last+1){progress_.record_failure(peer.id,last+1);next=last+1;}
         const auto prev=next-1;
+        bool peer_acknowledged=false;
+        if(next<=log_.base_index()) {
+            const auto snapshot=snapshots_.load();
+            if(!snapshot||snapshot->last_included_index<log_.base_index())continue;
+            const auto installed=send_install_snapshot(peer.endpoint,{term,node_id_,*snapshot});
+            if(installed.term>term){node_.record_vote_response(peer.id,{installed.term,false});return acknowledgements;}
+            if(!installed.success||installed.last_included_index!=snapshot->last_included_index)continue;
+            progress_.record_success(peer.id,installed.last_included_index);
+            ++acknowledgements;peer_acknowledged=true;
+            next=progress_.next_index(peer.id);
+        }
+        const auto append_prev=next-1;
         AppendEntriesRequest request;
-        request.term=term;request.leader_id=node_id_;request.prev_log_index=prev;
-        request.prev_log_term=log_.term_at(prev);request.leader_commit=progress_.commit_index();
+        request.term=term;request.leader_id=node_id_;request.prev_log_index=append_prev;
+        request.prev_log_term=log_.term_at(append_prev);request.leader_commit=progress_.commit_index();
         if(next<=last){
             auto entries=log_.entries_from(next,8);
             request.entries=std::move(entries);
@@ -147,7 +159,7 @@ std::size_t RaftClusterRuntime::replicate_round(){
             const auto response=send_append_entries(peer.endpoint,request);
             if(response.term>term){node_.record_vote_response(peer.id,{response.term,false});return acknowledgements;}
             if(response.success) {
-                ++acknowledgements;
+                if(!peer_acknowledged)++acknowledgements;
                 progress_.record_success(peer.id,response.match_index);
                 (void)progress_.advance_commit();
                 apply_committed();
