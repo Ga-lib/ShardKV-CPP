@@ -25,9 +25,10 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
                                        std::chrono::milliseconds election_min,
                                        std::chrono::milliseconds election_max,
                                        std::chrono::milliseconds heartbeat,
-                                       std::size_t snapshot_threshold, RaftSnapshotTransferStore* transfers)
+                                       std::size_t snapshot_threshold, RaftSnapshotTransferStore* transfers,
+                                       RaftConfigurationStore* configurations)
     : node_id_(std::move(id)),peers_(std::move(peers)),node_(node),log_(log),
-      progress_(progress),state_machine_(machine),snapshots_(snapshots),transfers_(transfers),snapshot_threshold_(snapshot_threshold),election_timer_(election_min,election_max),
+      progress_(progress),state_machine_(machine),snapshots_(snapshots),transfers_(transfers),configurations_(configurations),snapshot_threshold_(snapshot_threshold),election_timer_(election_min,election_max),
       heartbeat_(heartbeat),rpc_server_(std::make_unique<RaftRpcServer>(port,node_,snapshots_,transfers_)) {
     if(node_id_.empty()||heartbeat_<=std::chrono::milliseconds::zero()||snapshot_threshold_==0)
         throw std::invalid_argument("invalid Raft runtime identity or heartbeat interval");
@@ -36,6 +37,7 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
         if(p.id.empty()||p.id==node_id_||!ids.insert(p.id).second||
            p.endpoint.host.empty()||p.endpoint.port==0)
             throw std::invalid_argument("invalid or duplicate Raft peer configuration");
+        known_endpoints_.emplace(p.id,p.endpoint);
     }
     if(ids.size()!=node_.peer_count())
         throw std::invalid_argument("runtime peers do not match RaftNode membership");
@@ -138,18 +140,52 @@ void RaftClusterRuntime::apply_committed_configuration(
         std::lock_guard state_lock(mutex_);
         if(stopping_)throw std::runtime_error("cannot reconfigure a stopping Raft runtime");
     }
+    for (const auto& peer : peers) known_endpoints_[peer.id] = peer.endpoint;
     node_.set_configuration(configuration);
-    if (configuration.contains(node_id_))
-        progress_.set_configuration(configuration);
+    if (configuration.contains(node_id_)) progress_.set_configuration(configuration);
     {
         std::lock_guard peers_lock(peers_mutex_);
         peers_=std::move(peers);
     }
     wake_.notify_all();
 }
+
+void RaftClusterRuntime::register_peer_endpoints(std::vector<RaftPeerConfig> peers) {
+    std::lock_guard replication_lock(replication_mutex_);
+    std::lock_guard peers_lock(peers_mutex_);
+    for (const auto& peer : peers) {
+        if (peer.id.empty() || peer.id == node_id_ || peer.endpoint.host.empty() ||
+            peer.endpoint.port == 0)
+            throw std::invalid_argument("invalid prospective Raft peer endpoint");
+    }
+    for (const auto& peer : peers)
+        known_endpoints_[peer.id] = peer.endpoint;
+    synchronize_committed_configuration();
+    wake_.notify_all();
+}
+void RaftClusterRuntime::synchronize_committed_configuration() {
+    if (!configurations_) return;
+    const auto configuration = configurations_->configuration();
+    const auto members = configuration.members();
+    std::vector<RaftPeerConfig> active;
+    for (const auto& id : members) {
+        if (id == node_id_) continue;
+        const auto found = known_endpoints_.find(id);
+        if (found != known_endpoints_.end())
+            active.push_back({id, found->second});
+    }
+    node_.set_configuration(configuration);
+    if (configuration.contains(node_id_))
+        progress_.set_configuration(configuration);
+    {
+        std::lock_guard peers_lock(peers_mutex_);
+        peers_ = std::move(active);
+    }
+}
 void RaftClusterRuntime::apply_committed(){
     const auto committed=progress_.commit_index();
     if(committed>state_machine_.last_applied())(void)state_machine_.apply_committed(log_,committed);
+    synchronize_committed_configuration();
     maybe_snapshot();
     wake_.notify_all();
 }

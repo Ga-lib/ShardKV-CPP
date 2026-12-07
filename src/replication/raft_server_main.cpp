@@ -93,7 +93,7 @@ int main(int argc,char**argv){
         shardkv::replication::RaftNode node(node_id,peer_ids,metadata,log,append,configurations);
         shardkv::replication::RaftReplicationProgress progress(node_id,peer_ids,log,commit);
         shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots,
-            std::chrono::milliseconds(250),std::chrono::milliseconds(500),std::chrono::milliseconds(50),4096,&transfers);
+            std::chrono::milliseconds(250),std::chrono::milliseconds(500),std::chrono::milliseconds(50),4096,&transfers,&configurations);
         shardkv::network::install_shutdown_handlers();runtime.start();
         const int listener=::socket(AF_INET,SOCK_STREAM,0);if(listener<0)throw std::runtime_error("client socket creation failed");
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));

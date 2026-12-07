@@ -32,7 +32,8 @@ public:
                        std::chrono::milliseconds election_max = std::chrono::milliseconds(500),
                        std::chrono::milliseconds heartbeat = std::chrono::milliseconds(50),
                        std::size_t snapshot_threshold = 4096,
-                       RaftSnapshotTransferStore* transfers = nullptr);
+                       RaftSnapshotTransferStore* transfers = nullptr,
+                       RaftConfigurationStore* configurations = nullptr);
     ~RaftClusterRuntime();
     RaftClusterRuntime(const RaftClusterRuntime&) = delete;
     RaftClusterRuntime& operator=(const RaftClusterRuntime&) = delete;
@@ -52,12 +53,15 @@ public:
     void apply_committed_configuration(const RaftConfiguration& configuration,
                                       std::vector<RaftPeerConfig> peers);
     [[nodiscard]] std::size_t peer_count() const;
+    // Register addresses for prospective voters before their configuration commits.
+    void register_peer_endpoints(std::vector<RaftPeerConfig> peers);
 private:
     void run();
     void campaign();
     [[nodiscard]] std::size_t replicate_round();
     void activate_leadership(std::uint64_t term);
     void apply_committed();
+    void synchronize_committed_configuration();
     void maybe_snapshot();
     struct SnapshotTransferTask {
         std::thread worker;
@@ -72,12 +76,14 @@ private:
 
     std::string node_id_;
     std::vector<RaftPeerConfig> peers_;
+    std::unordered_map<std::string,RaftEndpoint> known_endpoints_;
     RaftNode& node_;
     RaftLog& log_;
     RaftReplicationProgress& progress_;
     RaftStateMachine& state_machine_;
     RaftSnapshotStore& snapshots_;
     RaftSnapshotTransferStore* transfers_;
+    RaftConfigurationStore* configurations_;
     const std::size_t snapshot_threshold_;
     std::mutex snapshot_mutex_;
     RaftElectionTimer election_timer_;
