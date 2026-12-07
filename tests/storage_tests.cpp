@@ -258,12 +258,14 @@ void test_raft_runtime_endpoint_reconfiguration(const std::filesystem::path& roo
         {{"b",endpoint(p2)},{"c",endpoint(p3)}},p1);
     RaftConfiguration joint({"a","b","c"});
     joint.begin_joint({"a","c","d"});
+    node.configurations.persist(joint);
     node.runtime.apply_committed_configuration(joint,{{"b",endpoint(p2)},{"c",endpoint(p3)},{"d",endpoint(unused_port())}});
     require(node.runtime.peer_count()==3&&node.node.is_configured_peer("d"),
             "runtime must install endpoints for the complete joint voter union");
     require(!node.node.is_configured_peer("e"),
             "runtime must not retain endpoints outside the active voter union");
     RaftConfiguration finalized({"a","c","d"});
+    node.configurations.persist(finalized);
     node.runtime.apply_committed_configuration(finalized,{{"c",endpoint(p3)},{"d",endpoint(unused_port())}});
     require(node.runtime.peer_count()==2&&!node.node.is_configured_peer("b")&&node.node.is_configured_peer("d"),
             "runtime must drop removed voter endpoints after finalization");

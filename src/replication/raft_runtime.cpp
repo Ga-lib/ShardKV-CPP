@@ -92,11 +92,17 @@ std::optional<std::string> RaftClusterRuntime::linearizable_get(const std::strin
     return state_machine_.get(key);
 }
 std::uint64_t RaftClusterRuntime::propose(std::string command,std::chrono::milliseconds timeout){
+    if (RaftConfigurationLogEntry::is_entry(command))
+        throw std::invalid_argument("configuration entries must use change_configuration");
+    return propose_impl(std::move(command),timeout,false);
+}
+std::uint64_t RaftClusterRuntime::propose_impl(
+    std::string command,std::chrono::milliseconds timeout,bool allow_configuration){
     if(command.empty()||command.size()>1024U*1024U||timeout<=std::chrono::milliseconds::zero())
         throw std::invalid_argument("invalid Raft proposal or timeout");
     if (RaftConfigurationLogEntry::is_entry(command)) {
-        if (!RaftConfigurationLogEntry::decode(command))
-            throw std::invalid_argument("invalid Raft configuration proposal");
+        if (!allow_configuration || !RaftConfigurationLogEntry::decode(command))
+            throw std::invalid_argument("invalid or unauthorized Raft configuration proposal");
     } else {
         RaftStateMachine::validate_command(command);
     }
@@ -146,6 +152,13 @@ void RaftClusterRuntime::apply_committed_configuration(
     {
         std::lock_guard state_lock(mutex_);
         if(stopping_)throw std::runtime_error("cannot reconfigure a stopping Raft runtime");
+    }
+    if (configurations_) {
+        const auto durable = configurations_->configuration();
+        if (durable.phase() != configuration.phase() ||
+            durable.old_members() != configuration.old_members() ||
+            durable.new_members() != configuration.new_members())
+            throw std::logic_error("runtime membership can only activate a durably applied configuration");
     }
     for (const auto& peer : peers) known_endpoints_[peer.id] = peer.endpoint;
     node_.set_configuration(configuration);
@@ -210,7 +223,7 @@ void RaftClusterRuntime::change_configuration(
                 if (!known_endpoints_.contains(id))
                     throw std::invalid_argument("missing endpoint for voter in joint configuration: " + id);
         }
-        (void)propose(RaftConfigurationLogEntry::encode(joint), timeout);
+        (void)propose_impl(RaftConfigurationLogEntry::encode(joint), timeout, true);
     } else {
         const RaftConfiguration requested(std::move(new_members));
         if (requested.old_members() != current.new_members())
@@ -223,7 +236,7 @@ void RaftClusterRuntime::change_configuration(
         throw std::runtime_error("joint configuration was not durably applied");
     auto finalized = committed_joint;
     finalized.finalize();
-    (void)propose(RaftConfigurationLogEntry::encode(finalized), timeout);
+    (void)propose_impl(RaftConfigurationLogEntry::encode(finalized), timeout, true);
     const auto committed_final = configurations_->configuration();
     if (committed_final.phase() != RaftConfiguration::Phase::Stable ||
         committed_final.members() != finalized.members())

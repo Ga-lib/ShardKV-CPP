@@ -69,6 +69,9 @@ private:
     void apply_committed();
     void synchronize_committed_configuration();
     void maybe_snapshot();
+    [[nodiscard]] std::uint64_t propose_impl(std::string command,
+                                             std::chrono::milliseconds timeout,
+                                             bool allow_configuration);
     struct SnapshotTransferTask {
         std::thread worker;
         std::atomic<bool> done{false};
