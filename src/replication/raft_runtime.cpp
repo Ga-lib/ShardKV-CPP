@@ -318,7 +318,10 @@ void RaftClusterRuntime::activate_leadership(std::uint64_t term){
     wake_.notify_all();
 }
 void RaftClusterRuntime::campaign(){
-    synchronize_committed_configuration();
+    {
+        std::lock_guard replication_lock(replication_mutex_);
+        synchronize_committed_configuration();
+    }
     if (!node_.is_voter()) { election_timer_.reset(); return; }
     const auto term=node_.begin_election();
     election_timer_.reset();
@@ -333,7 +336,11 @@ void RaftClusterRuntime::campaign(){
         }catch(const std::exception&){/* unreachable peer: election continues */}
         if(node_.role()!=RaftRole::Candidate)break;
     }
-    if(node_.role()==RaftRole::Leader){activate_leadership(term);apply_committed();}
+    if(node_.role()==RaftRole::Leader){
+        activate_leadership(term);
+        std::lock_guard replication_lock(replication_mutex_);
+        apply_committed();
+    }
 }
 std::set<std::string> RaftClusterRuntime::replicate_round(){
     std::lock_guard replication_lock(replication_mutex_);
