@@ -42,11 +42,13 @@ void RaftReplicationProgress::record_failure(const std::string& peer,std::uint64
 }
 std::uint64_t RaftReplicationProgress::next_index(const std::string& peer) const {
     std::lock_guard lock(mutex_); auto it=next_.find(peer);
-    if(it==next_.end()) throw std::invalid_argument("unknown replication peer"); return it->second;
+    if(it==next_.end()) throw std::invalid_argument("unknown replication peer");
+    return it->second;
 }
 std::uint64_t RaftReplicationProgress::match_index(const std::string& peer) const {
     std::lock_guard lock(mutex_); auto it=match_.find(peer);
-    if(it==match_.end()) throw std::invalid_argument("unknown replication peer"); return it->second;
+    if(it==match_.end()) throw std::invalid_argument("unknown replication peer");
+    return it->second;
 }
 std::uint64_t RaftReplicationProgress::advance_commit() {
     std::lock_guard lock(mutex_);

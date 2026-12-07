@@ -68,7 +68,8 @@ int connect_endpoint(const RaftEndpoint&e){
  for(auto*a=list;a;a=a->ai_next){
   int fd=::socket(a->ai_family,a->ai_socktype,a->ai_protocol);if(fd<0)continue;
   timeval tv{2,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
-  if(::connect(fd,a->ai_addr,a->ai_addrlen)==0)return fd;::close(fd);
+  if(::connect(fd,a->ai_addr,a->ai_addrlen)==0)return fd;
+  ::close(fd);
  }
  throw std::runtime_error("Raft RPC peer unavailable");
 }
@@ -119,20 +120,24 @@ void RaftRpcServer::start(){
  i.bound_port=ntohs(a.sin_port);
  i.pool=std::make_unique<shardkv::network::TcpWorkerPool>(i.worker_count,i.queue_limit,[&i](int fd){serve_one(fd,i.node);});
  i.stopping=false;
- i.accept_thread=std::thread([&i]{
+ const int listen_fd=i.listener;
+ i.accept_thread=std::thread([&i,listen_fd]{
   while(!i.stopping){
-   pollfd p{i.listener,POLLIN,0};const int rc=::poll(&p,1,200);
+   pollfd p{listen_fd,POLLIN,0};const int rc=::poll(&p,1,200);
    if(rc<0){if(errno==EINTR)continue;break;}if(rc==0)continue;
    if(!(p.revents&POLLIN)){if(p.revents&(POLLERR|POLLHUP|POLLNVAL))break;continue;}
-   int fd=::accept(i.listener,nullptr,nullptr);if(fd<0){if(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK)continue;break;}
+   int fd=::accept(listen_fd,nullptr,nullptr);if(fd<0){if(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK)continue;break;}
    if(!i.pool->submit(fd))::close(fd);
   }
  });
 }
 void RaftRpcServer::stop()noexcept{
- if(!impl_||impl_->listener<0)return;auto&i=*impl_;i.stopping=true;
- (void)::shutdown(i.listener,SHUT_RDWR);::close(i.listener);i.listener=-1;
+ if(!impl_||impl_->listener<0)return;
+ auto&i=*impl_;i.stopping=true;
+ const int listener=i.listener;
+ (void)::shutdown(listener,SHUT_RDWR);::close(listener);
  if(i.accept_thread.joinable())i.accept_thread.join();
+ i.listener=-1;
  if(i.pool){i.pool->stop();i.pool.reset();}
  i.bound_port=0;
 }

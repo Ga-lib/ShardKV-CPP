@@ -388,10 +388,16 @@ int main() {
             TestRaftRuntimeNode* leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
             require(leader->runtime.propose("SET cluster replicated",std::chrono::seconds(4))==1,
                     "leader proposal must return after durable quorum commit");
+            const auto replication_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+            while(std::chrono::steady_clock::now()<replication_deadline &&
+                  !(n1.engine.get("cluster")=="replicated"&&
+                    n2.engine.get("cluster")=="replicated"&&
+                    n3.engine.get("cluster")=="replicated"))
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
             require(n1.engine.get("cluster")=="replicated"&&
                     n2.engine.get("cluster")=="replicated"&&
                     n3.engine.get("cluster")=="replicated",
-                    "committed Raft write must be applied on all three nodes");
+                    "committed Raft write must eventually apply on all three nodes");
             leader->runtime.stop();
             TestRaftRuntimeNode* survivors[2];std::size_t count=0;
             for(auto* candidate:{&n1,&n2,&n3})if(candidate!=leader)survivors[count++]=candidate;
