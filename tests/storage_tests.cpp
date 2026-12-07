@@ -798,10 +798,7 @@ int main() {
                     node.role() == RaftRole::Follower &&
                     node.leader_id() == std::string("node-b"),
                     "same-term leader contact must force a leader to step down");
-            bool invalid_contact_rejected = false;
-            try { (void)node.observe_leader_contact("node-b", 0); }
-            catch (const std::invalid_argument&) { invalid_contact_rejected = true; }
-            require(invalid_contact_rejected,
+            require(!node.observe_leader_contact("node-b", 0),
                     "zero-term leader contact must be rejected");
             bool unknown_peer_rejected = false;
             try { node.record_vote_response("node-x", {1, true}); }

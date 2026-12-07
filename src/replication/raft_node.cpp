@@ -110,7 +110,7 @@ bool RaftNode::observe_leader_contact(const std::string& leader_id, std::uint64_
     std::lock_guard lock(mutex_);
     if (!peers_.contains(leader_id))
         throw std::invalid_argument("leader contact is outside configured membership");
-    if (term == 0) throw std::invalid_argument("leader contact term must be positive");
+    if (term == 0) return false;
     const auto current = metadata_.state().current_term;
     if (term < current) return false;
     if (term > current) metadata_.persist(term, std::nullopt);
