@@ -91,8 +91,9 @@ int main(int argc,char**argv){
                 peer_ids.push_back(member);
             }
         } else {
-            if (startup_snapshot && applied.value() > startup_snapshot->last_included_index)
-                throw std::runtime_error("Raft configuration store is missing behind the applied index; refusing unsafe membership recovery");
+            if (applied.value() > 0 &&
+                (!startup_snapshot || applied.value() > startup_snapshot->last_included_index))
+                throw std::runtime_error("Raft configuration store is missing beyond the recoverable snapshot boundary; refusing unsafe membership recovery");
             std::vector<std::string> initial_members{node_id};
             initial_members.insert(initial_members.end(),peer_ids.begin(),peer_ids.end());
             configurations.persist(shardkv::replication::RaftConfiguration(std::move(initial_members)));
