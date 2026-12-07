@@ -348,6 +348,38 @@ void test_raft_configuration_durability(const std::filesystem::path& root) {
     catch(const std::runtime_error&) { corruption_rejected=true; }
     require(corruption_rejected,"corrupt durable Raft configuration must be rejected");
 }
+void test_replay_committed_configuration_after_restart(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto dir=root/"committed-config-replay";
+    std::filesystem::create_directories(dir);
+    {
+        RaftConfigurationStore configurations(dir/"configuration.bin");
+        configurations.persist(RaftConfiguration({"a","b","c"}));
+        RaftLog log(dir/"raft.log");
+        RaftConfiguration joint({"a","b","c"});
+        joint.begin_joint({"a","c","d"});
+        log.replace_suffix(1,{{1,RaftConfigurationLogEntry::encode(joint)},
+                              {1,"SET replayed-key replayed-value"}});
+        RaftCommitIndexStore commit(dir/"commit.bin");
+        commit.persist(2);
+        // Simulate a crash after commit-index fsync but before state-machine apply.
+    }
+    {
+        shardkv::Engine engine(dir/"engine");
+        RaftCommitIndexStore applied(dir/"applied.bin");
+        RaftCommitIndexStore commit(dir/"commit.bin");
+        RaftConfigurationStore configurations(dir/"configuration.bin");
+        RaftLog log(dir/"raft.log");
+        RaftStateMachine machine(engine,applied,configurations);
+        require(machine.apply_committed(log,commit.value())==2,
+                "startup recovery must replay committed but unapplied log entries");
+        require(configurations.configuration().phase()==RaftConfiguration::Phase::Joint&&
+                configurations.configuration().contains("d"),
+                "restart replay must recover committed voter membership before elections");
+        require(engine.get("replayed-key")==std::optional<std::string>("replayed-value"),
+                "restart replay must apply committed KV entries after configuration entries");
+    }
+}
 void test_snapshot_restores_voter_configuration(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto source=root/"snapshot-config-source";
@@ -482,6 +514,7 @@ int main() {
         test_raft_joint_election_quorum(root);
         test_raft_configuration_durability(root/"raft-config-test");
         test_committed_raft_configuration_log_entry(root/"raft-config-entry-test");
+        test_replay_committed_configuration_after_restart(root);
         test_snapshot_restores_voter_configuration(root/"raft-snapshot-config-test");
         test_runtime_activates_committed_configuration(root/"raft-runtime-config-test");
         test_end_to_end_joint_membership_change(root/"raft-membership-change-test");
