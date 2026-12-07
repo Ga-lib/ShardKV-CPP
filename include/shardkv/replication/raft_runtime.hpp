@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <unordered_map>
 
 namespace shardkv::replication {
 struct RaftPeerConfig { std::string id; RaftEndpoint endpoint; };
@@ -54,6 +55,16 @@ private:
     void activate_leadership(std::uint64_t term);
     void apply_committed();
     void maybe_snapshot();
+    struct SnapshotTransferTask {
+        std::thread worker;
+        std::atomic<bool> done{false};
+        std::uint64_t term{0};
+        std::uint64_t installed_index{0};
+        std::uint64_t higher_term{0};
+    };
+    void start_snapshot_transfer(const RaftPeerConfig&, RaftSnapshot, std::uint64_t);
+    void reap_snapshot_transfers();
+    void stop_snapshot_transfers() noexcept;
 
     std::string node_id_;
     std::vector<RaftPeerConfig> peers_;
@@ -72,6 +83,8 @@ private:
     std::condition_variable wake_;
     std::mutex proposal_mutex_;
     std::mutex replication_mutex_;
+    std::mutex snapshot_workers_mutex_;
+    std::unordered_map<std::string,std::shared_ptr<SnapshotTransferTask>> snapshot_workers_;
     std::atomic<std::uint64_t> leadership_barrier_index_{0};
     bool stopping_{false};
     bool started_{false};
