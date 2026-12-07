@@ -152,7 +152,6 @@ void RaftClusterRuntime::apply_committed_configuration(
 
 void RaftClusterRuntime::register_peer_endpoints(std::vector<RaftPeerConfig> peers) {
     std::lock_guard replication_lock(replication_mutex_);
-    std::lock_guard peers_lock(peers_mutex_);
     for (const auto& peer : peers) {
         if (peer.id.empty() || peer.id == node_id_ || peer.endpoint.host.empty() ||
             peer.endpoint.port == 0)
