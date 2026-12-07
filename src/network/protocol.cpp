@@ -1,4 +1,5 @@
 #include "shardkv/network/protocol.hpp"
+#include "shardkv/replication/raft_runtime.hpp"
 
 #include <sstream>
 #include <vector>
@@ -77,4 +78,30 @@ std::string execute_command(replication::LeaderNode& leader, const Command& comm
     }
     return "ERROR invalid command";
 }
+
+std::string execute_command(replication::RaftClusterRuntime& runtime, Engine& engine,
+                            const Command& command) {
+    switch (command.type) {
+    case Command::Type::Ping: return "PONG";
+    case Command::Type::Set:
+        (void)runtime.propose("SET " + command.key + " " + command.value);
+        return "OK";
+    case Command::Type::Get: {
+        const auto value = engine.get(command.key);
+        return value ? "VALUE " + *value : "NOT_FOUND";
+    }
+    case Command::Type::Delete:
+        (void)runtime.propose("DELETE " + command.key);
+        return "OK";
+    case Command::Type::Flush: engine.flush(); return "OK";
+    case Command::Type::Info:
+        return std::string("INFO role=") + (runtime.is_leader() ? "leader" : "follower") +
+               " term=" + std::to_string(runtime.current_term()) +
+               " commit_index=" + std::to_string(runtime.commit_index()) +
+               " last_applied=" + std::to_string(runtime.last_applied());
+    case Command::Type::Invalid: return "ERROR " + command.error;
+    }
+    return "ERROR invalid command";
+}
+
 } // namespace shardkv

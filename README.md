@@ -15,7 +15,8 @@ A compact C++20 learning project exploring storage-engine and distributed-system
 - Fixed-size TCP worker pools with bounded pending queues, receive timeouts, and SIGINT/SIGTERM shutdown handling.
 - Integration checks that storage, gateway, and replica processes exit cleanly after SIGTERM.
 - Concurrent mixed-workload benchmark with throughput and p50/p95/p99 latency output.
-- Automated tests for local persistence, replica replay, TCP replication, duplicate/conflicting retries, gaps, outbox recovery, follower reconnection, gateway routing, and offline migration.
+- A fixed-membership Raft runtime with randomized elections, bounded RequestVote/AppendEntries TCP RPCs, heartbeats, log catch-up, quorum commit, and a quorum-gated client write path.
+- Automated tests for local persistence, replica replay, TCP replication, Raft elections, three-node quorum writes, leader failover, gateway routing, and offline migration.
 
 ## Build
 
@@ -66,6 +67,23 @@ With the optional follower endpoint configured, SET/DELETE append to the leader 
 
 The outbox log and acknowledgement checkpoint are fsynced before their progress is reported. Compaction is explicit and only removes records already acknowledged by the follower. This path does not provide leader election, quorum acknowledgements, or consensus.
 
+
+## Fixed-membership Raft cluster (experimental)
+
+Build includes `shardkv-raft-node`, which combines a Raft RPC listener and a client TCP listener. Each node needs a unique ID, data directory, client port, Raft port, and identical static peer membership. Peer arguments use `peer-id@host:raft-port`.
+
+Run each command in a separate terminal:
+
+```bash
+./build/shardkv-raft-node n1 ./raft-n1 7001 7101 n2@127.0.0.1:7102 n3@127.0.0.1:7103
+./build/shardkv-raft-node n2 ./raft-n2 7002 7102 n1@127.0.0.1:7101 n3@127.0.0.1:7103
+./build/shardkv-raft-node n3 ./raft-n3 7003 7103 n1@127.0.0.1:7101 n2@127.0.0.1:7102
+```
+
+Connect clients to the elected leader's client port. `SET` and `DELETE` return success only after quorum commit and local application. `GET` reads local state, so follower reads may lag. `INFO` reports role, term, commit index, and last-applied index. Integration tests exercise three-node election, quorum writes, and replacement-leader writes after stopping the original leader.
+
+This runtime uses static membership and unencrypted, unauthenticated TCP. It is for controlled experiments, not untrusted networks or production deployment. Dynamic membership, TLS, peer authentication, Raft-log snapshots/compaction, and broader partition/power-loss testing remain outstanding.
+
 ## Consistent-hash routing and gateway
 
 The `shardkv::routing::Partitioner` builds a consistent-hash ring with configurable virtual nodes (128 by default). Node IDs must be unique. Every process must use the same node IDs and virtual-node count to produce the same ownership mapping.
@@ -115,11 +133,11 @@ Snapshots use a versioned checksummed format with a WAL byte boundary. A flush f
 
 ## Scope and limitations
 
-This is an educational system, not a production database. It does not claim strong consistency, leader election, quorum writes, distributed transactions, authentication, or benchmark performance. The TCP server and replication transport are separate programs.
+This is an educational system, not a production database. The experimental fixed-membership Raft runtime implements quorum-committed writes, while the legacy outbox path remains asynchronous. Dynamic membership, TLS, peer authentication, distributed transactions, and production-grade operational verification are not implemented.
 
 ## Remaining engineering work
 
-1. Add consensus or an explicit fencing/lease mechanism before supporting automatic leader failover. Until then, keep one manually designated writer per partition.
+1. Add dynamic membership, Raft-log snapshot installation/compaction, and a formally reviewed safety test suite.
 2. Add online rebalancing with a safe dual-write or write-freeze handoff; the current migration utility requires every storage server to be stopped.
 3. Add TLS, client authentication, authorization, and a defined threat model before exposing nodes to untrusted networks.
 4. Add multi-host fault injection, physical power-loss testing, and longer-running stress tests.
