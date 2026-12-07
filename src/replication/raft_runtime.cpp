@@ -494,6 +494,13 @@ void RaftClusterRuntime::run(){
         lock.unlock();
         try{
             const auto now=RaftElectionTimer::Clock::now();
+            // Followers apply committed entries inside the AppendEntries RPC handler.
+            // Reconcile durable membership on every event-loop tick, not only when
+            // starting an election, so the next election uses the committed quorum.
+            {
+                std::lock_guard replication_lock(replication_mutex_);
+                synchronize_committed_configuration();
+            }
             const auto generation=node_.activity_generation();
             if(generation!=observed){
                 if (node_id_=="n3" && node_.current_term()<=4)
