@@ -134,7 +134,7 @@ Snapshots use a versioned checksummed format with a WAL byte boundary. A flush f
 
 ## Scope and limitations
 
-This is an educational system, not a production database. The experimental fixed-membership Raft runtime implements quorum-committed writes, while the legacy outbox path remains asynchronous. Automated learner catch-up/promotion, endpoint discovery, TLS, peer authentication, distributed transactions, and production-grade operational verification are not implemented.
+This is an educational system, not a production database. The experimental fixed-membership Raft runtime implements quorum-committed writes, while the legacy outbox path remains asynchronous. Learner replication and catch-up, match-index inspection, and promotion after reaching the leader's commit index are available through the C++ runtime API. Learner registration itself is in-memory and must be repeated after a node restart; there is no durable learner registry or endpoint discovery. TLS, peer authentication, distributed transactions, and production-grade operational verification are not implemented.
 
 ## Remaining engineering work
 
