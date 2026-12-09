@@ -1015,7 +1015,7 @@ void test_raft_persistent_store_corruption_rejection(const std::filesystem::path
             else if(name=="commit index") { RaftCommitIndexStore store(damaged); }
             else { RaftSnapshotStore store(damaged); }
         } catch(const std::runtime_error&) { rejected=true; }
-        require(rejected,"corrupt durable Raft "+name+" must fail closed during recovery");
+        require(rejected,"corrupt durable Raft store must fail closed during recovery");
     }
 }
 
