@@ -322,7 +322,7 @@ void test_raft_symmetric_partition_and_healing(const std::filesystem::path& root
             shardkv::parse_command("SET partition-majority committed"))=="OK",
             "connected majority must commit writes during a symmetric partition");
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    require(isolated->engine.get("partition-majority").empty(),
+    require(!isolated->engine.get("partition-majority").has_value(),
             "isolated minority must not apply entries without a quorum");
     require(leader->runtime.is_leader(),
             "majority leader must retain leadership while isolated minority cannot form quorum");
