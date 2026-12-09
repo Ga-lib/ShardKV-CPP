@@ -1,5 +1,6 @@
 #include "shardkv/replication/append_entries.hpp"
 #include "shardkv/replication/raft_configuration_entry.hpp"
+#include "shardkv/replication/raft_test_hooks.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -20,8 +21,34 @@ AppendEntriesHandler::AppendEntriesHandler(RaftMetadataStore& metadata, RaftLog&
                                            RaftStateMachine& state_machine)
     : AppendEntriesHandler(metadata, log, commit_index) {
     state_machine_ = &state_machine;
-    // A crash may occur after persisting commitIndex but before applying it.
-    // Complete that committed prefix before accepting new replication traffic.
+    // Snapshot installation persists the state and last-applied marker before
+    // it compacts the log and advances commitIndex. A crash in that window must
+    // finish the snapshot boundary and commit marker before serving any RPC.
+    if (const auto snapshot = state_machine_->recovered_snapshot()) {
+        const auto index = snapshot->last_included_index;
+        const auto term = snapshot->last_included_term;
+        if (index > log_.base_index()) {
+            if (index > log_.last_index() || log_.term_at(index) != term)
+                log_.install_snapshot_boundary(index, term);
+            else
+                log_.compact_prefix(index, term);
+        } else if (index == log_.base_index() && term != log_.base_term()) {
+            throw std::runtime_error("recovered Raft snapshot conflicts with compacted log boundary");
+        }
+        if (index > commit_index_) {
+            durable_commit_index_->persist(index);
+            commit_index_ = index;
+        }
+    }
+    const auto applied = state_machine_->last_applied();
+    if (applied > commit_index_) {
+        if (applied > log_.last_index())
+            throw std::runtime_error("recovered Raft applied index exceeds snapshot-repaired log");
+        durable_commit_index_->persist(applied);
+        commit_index_ = applied;
+    }
+    // A different crash window persists commitIndex before applying it.
+    // Complete that committed prefix before accepting replication traffic.
     (void)state_machine_->apply_committed(log_, commit_index_);
 }
 
@@ -112,10 +139,18 @@ InstallSnapshotResponse AppendEntriesHandler::install_snapshot(const InstallSnap
     if(index<=commit_index_&&index>log_.base_index()&&log_.term_at(index)!=term)
         throw std::invalid_argument("snapshot conflicts with an already committed log entry");
     state_machine_->restore_snapshot(request.snapshot,snapshots);
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+    test_hooks::maybe_fail(test_hooks::FailurePoint::AfterSnapshotRestore,
+                           "injected crash after Raft snapshot restore");
+#endif
     if(index>log_.base_index()) {
         if(index<=log_.last_index()&&log_.term_at(index)==term)log_.compact_prefix(index,term);
         else log_.install_snapshot_boundary(index,term);
     }
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+    test_hooks::maybe_fail(test_hooks::FailurePoint::AfterSnapshotLogUpdate,
+                           "injected crash after Raft snapshot log update");
+#endif
     if(index>durable_commit_index_->value())durable_commit_index_->persist(index);
     commit_index_=std::max(commit_index_,index);
     return {state.current_term,true,index};

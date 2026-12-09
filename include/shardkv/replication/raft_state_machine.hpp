@@ -23,6 +23,7 @@ public:
     static void validate_command(std::string_view command);
     std::uint64_t apply_committed(const RaftLog& log, std::uint64_t commit_index);
     [[nodiscard]] std::uint64_t last_applied() const { return applied_index_.value(); }
+    [[nodiscard]] std::optional<RaftSnapshot> recovered_snapshot() const;
     [[nodiscard]] std::optional<std::string> get(const std::string& key) const { return engine_.get(key); }
     [[nodiscard]] RaftSnapshot create_snapshot(const RaftLog& log, RaftSnapshotStore& snapshots);
     void restore_snapshot(const RaftSnapshot& snapshot, RaftSnapshotStore& snapshots);
@@ -31,6 +32,7 @@ private:
     Engine& engine_;
     RaftCommitIndexStore& applied_index_;
     RaftConfigurationStore* configurations_{nullptr};
+    std::optional<RaftSnapshot> recovered_snapshot_;
     mutable std::mutex mutex_;
 };
 } // namespace shardkv::replication

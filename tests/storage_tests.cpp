@@ -1846,6 +1846,89 @@ void test_raft_process_crash_recovery_and_suffix_repair(const std::filesystem::p
     }
 }
 
+void test_raft_snapshot_install_crash_windows(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto source = root / "raft-snapshot-install-source";
+    std::filesystem::create_directories(source);
+    RaftSnapshot snapshot;
+    {
+        shardkv::Engine engine(source / "engine");
+        engine.put("snapshot-key", "snapshot-value");
+        RaftCommitIndexStore applied(source / "applied.bin");
+        applied.persist(3);
+        RaftLog log(source / "raft.log");
+        log.replace_suffix(1, {{1,"SET first value"},{1,"SET second value"},{2,"SET snapshot-key snapshot-value"}});
+        RaftSnapshotStore snapshots(source / "snapshot.bin");
+        RaftStateMachine machine(engine, applied);
+        snapshot = machine.create_snapshot(log, snapshots);
+    }
+
+    const std::array<FailurePoint,2> crash_points{
+        FailurePoint::AfterSnapshotRestore, FailurePoint::AfterSnapshotLogUpdate};
+    for (const auto point : crash_points) {
+        const auto dir = root / (point == FailurePoint::AfterSnapshotRestore
+            ? "raft-install-crash-after-restore" : "raft-install-crash-after-log");
+        std::filesystem::create_directories(dir);
+        {
+            shardkv::Engine engine(dir / "engine");
+            engine.put("old-state", "must-be-replaced");
+            RaftMetadataStore metadata(dir / "metadata.bin");
+            RaftLog log(dir / "raft.log");
+            // The follower has committed two entries; the incoming snapshot
+            // advances the durable state to index three with a conflicting term.
+            log.replace_suffix(1, {{1,"SET old-state must-be-replaced"},
+                                   {1,"SET old-two value"},{1,"SET stale-tail value"}});
+            RaftCommitIndexStore commit(dir / "commit.bin");
+            commit.persist(2);
+            RaftCommitIndexStore applied(dir / "applied.bin");
+            applied.persist(2);
+        }
+        const auto child = ::fork();
+        if (child < 0) throw std::runtime_error("fork failed for snapshot-install crash test");
+        if (child == 0) {
+            try {
+                shardkv::Engine engine(dir / "engine");
+                RaftMetadataStore metadata(dir / "metadata.bin");
+                RaftLog log(dir / "raft.log");
+                RaftCommitIndexStore commit(dir / "commit.bin");
+                RaftCommitIndexStore applied(dir / "applied.bin");
+                RaftSnapshotStore snapshots(dir / "snapshot.bin");
+                RaftStateMachine machine(engine, applied, snapshots);
+                AppendEntriesHandler append(metadata, log, commit, machine);
+                test_hooks::fail_next(point);
+                (void)append.install_snapshot({2,"leader",snapshot}, snapshots);
+                ::_exit(91); // The selected crash point must interrupt installation.
+            } catch (const std::system_error&) {
+                ::_exit(0);
+            } catch (...) {
+                ::_exit(92);
+            }
+        }
+        int status = 0;
+        require(::waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                WEXITSTATUS(status) == 0,
+                "snapshot installation must stop at the selected crash window");
+
+        {
+            shardkv::Engine engine(dir / "engine");
+            RaftMetadataStore metadata(dir / "metadata.bin");
+            RaftLog log(dir / "raft.log");
+            RaftCommitIndexStore commit(dir / "commit.bin");
+            RaftCommitIndexStore applied(dir / "applied.bin");
+            RaftSnapshotStore snapshots(dir / "snapshot.bin");
+            RaftStateMachine machine(engine, applied, snapshots);
+            require(machine.last_applied() == 3 && engine.get("snapshot-key") == "snapshot-value" &&
+                    !engine.get("old-state"),
+                    "restart must restore the durable snapshot state before serving requests");
+            AppendEntriesHandler append(metadata, log, commit, machine);
+            require(commit.value() == 3 && append.commit_index() == 3 && applied.value() == 3,
+                    "restart must reconcile commit and applied indexes to the installed snapshot");
+            require(log.base_index() == 3 && log.base_term() == 2 && log.last_index() == 3,
+                    "restart must repair the Raft log boundary from the installed snapshot");
+        }
+    }
+}
+
 void test_raft_snapshot_crash_window_recovery(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto dir=root/"raft-snapshot-crash-window";
@@ -2411,6 +2494,7 @@ int main() {
         test_raft_independent_node_sigkill_and_catchup(root/"raft-independent-node-sigkill");
         test_raft_leader_loss_failover_committed_consistency(root);
         test_raft_snapshot_crash_window_recovery(root);
+        test_raft_snapshot_install_crash_windows(root);
         test_raft_persistent_store_corruption_rejection(root);
         test_raft_unavailable_follower_catchup(root/"raft-unavailable-follower");
         test_raft_reordered_append_entries_preserves_committed_suffix(root/"raft-reordered-append");

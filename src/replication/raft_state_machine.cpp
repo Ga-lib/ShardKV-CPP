@@ -185,5 +185,10 @@ void RaftStateMachine::restore_snapshot(const RaftSnapshot& snapshot,RaftSnapsho
     if(decoded.configuration)configurations_->persist(*decoded.configuration);
     engine_.replace_all(decoded.values);
     applied_index_.persist(snapshot.last_included_index);
+    recovered_snapshot_ = snapshot;
+}
+std::optional<RaftSnapshot> RaftStateMachine::recovered_snapshot() const {
+    std::lock_guard lock(mutex_);
+    return recovered_snapshot_;
 }
 } // namespace shardkv::replication
