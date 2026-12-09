@@ -111,7 +111,9 @@ void RaftLog::publish(std::uint64_t base_index,std::uint64_t base_term,const std
  {std::ofstream out(temp,std::ios::binary|std::ios::trunc);if(!out)throw std::runtime_error("cannot create temporary Raft log");
   out.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));out.flush();
   if(!out)throw std::runtime_error("cannot write temporary Raft log");out.close();if(!out)throw std::runtime_error("cannot close temporary Raft log");}
- sync_path(temp);std::error_code ec;#ifdef SHARDKV_ENABLE_TEST_HOOKS
+ sync_path(temp);
+ std::error_code ec;
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
  test_hooks::maybe_fail(test_hooks::FailurePoint::Rename,"injected Raft log rename failure");
 #endif
  std::filesystem::rename(temp,path_,ec);
