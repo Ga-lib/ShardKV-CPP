@@ -230,6 +230,149 @@ private:
     std::vector<std::thread> workers_;
 };
 
+class ReorderingRaftProxy {
+    struct Pending { int client{-1}; std::vector<std::uint8_t> frame; };
+public:
+    explicit ReorderingRaftProxy(std::uint16_t target_port):target_port_(target_port) {
+        listener_=::socket(AF_INET,SOCK_STREAM,0);
+        if(listener_<0)throw std::runtime_error("reordering proxy socket creation failed");
+        int reuse=1;(void)::setsockopt(listener_,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
+        sockaddr_in address{};address.sin_family=AF_INET;
+        address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);address.sin_port=0;
+        if(::bind(listener_,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0||
+           ::listen(listener_,4)<0) {
+            ::close(listener_);listener_=-1;
+            throw std::runtime_error("reordering proxy bind/listen failed");
+        }
+        socklen_t length=sizeof(address);
+        if(::getsockname(listener_,reinterpret_cast<sockaddr*>(&address),&length)<0) {
+            ::close(listener_);listener_=-1;
+            throw std::runtime_error("reordering proxy getsockname failed");
+        }
+        port_=ntohs(address.sin_port);
+        accept_thread_=std::thread([this]{accept_loop();});
+    }
+    ~ReorderingRaftProxy(){stop();}
+    ReorderingRaftProxy(const ReorderingRaftProxy&)=delete;
+    ReorderingRaftProxy& operator=(const ReorderingRaftProxy&)=delete;
+    std::uint16_t port()const noexcept{return port_;}
+    bool reordered()const noexcept{return reordered_.load();}
+    void stop()noexcept {
+        if(stopping_.exchange(true))return;
+        if(listener_>=0){(void)::shutdown(listener_,SHUT_RDWR);::close(listener_);listener_=-1;}
+        cv_.notify_all();
+        if(accept_thread_.joinable())accept_thread_.join();
+        {
+            std::lock_guard lock(mutex_);
+            for(int fd:active_)(void)::shutdown(fd,SHUT_RDWR);
+        }
+        for(auto& worker:workers_)if(worker.joinable())worker.join();
+        workers_.clear();
+    }
+private:
+    static bool read_exact(int fd,void* data,std::size_t size) {
+        auto* bytes=static_cast<char*>(data);std::size_t offset=0;
+        while(offset<size) {
+            const auto n=::recv(fd,bytes+offset,size-offset,0);
+            if(n<=0)return false;
+            offset+=static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+    static bool write_exact(int fd,const void* data,std::size_t size) {
+        const auto* bytes=static_cast<const char*>(data);std::size_t offset=0;
+        while(offset<size) {
+            const auto n=::send(fd,bytes+offset,size-offset,MSG_NOSIGNAL);
+            if(n<=0)return false;
+            offset+=static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+    static bool read_frame(int fd,std::vector<std::uint8_t>& frame,const char magic[4]) {
+        std::array<std::uint8_t,8> header{};
+        if(!read_exact(fd,header.data(),header.size())||
+           std::memcmp(header.data(),magic,4)!=0)return false;
+        const std::uint32_t size=(std::uint32_t(header[4])<<24U)|
+            (std::uint32_t(header[5])<<16U)|(std::uint32_t(header[6])<<8U)|header[7];
+        if(size==0||size>272U*1024U*1024U)return false;
+        frame.assign(header.begin(),header.end());
+        const auto old=frame.size();frame.resize(old+static_cast<std::size_t>(size)+4);
+        return read_exact(fd,frame.data()+old,static_cast<std::size_t>(size)+4);
+    }
+    void accept_loop() {
+        while(!stopping_) {
+            pollfd ready{listener_,POLLIN,0};
+            const int rc=::poll(&ready,1,100);
+            if(rc<0){if(errno==EINTR)continue;break;}
+            if(rc==0)continue;
+            if(!(ready.revents&POLLIN))break;
+            const int client=::accept(listener_,nullptr,nullptr);
+            if(client<0){if(errno==EINTR||errno==EAGAIN)continue;break;}
+            std::lock_guard lock(mutex_);
+            active_.push_back(client);
+            workers_.emplace_back([this,client]{receive_and_queue(client);});
+        }
+    }
+    void receive_and_queue(int client)noexcept {
+        std::vector<std::uint8_t> frame;
+        if(!read_frame(client,frame,"SKR1")) {
+            ::close(client);remove_active(client);return;
+        }
+        std::vector<Pending> pair;
+        {
+            std::unique_lock lock(mutex_);
+            pending_.push_back({client,std::move(frame)});
+            if(pending_.size()==2&&!dispatching_) {
+                dispatching_=true;pair=pending_;
+            } else {
+                cv_.wait_for(lock,std::chrono::seconds(2),[&]{return completed_||stopping_;});
+                return;
+            }
+        }
+        // Forward the second complete Raft RPC before the first. TCP byte order
+        // remains intact within each RPC; only the RPC delivery order changes.
+        for(auto it=pair.rbegin();it!=pair.rend();++it) {
+            int upstream=-1;
+            try {
+                upstream=::socket(AF_INET,SOCK_STREAM,0);
+                if(upstream<0)throw std::runtime_error("reordering proxy upstream socket failed");
+                timeval timeout{2,0};
+                (void)::setsockopt(upstream,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+                (void)::setsockopt(upstream,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+                sockaddr_in target{};target.sin_family=AF_INET;
+                target.sin_addr.s_addr=htonl(INADDR_LOOPBACK);target.sin_port=htons(target_port_);
+                if(::connect(upstream,reinterpret_cast<sockaddr*>(&target),sizeof(target))<0||
+                   !write_exact(upstream,it->frame.data(),it->frame.size()))
+                    throw std::runtime_error("reordering proxy could not forward request");
+                std::vector<std::uint8_t> response;
+                if(!read_frame(upstream,response,"SKS1")||
+                   !write_exact(it->client,response.data(),response.size()))
+                    throw std::runtime_error("reordering proxy could not relay response");
+            } catch(...) {}
+            if(upstream>=0)::close(upstream);
+            ::shutdown(it->client,SHUT_RDWR);::close(it->client);remove_active(it->client);
+        }
+        {
+            std::lock_guard lock(mutex_);completed_=true;
+        }
+        cv_.notify_all();
+    }
+    void remove_active(int fd)noexcept {
+        std::lock_guard lock(mutex_);std::erase(active_,fd);
+    }
+    std::uint16_t target_port_{0},port_{0};
+    int listener_{-1};
+    std::atomic<bool> stopping_{false},reordered_{false};
+    std::thread accept_thread_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<int> active_;
+    std::vector<std::thread> workers_;
+    std::vector<Pending> pending_;
+    bool dispatching_{false},completed_{false};
+};
+
+
 }
 
 
@@ -393,6 +536,48 @@ void test_raft_delayed_rpc_delivery_and_recovery(const std::filesystem::path& ro
     require(delayed->engine.get("after-delay")=="recovered",
             "follower replication must recover after delay injection is removed");
     n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
+}
+
+void test_raft_reordered_append_entries_preserves_committed_suffix(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto follower_port=unused_port(),proxy_target=unused_port();
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    TestRaftRuntimeNode follower(root/"reordered-follower","n3",{"n1","n2"},
+        {{"n1",endpoint(unused_port())},{"n2",endpoint(unused_port())}},follower_port);
+    follower.runtime.start();
+    ReorderingRaftProxy proxy(follower.runtime.listen_port());
+    const RaftEndpoint routed=endpoint(proxy.port());
+    const std::vector<RaftLogEntry> first_batch{{1,"SET reordered-key first"}};
+    const std::vector<RaftLogEntry> second_batch{
+        {1,"SET reordered-key first"},{1,"SET reordered-key second"}};
+    AppendEntriesRequest older{1,"n1",0,0,0,first_batch};
+    AppendEntriesRequest newer{1,"n1",0,0,2,second_batch};
+    std::optional<AppendEntriesResponse> older_response,newer_response;
+    std::exception_ptr older_error,newer_error;
+    std::thread older_sender([&]{
+        try{older_response=send_append_entries(routed,older);}catch(...){older_error=std::current_exception();}
+    });
+    const auto first_arrival=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+    while(std::chrono::steady_clock::now()<first_arrival) {
+        std::lock_guard lock(proxy.mutex_for_test());
+        if(proxy.pending_count_for_test()==1)break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    std::thread newer_sender([&]{
+        try{newer_response=send_append_entries(routed,newer);}catch(...){newer_error=std::current_exception();}
+    });
+    older_sender.join();newer_sender.join();
+    require(!older_error&&!newer_error,
+            "both reordered AppendEntries RPCs must receive valid responses");
+    require(older_response&&older_response->success&&newer_response&&newer_response->success,
+            "follower must accept the newer batch followed by its older matching prefix");
+    require(follower.log.last_index()==2,
+            "late older AppendEntries must not truncate a matching committed suffix");
+    require(follower.runtime.last_applied()==2&&
+            follower.engine.get("reordered-key")=="second",
+            "out-of-order AppendEntries delivery must preserve committed state-machine order");
+    proxy.stop();
+    follower.runtime.stop();
 }
 
 void test_raft_leader_isolation_forced_reelection_and_recovery(const std::filesystem::path& root) {
@@ -1838,6 +2023,7 @@ int main() {
         test_raft_snapshot_crash_window_recovery(root);
         test_raft_persistent_store_corruption_rejection(root);
         test_raft_unavailable_follower_catchup(root/"raft-unavailable-follower");
+        test_raft_reordered_append_entries_preserves_committed_suffix(root/"raft-reordered-append");
         test_raft_leader_isolation_forced_reelection_and_recovery(root/"raft-leader-isolation");
         test_raft_symmetric_partition_and_healing(root/"raft-symmetric-partition");
         test_raft_delayed_rpc_delivery_and_recovery(root/"raft-delayed-rpc");
