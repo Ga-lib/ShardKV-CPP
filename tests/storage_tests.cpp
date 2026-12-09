@@ -395,6 +395,101 @@ void test_raft_delayed_rpc_delivery_and_recovery(const std::filesystem::path& ro
     n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
 }
 
+void test_raft_leader_isolation_forced_reelection_and_recovery(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto p1=unused_port(),p2=unused_port(),p3=unused_port(),blackhole=unused_port();
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    TestRaftRuntimeNode n1(root/"leader-isolation-n1","n1",{"n2","n3"},
+        {{"n2",endpoint(p2)},{"n3",endpoint(p3)}},p1);
+    TestRaftRuntimeNode n2(root/"leader-isolation-n2","n2",{"n1","n3"},
+        {{"n1",endpoint(p1)},{"n3",endpoint(p3)}},p2);
+    TestRaftRuntimeNode n3(root/"leader-isolation-n3","n3",{"n1","n2"},
+        {{"n1",endpoint(p1)},{"n2",endpoint(p2)}},p3);
+    n1.runtime.start();n2.runtime.start();n3.runtime.start();
+    const auto id=[](TestRaftRuntimeNode* node) {
+        return node->runtime.listen_port()==p1?std::string("n1"):
+               node->runtime.listen_port()==p2?std::string("n2"):std::string("n3");
+    };
+    const auto port_for=[&](const std::string& peer) {
+        return peer=="n1"?p1:(peer=="n2"?p2:p3);
+    };
+    const auto count_leaders=[&] {
+        return static_cast<int>(n1.runtime.is_leader())+
+               static_cast<int>(n2.runtime.is_leader())+
+               static_cast<int>(n3.runtime.is_leader());
+    };
+    const auto election_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    while(std::chrono::steady_clock::now()<election_deadline&&count_leaders()!=1)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(count_leaders()==1,"leader isolation cluster must elect exactly one initial leader");
+    TestRaftRuntimeNode* old_leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
+    std::vector<TestRaftRuntimeNode*> followers;
+    for(auto* node:{&n1,&n2,&n3})if(node!=old_leader)followers.push_back(node);
+    require(followers.size()==2,"leader isolation test must identify two followers");
+    const auto old_id=id(old_leader);
+    require(shardkv::execute_command(old_leader->runtime,old_leader->engine,
+            shardkv::parse_command("SET before-leader-isolation durable"))=="OK",
+            "old leader must commit a baseline before isolation");
+
+    // Cut both directions between the old leader and both followers. The two
+    // followers remain connected, so they retain a voting majority.
+    old_leader->runtime.register_peer_endpoints({
+        {id(followers[0]),endpoint(blackhole)},{id(followers[1]),endpoint(blackhole)}});
+    for(auto* follower:followers)
+        follower->runtime.register_peer_endpoints({{old_id,endpoint(blackhole)}});
+    const auto reelection_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    TestRaftRuntimeNode* replacement=nullptr;
+    while(std::chrono::steady_clock::now()<reelection_deadline) {
+        const int follower_leaders=static_cast<int>(followers[0]->runtime.is_leader())+
+                                   static_cast<int>(followers[1]->runtime.is_leader());
+        if(follower_leaders==1&&!old_leader->runtime.is_leader()) {
+            replacement=followers[0]->runtime.is_leader()?followers[0]:followers[1];
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    require(replacement!=nullptr,
+            "connected follower majority must force a new election and isolate old leader must step down");
+    require(!old_leader->runtime.is_leader(),
+            "isolated former leader must no longer report leadership after majority re-election");
+    require(shardkv::execute_command(replacement->runtime,replacement->engine,
+            shardkv::parse_command("SET during-leader-isolation majority"))=="OK",
+            "replacement leader must commit writes with the connected voter majority");
+    require(!old_leader->engine.get("during-leader-isolation").has_value(),
+            "isolated old leader must not apply writes committed by the new majority");
+
+    // Heal every peer path. The higher-term leader must demote the old leader,
+    // and the old leader must replay the committed suffix without divergence.
+    for(auto* node:{&n1,&n2,&n3}) {
+        std::vector<RaftPeerConfig> peers;
+        for(const std::string peer:{"n1","n2","n3"})
+            if(peer!=id(node))peers.push_back({peer,endpoint(port_for(peer))});
+        node->runtime.register_peer_endpoints(std::move(peers));
+    }
+    const auto recovery_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(12);
+    while(std::chrono::steady_clock::now()<recovery_deadline) {
+        if(old_leader->engine.get("during-leader-isolation")=="majority"&&
+           n1.engine.get("during-leader-isolation")=="majority"&&
+           n2.engine.get("during-leader-isolation")=="majority"&&
+           n3.engine.get("during-leader-isolation")=="majority"&&count_leaders()==1)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    require(old_leader->engine.get("during-leader-isolation")=="majority",
+            "healed former leader must catch up the majority-committed suffix");
+    require(n1.engine.get("during-leader-isolation")=="majority"&&
+            n2.engine.get("during-leader-isolation")=="majority"&&
+            n3.engine.get("during-leader-isolation")=="majority",
+            "all replicas must converge after leader isolation is healed");
+    require(count_leaders()==1,
+            "cluster must have exactly one leader after healing and term convergence");
+    require(!old_leader->runtime.is_leader()||old_leader==replacement,
+            "the stale isolated leader must not reclaim leadership after healing");
+    require(old_leader->engine.get("before-leader-isolation")=="durable",
+            "leader recovery must preserve previously committed state");
+    n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
+}
+
 void test_live_joint_membership_replacement_and_restart(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto p1=unused_port(),p2=unused_port(),p3=unused_port();
@@ -1734,6 +1829,7 @@ int main() {
         test_raft_snapshot_crash_window_recovery(root);
         test_raft_persistent_store_corruption_rejection(root);
         test_raft_unavailable_follower_catchup(root/"raft-unavailable-follower");
+        test_raft_leader_isolation_forced_reelection_and_recovery(root/"raft-leader-isolation");
         test_raft_symmetric_partition_and_healing(root/"raft-symmetric-partition");
         test_raft_delayed_rpc_delivery_and_recovery(root/"raft-delayed-rpc");
         test_live_joint_membership_replacement_and_restart(root);
