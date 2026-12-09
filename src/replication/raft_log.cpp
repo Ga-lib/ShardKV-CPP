@@ -115,18 +115,49 @@ void RaftLog::install_snapshot_boundary(std::uint64_t index,std::uint64_t term){
 void RaftLog::publish(std::uint64_t base_index,std::uint64_t base_term,const std::vector<RaftLogEntry>&entries){
  const auto bytes=encode(base_index,base_term,entries);
  const auto temp=path_.string()+".tmp."+std::to_string(::getpid());
- {std::ofstream out(temp,std::ios::binary|std::ios::trunc);if(!out)throw std::runtime_error("cannot create temporary Raft log");
-  out.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));out.flush();
-  if(!out)throw std::runtime_error("cannot write temporary Raft log");out.close();if(!out)throw std::runtime_error("cannot close temporary Raft log");}
- sync_path(temp);
- std::error_code ec;
+ int fd=-1;
+ try {
+  fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);
+  if(fd<0)throw std::system_error(errno,std::generic_category(),"create temporary Raft log");
+  std::size_t offset=0;
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
- test_hooks::maybe_fail(test_hooks::FailurePoint::Rename,"injected Raft log rename failure");
+  // Write a real prefix before injecting the short-write error. Recovery must
+  // continue to see the old published file, never this incomplete temporary.
+  if(bytes.size()>1) {
+   const auto prefix=std::max<std::size_t>(1,bytes.size()/2);
+   const auto written=::write(fd,bytes.data(),prefix);
+   if(written<0)throw std::system_error(errno,std::generic_category(),"write temporary Raft log");
+   offset=static_cast<std::size_t>(written);
+   test_hooks::maybe_fail(test_hooks::FailurePoint::ShortWrite,"injected short Raft log write");
+  }
 #endif
- std::filesystem::rename(temp,path_,ec);
- if(ec)throw std::filesystem::filesystem_error("publish Raft log failed",temp,path_,ec);
-
+  while(offset<bytes.size()) {
+   const auto written=::write(fd,bytes.data()+offset,bytes.size()-offset);
+   if(written<0){if(errno==EINTR)continue;throw std::system_error(errno,std::generic_category(),"write temporary Raft log");}
+   if(written==0)throw std::runtime_error("short write while publishing Raft log");
+   offset+=static_cast<std::size_t>(written);
+  }
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+  try { test_hooks::maybe_fail(test_hooks::FailurePoint::Close,"injected Raft log close failure"); }
+  catch(...) { (void)::close(fd);fd=-1;throw; }
+#endif
+  if(::close(fd)<0){fd=-1;throw std::system_error(errno,std::generic_category(),"close temporary Raft log");}
+  fd=-1;
+  sync_path(temp);
+  std::error_code ec;
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+  test_hooks::maybe_fail(test_hooks::FailurePoint::Rename,"injected Raft log rename failure");
+#endif
+  std::filesystem::rename(temp,path_,ec);
+  if(ec)throw std::filesystem::filesystem_error("publish Raft log failed",temp,path_,ec);
+ } catch(...) {
+  if(fd>=0)(void)::close(fd);
+  std::error_code ignored;
+  std::filesystem::remove(temp,ignored);
+  throw;
+ }
 }
+
 void RaftLog::recover(){
  if(!std::filesystem::exists(path_))return;
  std::ifstream in(path_,std::ios::binary);if(!in)throw std::runtime_error("cannot read Raft log");

@@ -1554,6 +1554,29 @@ void test_raft_fsync_and_rename_failures_preserve_recoverable_state(
         }
     }
 
+    // Short writes and close errors occur before fsync/rename. The old
+    // published log must remain intact, and incomplete temporary files are removed.
+    for(const auto point : {FailurePoint::ShortWrite,FailurePoint::Close}) {
+        const auto path=dir/(point==FailurePoint::ShortWrite?"log-short-write.bin":"log-close-error.bin");
+        {
+            RaftLog store(path);
+            store.replace_suffix(1,{{1,"SET stable baseline"}});
+            test_hooks::fail_next(point);
+            bool failed=false;
+            try { store.replace_suffix(2,{{2,"SET incomplete value"}}); }
+            catch(const std::exception&) { failed=true; }
+            test_hooks::fail_next(FailurePoint::None);
+            require(failed,"Raft log must surface injected short-write and close failures");
+            require(store.last_index()==1&&store.entries_from(1).front().command=="SET stable baseline",
+                    "failed short write or close must not change the in-memory Raft log");
+            require(!std::filesystem::exists(path.string()+".tmp."+std::to_string(::getpid())),
+                    "failed Raft log publication must remove its incomplete temporary file");
+        }
+        RaftLog recovered(path);
+        require(recovered.last_index()==1&&recovered.entries_from(1).front().command=="SET stable baseline",
+                "restart must recover the previous Raft log after short-write or close failure");
+    }
+
     // Directory fsync happens after rename. Its failure is reported, but the
     // replacement is already visible and in-memory state must match that file.
     {
