@@ -555,8 +555,8 @@ void test_raft_reordered_append_entries_preserves_committed_suffix(const std::fi
     const std::vector<RaftLogEntry> first_batch{{1,"SET reordered-key first"}};
     const std::vector<RaftLogEntry> second_batch{
         {1,"SET reordered-key first"},{1,"SET reordered-key second"}};
-    AppendEntriesRequest older{1,"n1",0,0,0,first_batch};
-    AppendEntriesRequest newer{1,"n1",0,0,2,second_batch};
+    AppendEntriesRequest older{1,"n1",0,0,first_batch,0};
+    AppendEntriesRequest newer{1,"n1",0,0,second_batch,2};
     std::optional<AppendEntriesResponse> older_response,newer_response;
     std::exception_ptr older_error,newer_error;
     std::thread older_sender([&]{
