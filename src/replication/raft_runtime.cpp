@@ -211,7 +211,10 @@ void RaftClusterRuntime::register_learner(RaftPeerConfig learner) {
         const auto found=durable.learners().find(learner.id);
         if(found!=durable.learners().end()&&found->second.first==learner.endpoint.host&&
            found->second.second==learner.endpoint.port) {
-            synchronize_committed_configuration();
+            {
+                std::lock_guard replication_lock(replication_mutex_);
+                synchronize_committed_configuration();
+            }
             return;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
