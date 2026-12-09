@@ -544,6 +544,67 @@ void test_raft_delayed_rpc_delivery_and_recovery(const std::filesystem::path& ro
     n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
 }
 
+void test_raft_reordered_vote_responses_and_stale_term_messages(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto election_dir=root/"raft-reordered-vote-responses";
+    std::filesystem::create_directories(election_dir);
+    {
+        RaftMetadataStore metadata(election_dir/"metadata.bin");
+        RaftLog log(election_dir/"raft.log");
+        RaftCommitIndexStore commit(election_dir/"commit.bin");
+        AppendEntriesHandler append(metadata,log,commit);
+        RaftNode candidate("a",{"b","c"},metadata,log,append);
+
+        const auto first_term=candidate.begin_election();
+        candidate.record_vote_response("c",{first_term,true});
+        require(candidate.role()==RaftRole::Leader,
+                "first reordered vote response must be sufficient with the durable self-vote");
+
+        // A delayed higher-term response must immediately invalidate leadership.
+        candidate.record_vote_response("b",{first_term+1,false});
+        require(candidate.role()==RaftRole::Follower&&candidate.current_term()==first_term+1,
+                "higher-term vote response must durably step down a leader");
+        require(!metadata.state().voted_for,
+                "higher-term response must clear the previous durable self-vote");
+
+        // The old successful response arrives after the higher-term response.
+        candidate.record_vote_response("b",{first_term,true});
+        candidate.record_vote_response("c",{first_term,true});
+        require(candidate.role()==RaftRole::Follower&&candidate.current_term()==first_term+1,
+                "late lower-term vote responses must not revive an obsolete candidacy");
+
+        const auto next_term=candidate.begin_election();
+        require(next_term==first_term+2&&candidate.role()==RaftRole::Candidate,
+                "new election must start above the highest observed response term");
+        candidate.record_vote_response("c",{next_term,true});
+        candidate.record_vote_response("b",{next_term,true});
+        candidate.record_vote_response("c",{next_term,true});
+        require(candidate.role()==RaftRole::Leader,
+                "reordered and duplicate current-term votes must elect exactly one leader");
+    }
+
+    const auto append_dir=root/"raft-stale-term-append";
+    std::filesystem::create_directories(append_dir);
+    {
+        RaftMetadataStore metadata(append_dir/"metadata.bin");
+        RaftLog log(append_dir/"raft.log");
+        RaftCommitIndexStore commit(append_dir/"commit.bin");
+        AppendEntriesHandler append(metadata,log,commit);
+
+        const auto newer=append.handle({7,"b",0,0,{{7,"SET winner newer-term"}},0});
+        require(newer.success&&metadata.state().current_term==7&&
+                log.last_index()==1&&log.term_at(1)==7,
+                "newer leader must replace the uncommitted suffix with its current-term entry");
+
+        const auto stale=append.handle({6,"c",0,0,{{6,"SET winner stale-term"}},0});
+        require(!stale.success&&stale.term==7&&metadata.state().current_term==7,
+                "delayed lower-term AppendEntries must be rejected after a newer term is observed");
+        require(log.last_index()==1&&log.term_at(1)==7&&
+                log.entries_from(1).front().command=="SET winner newer-term",
+                "stale AppendEntries must not overwrite a newer leader's uncommitted suffix");
+    }
+}
+
 void test_raft_reordered_append_entries_preserves_committed_suffix(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto follower_port=unused_port();
@@ -2497,6 +2558,7 @@ int main() {
         test_raft_snapshot_install_crash_windows(root);
         test_raft_persistent_store_corruption_rejection(root);
         test_raft_unavailable_follower_catchup(root/"raft-unavailable-follower");
+        test_raft_reordered_vote_responses_and_stale_term_messages(root);
         test_raft_reordered_append_entries_preserves_committed_suffix(root/"raft-reordered-append");
         test_raft_leader_isolation_forced_reelection_and_recovery(root/"raft-leader-isolation");
         test_raft_symmetric_partition_and_healing(root/"raft-symmetric-partition");
