@@ -877,6 +877,149 @@ void test_resumable_snapshot_staging(const std::filesystem::path& root) {
     }
 }
 
+
+void test_raft_process_crash_recovery_and_suffix_repair(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto dir=root/"raft-process-crash";
+    std::filesystem::create_directories(dir);
+    const auto child=::fork();
+    if(child<0) throw std::runtime_error("fork failed for Raft crash recovery test");
+    if(child==0) {
+        try {
+            RaftMetadataStore metadata(dir/"metadata.bin");
+            metadata.persist(2,std::string("node-b"));
+            RaftLog log(dir/"raft.log");
+            log.replace_suffix(1,{{1,"SET committed durable"},{2,"SET orphan stale"}});
+            RaftCommitIndexStore commit(dir/"commit.bin");
+            commit.persist(1);
+            // Simulate power loss: bypass destructors and normal shutdown.
+            ::_exit(0);
+        } catch(...) { ::_exit(91); }
+    }
+    int status=0;
+    require(::waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0,
+            "crash writer must exit abruptly after durable Raft writes");
+
+    {
+        RaftMetadataStore metadata(dir/"metadata.bin");
+        RaftLog log(dir/"raft.log");
+        RaftCommitIndexStore commit(dir/"commit.bin");
+        RaftCommitIndexStore applied(dir/"applied.bin");
+        RaftSnapshotStore snapshots(dir/"snapshot.bin");
+        RaftConfigurationStore configurations(dir/"configuration.bin");
+        shardkv::Engine engine(dir/"engine");
+        RaftStateMachine machine(engine,applied,snapshots,configurations);
+        AppendEntriesHandler append(metadata,log,commit,machine);
+        require(metadata.state().current_term==2&&metadata.state().voted_for=="node-b",
+                "restart must retain the highest durable term and vote");
+        require(commit.value()==1&&applied.value()==1,
+                "restart must replay exactly the committed prefix before serving RPCs");
+        require(engine.get("committed")=="durable"&&!engine.get("orphan"),
+                "restart must apply committed data and ignore the uncommitted suffix");
+
+        const auto response=append.handle({3,"node-c",1,1,{{3,"SET recovered replacement"}},2});
+        require(response.success&&response.match_index==2,
+                "a new leader must replace a conflicting uncommitted suffix after restart");
+        require(engine.get("recovered")=="replacement"&&!engine.get("orphan"),
+                "suffix repair must apply replacement data without exposing the discarded command");
+        require(log.last_index()==2&&log.term_at(2)==3&&commit.value()==2&&applied.value()==2,
+                "repaired log, commit index, and applied index must converge durably");
+    }
+}
+
+void test_raft_snapshot_crash_window_recovery(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto dir=root/"raft-snapshot-crash-window";
+    std::filesystem::create_directories(dir);
+    const auto child=::fork();
+    if(child<0) throw std::runtime_error("fork failed for snapshot crash-window test");
+    if(child==0) {
+        try {
+            shardkv::Engine engine(dir/"engine");
+            engine.put("snapshot-survivor","persisted");
+            RaftCommitIndexStore applied(dir/"applied.bin");
+            applied.persist(3);
+            RaftLog log(dir/"raft.log");
+            log.replace_suffix(1,{{1,"SET one value"},{2,"SET two value"},{3,"SET three value"}});
+            RaftSnapshotStore snapshots(dir/"snapshot.bin");
+            RaftStateMachine machine(engine,applied,snapshots);
+            (void)machine.create_snapshot(log,snapshots);
+            // Crash after the snapshot's atomic publish, before log compaction.
+            ::_exit(0);
+        } catch(...) { ::_exit(92); }
+    }
+    int status=0;
+    require(::waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0,
+            "snapshot writer must crash after publishing a durable snapshot");
+
+    shardkv::Engine engine(dir/"engine");
+    RaftCommitIndexStore applied(dir/"applied.bin");
+    RaftSnapshotStore snapshots(dir/"snapshot.bin");
+    RaftStateMachine recovered(engine,applied,snapshots);
+    RaftLog log(dir/"raft.log");
+    require(snapshots.load().has_value()&&snapshots.load()->last_included_index==3,
+            "restart must discover the snapshot published before the crash");
+    require(applied.value()==3&&engine.get("snapshot-survivor")=="persisted",
+            "snapshot recovery must restore state and last-applied consistently");
+    require(log.base_index()==0&&log.last_index()==3,
+            "the test must preserve the pre-compaction log crash window");
+    log.compact_prefix(3,log.term_at(3));
+    require(log.base_index()==3&&log.last_index()==3,
+            "recovered snapshot boundary must permit safe log compaction");
+}
+
+void test_raft_persistent_store_corruption_rejection(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto dir=root/"raft-corruption-matrix";
+    std::filesystem::create_directories(dir);
+    const auto corrupt_last_byte=[](const std::filesystem::path& path) {
+        std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+        if(!file) throw std::runtime_error("cannot open persistence fixture for corruption");
+        file.seekg(-1,std::ios::end);
+        char byte{};
+        file.read(&byte,1);
+        if(!file) throw std::runtime_error("cannot read persistence fixture tail");
+        byte=static_cast<char>(byte^0x5a);
+        file.seekp(-1,std::ios::end);
+        file.write(&byte,1);
+        file.flush();
+        if(!file) throw std::runtime_error("cannot corrupt persistence fixture");
+    };
+    {
+        RaftMetadataStore store(dir/"metadata-valid.bin");
+        store.persist(7,std::string("candidate"));
+    }
+    {
+        RaftLog store(dir/"log-valid.bin");
+        store.replace_suffix(1,{{1,"SET checksum value"}});
+    }
+    {
+        RaftCommitIndexStore store(dir/"commit-valid.bin");
+        store.persist(1);
+    }
+    {
+        RaftSnapshotStore store(dir/"snapshot-valid.bin");
+        store.persist({1,1,{1,2,3,4,5}});
+    }
+    const std::array<std::pair<std::string,std::filesystem::path>,4> fixtures{{
+        {"metadata",dir/"metadata-valid.bin"},{"log",dir/"log-valid.bin"},
+        {"commit index",dir/"commit-valid.bin"},{"snapshot",dir/"snapshot-valid.bin"}}};
+    for(const auto& [name,source]:fixtures) {
+        auto damaged=dir/(name+"-damaged.bin");
+        std::filesystem::copy_file(source,damaged,std::filesystem::copy_options::overwrite_existing);
+        corrupt_last_byte(damaged);
+        bool rejected=false;
+        try {
+            if(name=="metadata") { RaftMetadataStore store(damaged); }
+            else if(name=="log") { RaftLog store(damaged); }
+            else if(name=="commit index") { RaftCommitIndexStore store(damaged); }
+            else { RaftSnapshotStore store(damaged); }
+        } catch(const std::runtime_error&) { rejected=true; }
+        require(rejected,"corrupt durable Raft "+name+" must fail closed during recovery");
+    }
+}
+
+
 int main() {
     const auto root = std::filesystem::temp_directory_path() / "shardkv-test-data";
     const auto dir = root / "storage";
@@ -887,6 +1030,9 @@ int main() {
     std::vector<pid_t> gateway_children;
     try {
         test_raft_joint_configuration();
+        test_raft_process_crash_recovery_and_suffix_repair(root);
+        test_raft_snapshot_crash_window_recovery(root);
+        test_raft_persistent_store_corruption_rejection(root);
         test_raft_unavailable_follower_catchup(root/"raft-unavailable-follower");
         test_live_joint_membership_replacement_and_restart(root);
         test_joint_configuration_leader_failover_and_resume(root);
