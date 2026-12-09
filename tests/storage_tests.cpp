@@ -120,6 +120,114 @@ struct TestRaftRuntimeNode {
                   std::chrono::milliseconds(1000), std::chrono::milliseconds(2000),
                   std::chrono::milliseconds(25), snapshot_threshold, &transfers, &configurations) {}
 };
+
+class DelayedRaftProxy {
+public:
+    DelayedRaftProxy(std::uint16_t target_port, std::chrono::milliseconds delay)
+        : target_port_(target_port), delay_(delay) {
+        listener_=::socket(AF_INET,SOCK_STREAM,0);
+        if(listener_<0) throw std::runtime_error("delay proxy socket creation failed");
+        int reuse=1;(void)::setsockopt(listener_,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
+        sockaddr_in address{};address.sin_family=AF_INET;
+        address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);address.sin_port=0;
+        if(::bind(listener_,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0 ||
+           ::listen(listener_,16)<0) {
+            ::close(listener_);listener_=-1;
+            throw std::runtime_error("delay proxy bind/listen failed");
+        }
+        socklen_t length=sizeof(address);
+        if(::getsockname(listener_,reinterpret_cast<sockaddr*>(&address),&length)<0) {
+            ::close(listener_);listener_=-1;
+            throw std::runtime_error("delay proxy getsockname failed");
+        }
+        port_=ntohs(address.sin_port);
+        accept_thread_=std::thread([this]{accept_loop();});
+    }
+    ~DelayedRaftProxy(){stop();}
+    DelayedRaftProxy(const DelayedRaftProxy&)=delete;
+    DelayedRaftProxy& operator=(const DelayedRaftProxy&)=delete;
+    std::uint16_t port() const noexcept{return port_;}
+    void stop() noexcept {
+        if(stopping_.exchange(true))return;
+        if(listener_>=0){(void)::shutdown(listener_,SHUT_RDWR);::close(listener_);listener_=-1;}
+        if(accept_thread_.joinable())accept_thread_.join();
+        {
+            std::lock_guard lock(mutex_);
+            for(const int fd:active_) (void)::shutdown(fd,SHUT_RDWR);
+        }
+        for(auto& worker:workers_)if(worker.joinable())worker.join();
+        workers_.clear();
+    }
+private:
+    void accept_loop() {
+        while(!stopping_) {
+            pollfd ready{listener_,POLLIN,0};
+            const int rc=::poll(&ready,1,100);
+            if(rc<0){if(errno==EINTR)continue;break;}
+            if(rc==0)continue;
+            if(!(ready.revents&POLLIN))break;
+            const int client=::accept(listener_,nullptr,nullptr);
+            if(client<0){if(errno==EINTR||errno==EAGAIN)continue;break;}
+            std::lock_guard lock(mutex_);
+            active_.push_back(client);
+            workers_.emplace_back([this,client]{forward(client);});
+        }
+    }
+    void forward(int client) noexcept {
+        int upstream=-1;
+        try {
+            std::this_thread::sleep_for(delay_);
+            if(stopping_)throw std::runtime_error("proxy stopping");
+            upstream=::socket(AF_INET,SOCK_STREAM,0);
+            if(upstream<0)throw std::runtime_error("proxy upstream socket failed");
+            timeval timeout{3,0};
+            (void)::setsockopt(upstream,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+            (void)::setsockopt(upstream,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+            sockaddr_in target{};target.sin_family=AF_INET;
+            target.sin_addr.s_addr=htonl(INADDR_LOOPBACK);target.sin_port=htons(target_port_);
+            if(::connect(upstream,reinterpret_cast<sockaddr*>(&target),sizeof(target))<0)
+                throw std::runtime_error("proxy upstream connect failed");
+            pollfd descriptors[2]{{client,POLLIN,0},{upstream,POLLIN,0}};
+            while(!stopping_) {
+                const int rc=::poll(descriptors,2,100);
+                if(rc<0){if(errno==EINTR)continue;break;}
+                if(rc==0)continue;
+                bool closed=false;
+                for(int i=0;i<2;++i) {
+                    if(descriptors[i].revents&(POLLERR|POLLHUP|POLLNVAL)){closed=true;break;}
+                    if(descriptors[i].revents&POLLIN) {
+                        char buffer[65536];
+                        const int from=i==0?client:upstream;
+                        const int to=i==0?upstream:client;
+                        const auto n=::recv(from,buffer,sizeof(buffer),0);
+                        if(n<=0){closed=true;break;}
+                        std::size_t sent=0;
+                        while(sent<static_cast<std::size_t>(n)) {
+                            const auto written=::send(to,buffer+sent,static_cast<std::size_t>(n)-sent,MSG_NOSIGNAL);
+                            if(written<=0){closed=true;break;}
+                            sent+=static_cast<std::size_t>(written);
+                        }
+                        if(closed)break;
+                    }
+                }
+                if(closed)break;
+            }
+        } catch(...) {}
+        if(upstream>=0)::close(upstream);
+        ::close(client);
+        std::lock_guard lock(mutex_);
+        std::erase(active_,client);
+    }
+    std::uint16_t target_port_{0},port_{0};
+    std::chrono::milliseconds delay_;
+    int listener_{-1};
+    std::atomic<bool> stopping_{false};
+    std::thread accept_thread_;
+    std::mutex mutex_;
+    std::vector<int> active_;
+    std::vector<std::thread> workers_;
+};
+
 }
 
 
@@ -168,6 +276,121 @@ void test_raft_unavailable_follower_catchup(const std::filesystem::path& root) {
     require(isolated->engine.get("before-partition")=="baseline",
             "reconnected follower must retain the pre-partition committed state");
     n1.runtime.stop(); n2.runtime.stop(); n3.runtime.stop();
+}
+
+
+void test_raft_symmetric_partition_and_healing(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto p1=unused_port(),p2=unused_port(),p3=unused_port(),blackhole=unused_port();
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    TestRaftRuntimeNode n1(root/"partition-n1","n1",{"n2","n3"},
+        {{"n2",endpoint(p2)},{"n3",endpoint(p3)}},p1);
+    TestRaftRuntimeNode n2(root/"partition-n2","n2",{"n1","n3"},
+        {{"n1",endpoint(p1)},{"n3",endpoint(p3)}},p2);
+    TestRaftRuntimeNode n3(root/"partition-n3","n3",{"n1","n2"},
+        {{"n1",endpoint(p1)},{"n2",endpoint(p2)}},p3);
+    n1.runtime.start();n2.runtime.start();n3.runtime.start();
+    const auto election_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    while(std::chrono::steady_clock::now()<election_deadline &&
+          static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+          static_cast<int>(n3.runtime.is_leader())!=1)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+            static_cast<int>(n3.runtime.is_leader())==1,
+            "partition test cluster must elect exactly one leader");
+    TestRaftRuntimeNode* leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
+    TestRaftRuntimeNode* isolated=leader==&n1?&n3:&n1;
+    TestRaftRuntimeNode* survivor=leader!=&n2&&isolated!=&n2?&n2:
+        (leader!=&n1&&isolated!=&n1?&n1:&n3);
+    const auto id=[](TestRaftRuntimeNode* node){return node==nullptr?std::string{}:
+        (node->runtime.listen_port()==p1?std::string("n1"):
+         node->runtime.listen_port()==p2?std::string("n2"):std::string("n3"));};
+    const auto port_for=[&](const std::string& peer){return peer=="n1"?p1:(peer=="n2"?p2:p3);};
+    const std::string isolated_id=id(isolated);
+    const std::string leader_id=id(leader);
+    const std::string survivor_id=id(survivor);
+    require(leader!=isolated&&survivor!=isolated&&leader!=survivor,
+            "partition test must identify three distinct nodes");
+    // Cut both directions between the isolated voter and the connected majority.
+    for(auto* node:{leader,survivor})
+        node->runtime.register_peer_endpoints({{isolated_id,endpoint(blackhole)}});
+    isolated->runtime.register_peer_endpoints({
+        {leader_id,endpoint(blackhole)},{survivor_id,endpoint(blackhole)}});
+    require(shardkv::execute_command(leader->runtime,leader->engine,
+            shardkv::parse_command("SET partition-majority committed"))=="OK",
+            "connected majority must commit writes during a symmetric partition");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    require(isolated->engine.get("partition-majority").empty(),
+            "isolated minority must not apply entries without a quorum");
+    require(leader->runtime.is_leader(),
+            "majority leader must retain leadership while isolated minority cannot form quorum");
+    // Restore all links and verify the stale follower receives the committed suffix.
+    for(auto* node:{&n1,&n2,&n3}) {
+        std::vector<RaftPeerConfig> peers;
+        for(const std::string peer:{"n1","n2","n3"})
+            if(peer!=id(node))peers.push_back({peer,endpoint(port_for(peer))});
+        node->runtime.register_peer_endpoints(std::move(peers));
+    }
+    const auto recovery_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(std::chrono::steady_clock::now()<recovery_deadline &&
+          isolated->engine.get("partition-majority")!="committed")
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(isolated->engine.get("partition-majority")=="committed",
+            "healed partition must replay the majority-committed suffix to the isolated node");
+    require(n1.engine.get("partition-majority")=="committed"&&
+            n2.engine.get("partition-majority")=="committed"&&
+            n3.engine.get("partition-majority")=="committed",
+            "all replicas must converge to the same committed value after healing");
+    n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
+}
+
+void test_raft_delayed_rpc_delivery_and_recovery(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto p1=unused_port(),p2=unused_port(),p3=unused_port();
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    TestRaftRuntimeNode n1(root/"delay-n1","n1",{"n2","n3"},
+        {{"n2",endpoint(p2)},{"n3",endpoint(p3)}},p1);
+    TestRaftRuntimeNode n2(root/"delay-n2","n2",{"n1","n3"},
+        {{"n1",endpoint(p1)},{"n3",endpoint(p3)}},p2);
+    TestRaftRuntimeNode n3(root/"delay-n3","n3",{"n1","n2"},
+        {{"n1",endpoint(p1)},{"n2",endpoint(p2)}},p3);
+    n1.runtime.start();n2.runtime.start();n3.runtime.start();
+    const auto election_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    while(std::chrono::steady_clock::now()<election_deadline &&
+          static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+          static_cast<int>(n3.runtime.is_leader())!=1)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+            static_cast<int>(n3.runtime.is_leader())==1,
+            "delayed RPC test cluster must elect exactly one leader");
+    TestRaftRuntimeNode* leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
+    TestRaftRuntimeNode* delayed=leader==&n1?&n2:&n1;
+    const auto delayed_id=delayed==&n1?std::string("n1"):(delayed==&n2?std::string("n2"):std::string("n3"));
+    DelayedRaftProxy proxy(delayed->runtime.listen_port(),std::chrono::milliseconds(300));
+    leader->runtime.register_peer_endpoints({{delayed_id,endpoint(proxy.port())}});
+    require(shardkv::execute_command(leader->runtime,leader->engine,
+            shardkv::parse_command("SET delayed-rpc delivered"))=="OK",
+            "Raft proposal must commit despite bounded delay on one follower RPC path");
+    const auto catchup_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    while(std::chrono::steady_clock::now()<catchup_deadline &&
+          delayed->engine.get("delayed-rpc")!="delivered")
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(delayed->engine.get("delayed-rpc")=="delivered",
+            "delayed follower must apply the committed entry after the delayed RPC completes");
+    // Remove the delay and verify subsequent heartbeats continue normally.
+    const auto direct_port=delayed->runtime.listen_port();
+    proxy.stop();
+    leader->runtime.register_peer_endpoints({{delayed_id,endpoint(direct_port)}});
+    require(shardkv::execute_command(leader->runtime,leader->engine,
+            shardkv::parse_command("SET after-delay recovered"))=="OK",
+            "cluster must continue committing after delayed transport is removed");
+    const auto recovery_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(std::chrono::steady_clock::now()<recovery_deadline &&
+          delayed->engine.get("after-delay")!="recovered")
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(delayed->engine.get("after-delay")=="recovered",
+            "follower replication must recover after delay injection is removed");
+    n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
 }
 
 void test_live_joint_membership_replacement_and_restart(const std::filesystem::path& root) {
@@ -1509,6 +1732,8 @@ int main() {
         test_raft_snapshot_crash_window_recovery(root);
         test_raft_persistent_store_corruption_rejection(root);
         test_raft_unavailable_follower_catchup(root/"raft-unavailable-follower");
+        test_raft_symmetric_partition_and_healing(root/"raft-symmetric-partition");
+        test_raft_delayed_rpc_delivery_and_recovery(root/"raft-delayed-rpc");
         test_live_joint_membership_replacement_and_restart(root);
         test_joint_configuration_leader_failover_and_resume(root);
         test_live_non_voter_bootstrap_and_voter_addition(root);
