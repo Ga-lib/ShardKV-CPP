@@ -1400,6 +1400,72 @@ void test_resumable_snapshot_staging(const std::filesystem::path& root) {
 }
 
 
+void test_raft_disk_write_failures_preserve_durable_state(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto dir=root/"raft-disk-write-failures";
+    std::filesystem::create_directories(dir);
+    const auto inject_temp_creation_failure=[](const std::filesystem::path& target,
+                                                const auto& operation,
+                                                const char* message) {
+        const auto blocker=std::filesystem::path(target.string()+".tmp."+std::to_string(::getpid()));
+        std::filesystem::remove_all(blocker);
+        std::filesystem::create_directory(blocker);
+        bool failed=false;
+        try { operation(); }
+        catch(const std::exception&) { failed=true; }
+        std::filesystem::remove_all(blocker);
+        require(failed,message);
+    };
+
+    const auto metadata_path=dir/"metadata.bin";
+    {
+        RaftMetadataStore metadata(metadata_path);
+        metadata.persist(4,std::string("candidate-a"));
+        inject_temp_creation_failure(metadata_path,[&] {
+            metadata.persist(5,std::string("candidate-b"));
+        },"metadata persistence must surface temporary-file creation failures");
+        require(metadata.state().current_term==4&&metadata.state().voted_for=="candidate-a",
+                "failed metadata publication must not change in-memory term or vote");
+    }
+    {
+        RaftMetadataStore recovered(metadata_path);
+        require(recovered.state().current_term==4&&recovered.state().voted_for=="candidate-a",
+                "metadata restart must retain the last successfully published term and vote");
+    }
+
+    const auto log_path=dir/"raft.log";
+    {
+        RaftLog log(log_path);
+        log.replace_suffix(1,{{1,"SET durable baseline"}});
+        inject_temp_creation_failure(log_path,[&] {
+            log.replace_suffix(2,{{2,"SET must-not-appear value"}});
+        },"Raft log append must surface temporary-file creation failures");
+        require(log.last_index()==1&&log.entries_from(1).front().command=="SET durable baseline",
+                "failed log publication must leave the in-memory log unchanged");
+    }
+    {
+        RaftLog recovered(log_path);
+        require(recovered.last_index()==1&&recovered.entries_from(1).front().command=="SET durable baseline",
+                "log restart must retain only the last successfully published suffix");
+    }
+
+    const auto commit_path=dir/"commit.bin";
+    {
+        RaftCommitIndexStore commit(commit_path);
+        commit.persist(1);
+        inject_temp_creation_failure(commit_path,[&] {
+            commit.persist(2);
+        },"commit-index persistence must surface temporary-file creation failures");
+        require(commit.value()==1,
+                "failed commit-index publication must not advance the in-memory commit index");
+    }
+    {
+        RaftCommitIndexStore recovered(commit_path);
+        require(recovered.value()==1,
+                "commit-index restart must retain the last successfully published index");
+    }
+}
+
 void test_raft_process_crash_recovery_and_suffix_repair(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto dir=root/"raft-process-crash";
@@ -2019,7 +2085,7 @@ int main() {
     std::vector<pid_t> gateway_children;
     try {
         test_raft_joint_configuration();
-        test_raft_process_crash_recovery_and_suffix_repair(root);
+        test_raft_disk_write_failures_preserve_durable_state(root);\n        test_raft_process_crash_recovery_and_suffix_repair(root);
         test_raft_vote_persistence_across_crash(root);
         test_raft_sigkill_during_live_replication(root);
         test_raft_independent_node_sigkill_and_catchup(root/"raft-independent-node-sigkill");
