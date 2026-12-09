@@ -558,19 +558,21 @@ void test_raft_reordered_append_entries_preserves_committed_suffix(const std::fi
     AppendEntriesRequest older{1,"n1",0,0,first_batch,0};
     AppendEntriesRequest newer{1,"n1",0,0,second_batch,2};
     std::optional<AppendEntriesResponse> older_response,newer_response;
-    std::exception_ptr older_error,newer_error;
+    std::string older_error,newer_error;
     std::thread older_sender([&]{
-        try{older_response=send_append_entries(routed,older);}catch(...){older_error=std::current_exception();}
+        try{older_response=send_append_entries(routed,older);}catch(const std::exception& e){older_error=e.what();}catch(...){older_error="unknown older RPC failure";}
     });
     require(proxy.wait_for_first_request(std::chrono::seconds(2)),
             "reordering proxy must capture the first complete RPC before accepting the second");
     std::thread newer_sender([&]{
-        try{newer_response=send_append_entries(routed,newer);}catch(...){newer_error=std::current_exception();}
+        try{newer_response=send_append_entries(routed,newer);}catch(const std::exception& e){newer_error=e.what();}catch(...){newer_error="unknown newer RPC failure";}
     });
     older_sender.join();newer_sender.join();
     require(proxy.reordered(),"proxy must deliberately forward the newer complete RPC first");
-    require(!older_error&&!newer_error,
-            "both reordered AppendEntries RPCs must receive valid responses");
+    if(!older_error.empty()||!newer_error.empty()) {
+        std::cerr<<"reordered RPC errors: older="<<older_error<<" newer="<<newer_error<<"\\n";
+        throw std::runtime_error("both reordered AppendEntries RPCs must receive valid responses");
+    }
     require(older_response&&older_response->success&&newer_response&&newer_response->success,
             "follower must accept the newer batch followed by its older matching prefix");
     require(follower.log.last_index()==2,
