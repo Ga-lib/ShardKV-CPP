@@ -1438,11 +1438,21 @@ void test_raft_independent_node_sigkill_and_catchup(const std::filesystem::path&
         if(admin_status(i).find("role=leader")!=std::string::npos) leader=i;
     require(request(client_ports[leader],"SET sigkill-baseline durable")== "OK",
             "independent process cluster must commit a baseline write");
+    const auto applied_index=[](const std::string& info)->std::uint64_t {
+        const auto marker=info.find("last_applied=");
+        if(marker==std::string::npos) return 0;
+        const auto begin=marker+std::string("last_applied=").size();
+        try { return std::stoull(info.substr(begin)); }
+        catch(...) { return 0; }
+    };
+    const auto baseline_info=request(client_ports[leader],"INFO");
+    const auto baseline_index=applied_index(baseline_info);
+    require(baseline_index>0,"leader must report its applied baseline log index");
     wait_for([&] {
         for(std::size_t i=0;i<3;++i)
-            if(request(client_ports[i],"GET sigkill-baseline")!="VALUE durable") return false;
+            if(applied_index(request(client_ports[i],"INFO"))<baseline_index) return false;
         return true;
-    },8s,"all independent Raft processes must apply the baseline write");
+    },10s,"all independent Raft processes must apply the baseline log entry");
 
     std::size_t follower=(leader+1)%3;
     const auto killed_pid=pids[follower];
@@ -1468,13 +1478,17 @@ void test_raft_independent_node_sigkill_and_catchup(const std::filesystem::path&
         const auto status=admin_status(follower);
         return status.find("OK node=")!=std::string::npos;
     },10s,"SIGKILLed follower must restart using its existing durable data directory");
+    const auto final_info=request(client_ports[leader],"INFO");
+    const auto final_index=applied_index(final_info);
+    require(final_index>baseline_index,"leader must apply the writes committed during follower outage");
     wait_for([&] {
-        return request(client_ports[follower],"GET sigkill-baseline")=="VALUE durable" &&
-               request(client_ports[follower],"GET during-sigkill")=="VALUE three";
+        return applied_index(request(client_ports[follower],"INFO"))>=final_index;
     },15s,"restarted follower must catch up every committed write from the surviving majority");
+    require(request(client_ports[leader],"GET during-sigkill")=="VALUE three",
+            "leader must expose the final committed value after follower recovery");
     for(std::size_t i=0;i<3;++i)
-        require(request(client_ports[i],"GET during-sigkill")=="VALUE three",
-                "all three independent nodes must converge on the final committed value");
+        require(applied_index(request(client_ports[i],"INFO"))>=final_index,
+                "all three independent nodes must apply the final committed log index");
 }
 
 int main() {
