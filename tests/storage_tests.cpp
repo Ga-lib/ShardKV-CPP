@@ -23,6 +23,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <poll.h>
 #include <cstdint>
 #include <filesystem>
@@ -257,6 +258,10 @@ public:
     ReorderingRaftProxy& operator=(const ReorderingRaftProxy&)=delete;
     std::uint16_t port()const noexcept{return port_;}
     bool reordered()const noexcept{return reordered_.load();}
+    bool wait_for_first_request(std::chrono::milliseconds timeout) {
+        std::unique_lock lock(mutex_);
+        return cv_.wait_for(lock,timeout,[&]{return !pending_.empty()||stopping_.load();})&&!pending_.empty();
+    }
     void stop()noexcept {
         if(stopping_.exchange(true))return;
         if(listener_>=0){(void)::shutdown(listener_,SHUT_RDWR);::close(listener_);listener_=-1;}
@@ -323,7 +328,7 @@ private:
             std::unique_lock lock(mutex_);
             pending_.push_back({client,std::move(frame)});
             if(pending_.size()==2&&!dispatching_) {
-                dispatching_=true;pair=pending_;
+                dispatching_=true;reordered_.store(true);pair=pending_;
             } else {
                 cv_.wait_for(lock,std::chrono::seconds(2),[&]{return completed_||stopping_;});
                 return;
@@ -540,7 +545,7 @@ void test_raft_delayed_rpc_delivery_and_recovery(const std::filesystem::path& ro
 
 void test_raft_reordered_append_entries_preserves_committed_suffix(const std::filesystem::path& root) {
     using namespace shardkv::replication;
-    const auto follower_port=unused_port(),proxy_target=unused_port();
+    const auto follower_port=unused_port();
     const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
     TestRaftRuntimeNode follower(root/"reordered-follower","n3",{"n1","n2"},
         {{"n1",endpoint(unused_port())},{"n2",endpoint(unused_port())}},follower_port);
@@ -557,16 +562,13 @@ void test_raft_reordered_append_entries_preserves_committed_suffix(const std::fi
     std::thread older_sender([&]{
         try{older_response=send_append_entries(routed,older);}catch(...){older_error=std::current_exception();}
     });
-    const auto first_arrival=std::chrono::steady_clock::now()+std::chrono::seconds(2);
-    while(std::chrono::steady_clock::now()<first_arrival) {
-        std::lock_guard lock(proxy.mutex_for_test());
-        if(proxy.pending_count_for_test()==1)break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
+    require(proxy.wait_for_first_request(std::chrono::seconds(2)),
+            "reordering proxy must capture the first complete RPC before accepting the second");
     std::thread newer_sender([&]{
         try{newer_response=send_append_entries(routed,newer);}catch(...){newer_error=std::current_exception();}
     });
     older_sender.join();newer_sender.join();
+    require(proxy.reordered(),"proxy must deliberately forward the newer complete RPC first");
     require(!older_error&&!newer_error,
             "both reordered AppendEntries RPCs must receive valid responses");
     require(older_response&&older_response->success&&newer_response&&newer_response->success,
