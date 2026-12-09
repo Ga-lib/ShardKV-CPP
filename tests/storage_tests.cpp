@@ -1094,6 +1094,146 @@ void test_raft_vote_persistence_across_crash(const std::filesystem::path& root) 
 }
 
 
+
+void test_raft_sigkill_during_live_replication(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const std::array<std::uint16_t,3> ports{unused_port(),unused_port(),unused_port()};
+    const std::array<std::string,3> ids{"live1","live2","live3"};
+    const std::array<std::filesystem::path,3> dirs{
+        root/"sigkill-live-repl-1",root/"sigkill-live-repl-2",root/"sigkill-live-repl-3"};
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    int ready_pipe[2]{};
+    require(::pipe(ready_pipe)==0,"live replication crash test must create readiness pipe");
+    const auto child=::fork();
+    if(child<0) {
+        ::close(ready_pipe[0]); ::close(ready_pipe[1]);
+        throw std::runtime_error("fork failed for live replication SIGKILL test");
+    }
+    if(child==0) {
+        ::close(ready_pipe[0]);
+        try {
+            std::array<std::unique_ptr<TestRaftRuntimeNode>,3> nodes;
+            for(std::size_t i=0;i<3;++i) {
+                std::vector<std::string> peers;
+                std::vector<RaftPeerConfig> configs;
+                for(std::size_t j=0;j<3;++j) if(i!=j) {
+                    peers.push_back(ids[j]); configs.push_back({ids[j],endpoint(ports[j])});
+                }
+                nodes[i]=std::make_unique<TestRaftRuntimeNode>(dirs[i],ids[i],peers,configs,ports[i]);
+                nodes[i]->runtime.start();
+            }
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(12);
+            std::size_t leader_index=3;
+            while(std::chrono::steady_clock::now()<deadline) {
+                std::size_t count=0;
+                for(std::size_t i=0;i<3;++i) if(nodes[i]->runtime.is_leader()) {
+                    leader_index=i; ++count;
+                }
+                if(count==1) break;
+                leader_index=3;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if(leader_index==3) ::_exit(101);
+            auto& leader=*nodes[leader_index];
+            const auto baseline=leader.runtime.propose("SET live-baseline durable",std::chrono::seconds(8));
+            if(!baseline||leader.runtime.last_applied()<baseline) ::_exit(102);
+            const auto followers=[&] {
+                std::array<std::size_t,2> result{}; std::size_t n=0;
+                for(std::size_t i=0;i<3;++i) if(i!=leader_index) result[n++]=i;
+                return result;
+            }();
+            const auto baseline_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(6);
+            while(std::chrono::steady_clock::now()<baseline_deadline &&
+                  (nodes[followers[0]]->runtime.last_applied()<baseline ||
+                   nodes[followers[1]]->runtime.last_applied()<baseline))
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if(nodes[followers[0]]->runtime.last_applied()<baseline ||
+               nodes[followers[1]]->runtime.last_applied()<baseline) ::_exit(103);
+
+            // A large value keeps the append/replication path active long enough
+            // for the parent to terminate this live cluster process with SIGKILL.
+            const std::string payload(512*1024,'x');
+            std::thread writer([&] {
+                try { (void)leader.runtime.propose("SET live-inflight "+payload,std::chrono::seconds(20)); }
+                catch(...) {}
+            });
+            const auto replication_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+            bool replicated=false;
+            while(std::chrono::steady_clock::now()<replication_deadline) {
+                if(leader.log.last_index()>baseline &&
+                   (nodes[followers[0]]->log.last_index()>baseline ||
+                    nodes[followers[1]]->log.last_index()>baseline)) {
+                    replicated=true; break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if(!replicated) ::_exit(104);
+            const char marker='R';
+            if(::write(ready_pipe[1],&marker,1)!=1) ::_exit(105);
+            // Do not stop runtimes or join the writer: parent SIGKILLs us now.
+            for(;;) ::pause();
+        } catch(...) { ::_exit(106); }
+    }
+    ::close(ready_pipe[1]);
+    char marker{};
+    const auto received=::read(ready_pipe[0],&marker,1);
+    ::close(ready_pipe[0]);
+    require(received==1&&marker=='R',
+            "test cluster must confirm a proposal reached a follower during live replication");
+    require(::kill(child,SIGKILL)==0,
+            "parent must SIGKILL the live Raft cluster during its replication workload");
+    int status=0;
+    require(::waitpid(child,&status,0)==child&&WIFSIGNALED(status)&&WTERMSIG(status)==SIGKILL,
+            "live replication process must terminate specifically by SIGKILL");
+
+    // Reopen all three independently persisted replicas and let Raft reconcile
+    // whichever side of the commit boundary the interrupted proposal reached.
+    std::array<std::unique_ptr<TestRaftRuntimeNode>,3> recovered;
+    for(std::size_t i=0;i<3;++i) {
+        std::vector<std::string> peers;
+        std::vector<RaftPeerConfig> configs;
+        for(std::size_t j=0;j<3;++j) if(i!=j) {
+            peers.push_back(ids[j]); configs.push_back({ids[j],endpoint(ports[j])});
+        }
+        recovered[i]=std::make_unique<TestRaftRuntimeNode>(dirs[i],ids[i],peers,configs,ports[i]);
+        recovered[i]->runtime.start();
+    }
+    const auto election_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(15);
+    while(std::chrono::steady_clock::now()<election_deadline) {
+        std::size_t leaders=0;
+        for(const auto& node:recovered) if(node->runtime.is_leader()) ++leaders;
+        if(leaders==1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::size_t new_leader=3;
+    for(std::size_t i=0;i<3;++i) if(recovered[i]->runtime.is_leader()) new_leader=i;
+    require(new_leader<3,"recovered cluster must elect exactly one leader after SIGKILL");
+    const auto recovery_write=recovered[new_leader]->runtime.propose(
+        "SET after-live-crash recovered",std::chrono::seconds(10));
+    require(recovery_write>0,"recovered leader must commit a fresh write after reconciliation");
+    const auto convergence_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(12);
+    while(std::chrono::steady_clock::now()<convergence_deadline) {
+        bool converged=true;
+        for(const auto& node:recovered)
+            if(node->runtime.last_applied()<recovery_write) converged=false;
+        if(converged) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    for(const auto& node:recovered) {
+        require(node->runtime.last_applied()>=recovery_write,
+                "every restarted replica must apply the post-crash committed prefix");
+        require(node->engine.get("live-baseline")=="durable",
+                "all replicas must retain data committed before the live replication crash");
+        require(node->engine.get("after-live-crash")=="recovered",
+                "all replicas must converge on the first post-crash committed write");
+    }
+    const auto interrupted_value=recovered[0]->engine.get("live-inflight");
+    for(std::size_t i=1;i<3;++i)
+        require(recovered[i]->engine.get("live-inflight")==interrupted_value,
+                "the interrupted proposal must be either consistently committed or consistently absent");
+    for(auto& node:recovered) node->runtime.stop();
+}
+
 void test_raft_leader_loss_failover_committed_consistency(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const std::array<std::uint16_t,3> ports{unused_port(),unused_port(),unused_port()};
@@ -1203,7 +1343,7 @@ int main() {
         test_raft_joint_configuration();
         test_raft_process_crash_recovery_and_suffix_repair(root);
         test_raft_vote_persistence_across_crash(root);
-        test_raft_leader_loss_failover_committed_consistency(root);
+        test_raft_sigkill_during_live_replication(root);\n        test_raft_leader_loss_failover_committed_consistency(root);
         test_raft_snapshot_crash_window_recovery(root);
         test_raft_persistent_store_corruption_rejection(root);
         test_raft_unavailable_follower_catchup(root/"raft-unavailable-follower");
