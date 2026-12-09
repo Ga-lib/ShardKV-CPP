@@ -556,8 +556,12 @@ void test_raft_reordered_append_entries_preserves_committed_suffix(const std::fi
     const std::vector<RaftLogEntry> first_batch{{1,"SET reordered-key first"}};
     const std::vector<RaftLogEntry> second_batch{
         {1,"SET reordered-key first"},{1,"SET reordered-key second"}};
-    AppendEntriesRequest older{1,"n1",0,0,first_batch,0};
-    AppendEntriesRequest newer{1,"n1",0,0,second_batch,2};
+    // The isolated test follower may advance its term while waiting for RPCs.
+    // Use a term safely above its local election term so both reordered messages
+    // represent the same current leader rather than stale traffic.
+    const auto rpc_term=follower.node.current_term()+100;
+    AppendEntriesRequest older{rpc_term,"n1",0,0,first_batch,0};
+    AppendEntriesRequest newer{rpc_term,"n1",0,0,second_batch,2};
     std::optional<AppendEntriesResponse> older_response,newer_response;
     std::string older_error,newer_error;
     std::thread older_sender([&]{
