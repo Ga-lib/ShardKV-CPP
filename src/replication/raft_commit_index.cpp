@@ -85,14 +85,36 @@ void RaftCommitIndexStore::persist(std::uint64_t commit_index) {
     bytes[15] = static_cast<std::uint8_t>(checksum);
 
     const auto temp = path_.string() + ".tmp." + std::to_string(::getpid());
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("cannot create temporary Raft commit index");
-        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        out.flush();
-        if (!out) throw std::runtime_error("cannot write Raft commit index");
-        out.close();
-        if (!out) throw std::runtime_error("cannot close Raft commit index");
+    int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft commit index");
+    try {
+        std::size_t offset = 0;
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+        if (bytes.size() > 1) {
+            const auto prefix = std::max<std::size_t>(1, bytes.size() / 2);
+            const auto count = ::write(fd, bytes.data(), prefix);
+            if (count < 0) throw std::system_error(errno, std::generic_category(), "write temporary Raft commit index");
+            offset = static_cast<std::size_t>(count);
+            test_hooks::maybe_fail(test_hooks::FailurePoint::ShortWrite, "injected short Raft commit-index write");
+        }
+#endif
+        while (offset < bytes.size()) {
+            const auto count = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+            if (count < 0) { if (errno == EINTR) continue; throw std::system_error(errno, std::generic_category(), "write temporary Raft commit index"); }
+            if (count == 0) throw std::runtime_error("short write while publishing Raft commit index");
+            offset += static_cast<std::size_t>(count);
+        }
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+        try { test_hooks::maybe_fail(test_hooks::FailurePoint::Close, "injected Raft commit-index close failure"); }
+        catch (...) { (void)::close(fd); fd = -1; throw; }
+#endif
+        if (::close(fd) < 0) { fd = -1; throw std::system_error(errno, std::generic_category(), "close temporary Raft commit index"); }
+        fd = -1;
+    } catch (...) {
+        if (fd >= 0) (void)::close(fd);
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
+        throw;
     }
     sync_path(temp);
     std::error_code ec;

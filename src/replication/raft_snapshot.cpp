@@ -80,19 +80,18 @@ std::uint32_t crc32_update(std::uint32_t crc, const std::uint8_t* data, std::siz
     return crc;
 }
 void write_all(int fd, const std::uint8_t* data, std::size_t size) {
-    std::size_t offset=0;
-    while(offset<size) {
-        const auto count=::write(fd,data+offset,size-offset);
-        if(count<0&&errno==EINTR)continue;
-        if(count<=0)throw std::system_error(errno,std::generic_category(),"write Raft snapshot");
-        offset+=static_cast<std::size_t>(count);
-    }
-}
-
-void write_all(int fd, const std::vector<std::uint8_t>& bytes) {
     std::size_t offset = 0;
-    while (offset < bytes.size()) {
-        const auto count = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+    if (size > 1) {
+        const auto prefix = std::max<std::size_t>(1, size / 2);
+        const auto count = ::write(fd, data, prefix);
+        if (count < 0) throw std::system_error(errno, std::generic_category(), "write temporary Raft snapshot");
+        offset = static_cast<std::size_t>(count);
+        test_hooks::maybe_fail(test_hooks::FailurePoint::ShortWrite, "injected short Raft snapshot write");
+    }
+#endif
+    while (offset < size) {
+        const auto count = ::write(fd, data + offset, size - offset);
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) throw std::system_error(errno, std::generic_category(), "write Raft snapshot");
         offset += static_cast<std::size_t>(count);
@@ -144,6 +143,9 @@ void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
 #endif
         if (::fsync(fd) < 0)
             throw std::system_error(errno, std::generic_category(), "fsync temporary Raft snapshot");
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+        test_hooks::maybe_fail(test_hooks::FailurePoint::Close, "injected Raft snapshot close failure");
+#endif
         if (::close(fd) < 0)
             throw std::system_error(errno, std::generic_category(), "close temporary Raft snapshot");
     } catch (...) {

@@ -102,15 +102,36 @@ void RaftMetadataStore::persist(std::uint64_t term, std::optional<std::string> v
 
     const auto bytes = encode(term, voted_for);
     const auto temp = path_.string() + ".tmp." + std::to_string(::getpid());
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("cannot create temporary Raft metadata file");
-        out.write(reinterpret_cast<const char*>(bytes.data()),
-                  static_cast<std::streamsize>(bytes.size()));
-        out.flush();
-        if (!out) throw std::runtime_error("cannot write Raft metadata file");
-        out.close();
-        if (!out) throw std::runtime_error("cannot close Raft metadata file");
+    int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft metadata");
+    try {
+        std::size_t offset = 0;
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+        if (bytes.size() > 1) {
+            const auto prefix = std::max<std::size_t>(1, bytes.size() / 2);
+            const auto count = ::write(fd, bytes.data(), prefix);
+            if (count < 0) throw std::system_error(errno, std::generic_category(), "write temporary Raft metadata");
+            offset = static_cast<std::size_t>(count);
+            test_hooks::maybe_fail(test_hooks::FailurePoint::ShortWrite, "injected short Raft metadata write");
+        }
+#endif
+        while (offset < bytes.size()) {
+            const auto count = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+            if (count < 0) { if (errno == EINTR) continue; throw std::system_error(errno, std::generic_category(), "write temporary Raft metadata"); }
+            if (count == 0) throw std::runtime_error("short write while publishing Raft metadata");
+            offset += static_cast<std::size_t>(count);
+        }
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+        try { test_hooks::maybe_fail(test_hooks::FailurePoint::Close, "injected Raft metadata close failure"); }
+        catch (...) { (void)::close(fd); fd = -1; throw; }
+#endif
+        if (::close(fd) < 0) { fd = -1; throw std::system_error(errno, std::generic_category(), "close temporary Raft metadata"); }
+        fd = -1;
+    } catch (...) {
+        if (fd >= 0) (void)::close(fd);
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
+        throw;
     }
     sync_path(temp);
     std::error_code ec;

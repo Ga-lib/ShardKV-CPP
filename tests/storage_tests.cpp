@@ -1554,27 +1554,100 @@ void test_raft_fsync_and_rename_failures_preserve_recoverable_state(
         }
     }
 
-    // Short writes and close errors occur before fsync/rename. The old
-    // published log must remain intact, and incomplete temporary files are removed.
-    for(const auto point : {test_hooks::FailurePoint::ShortWrite,test_hooks::FailurePoint::Close}) {
-        const auto path=dir/(point==test_hooks::FailurePoint::ShortWrite?"log-short-write.bin":"log-close-error.bin");
+    // Short writes and close failures must leave each durable store's old
+    // published state intact and remove every incomplete temporary file.
+    for (const auto point : {test_hooks::FailurePoint::ShortWrite, test_hooks::FailurePoint::Close}) {
         {
-            RaftLog store(path);
-            store.replace_suffix(1,{{1,"SET stable baseline"}});
-            test_hooks::fail_next(point);
-            bool failed=false;
-            try { store.replace_suffix(2,{{2,"SET incomplete value"}}); }
-            catch(const std::exception&) { failed=true; }
-            test_hooks::fail_next(test_hooks::FailurePoint::None);
-            require(failed,"Raft log must surface injected short-write and close failures");
-            require(store.last_index()==1&&store.entries_from(1).front().command=="SET stable baseline",
-                    "failed short write or close must not change the in-memory Raft log");
-            require(!std::filesystem::exists(path.string()+".tmp."+std::to_string(::getpid())),
-                    "failed Raft log publication must remove its incomplete temporary file");
+            const auto path = dir / (point == test_hooks::FailurePoint::ShortWrite
+                ? "metadata-short-close.bin" : "metadata-close-error.bin");
+            {
+                RaftMetadataStore store(path);
+                store.persist(2, std::string("stable-candidate"));
+                test_hooks::fail_next(point);
+                bool failed = false;
+                try { store.persist(3, std::string("incomplete-candidate")); }
+                catch (const std::exception&) { failed = true; }
+                test_hooks::fail_next(test_hooks::FailurePoint::None);
+                require(failed, "Raft metadata must surface short-write and close failures");
+                require(store.state().current_term == 2 && store.state().voted_for == "stable-candidate",
+                        "metadata state must remain unchanged after a pre-publication failure");
+                require(!std::filesystem::exists(path.string() + ".tmp." + std::to_string(::getpid())),
+                        "metadata failure must remove its incomplete temporary file");
+            }
+            RaftMetadataStore recovered(path);
+            require(recovered.state().current_term == 2 && recovered.state().voted_for == "stable-candidate",
+                    "metadata restart must recover the old state after short-write or close failure");
         }
-        RaftLog recovered(path);
-        require(recovered.last_index()==1&&recovered.entries_from(1).front().command=="SET stable baseline",
-                "restart must recover the previous Raft log after short-write or close failure");
+        {
+            const auto path = dir / (point == test_hooks::FailurePoint::ShortWrite
+                ? "commit-short-write.bin" : "commit-close-error.bin");
+            {
+                RaftCommitIndexStore store(path);
+                store.persist(1);
+                test_hooks::fail_next(point);
+                bool failed = false;
+                try { store.persist(2); }
+                catch (const std::exception&) { failed = true; }
+                test_hooks::fail_next(test_hooks::FailurePoint::None);
+                require(failed, "Raft commit index must surface short-write and close failures");
+                require(store.value() == 1, "commit index must not advance after a pre-publication failure");
+                require(!std::filesystem::exists(path.string() + ".tmp." + std::to_string(::getpid())),
+                        "commit-index failure must remove its incomplete temporary file");
+            }
+            RaftCommitIndexStore recovered(path);
+            require(recovered.value() == 1,
+                    "commit-index restart must recover the old value after short-write or close failure");
+        }
+        {
+            const auto path = dir / (point == test_hooks::FailurePoint::ShortWrite
+                ? "snapshot-short-write.bin" : "snapshot-close-error.bin");
+            const RaftSnapshot old_snapshot{1, 1, {1, 2, 3, 4, 5, 6}};
+            const RaftSnapshot new_snapshot{2, 2, {7, 8, 9, 10, 11, 12}};
+            {
+                RaftSnapshotStore store(path);
+                store.persist(old_snapshot);
+                test_hooks::fail_next(point);
+                bool failed = false;
+                try { store.persist(new_snapshot); }
+                catch (const std::exception&) { failed = true; }
+                test_hooks::fail_next(test_hooks::FailurePoint::None);
+                require(failed, "Raft snapshot must surface short-write and close failures");
+                require(store.load() == old_snapshot,
+                        "snapshot state must remain unchanged after a pre-publication failure");
+                bool found_temp = false;
+                const auto prefix = path.filename().string() + ".tmp." + std::to_string(::getpid()) + ".";
+                for (const auto& entry : std::filesystem::directory_iterator(path.parent_path())) {
+                    if (entry.path().filename().string().starts_with(prefix)) found_temp = true;
+                }
+                require(!found_temp, "snapshot failure must remove its incomplete temporary file");
+            }
+            RaftSnapshotStore recovered(path);
+            require(recovered.load() == old_snapshot,
+                    "snapshot restart must recover the old snapshot after short-write or close failure");
+        }
+        {
+            const auto path = dir / (point == test_hooks::FailurePoint::ShortWrite
+                ? "log-short-write-all-stores.bin" : "log-close-error-all-stores.bin");
+            {
+                RaftLog store(path);
+                store.replace_suffix(1, {{1, "SET stable baseline"}});
+                test_hooks::fail_next(point);
+                bool failed = false;
+                try { store.replace_suffix(2, {{2, "SET incomplete value"}}); }
+                catch (const std::exception&) { failed = true; }
+                test_hooks::fail_next(test_hooks::FailurePoint::None);
+                require(failed, "Raft log must surface short-write and close failures");
+                require(store.last_index() == 1 &&
+                        store.entries_from(1).front().command == "SET stable baseline",
+                        "Raft log memory must remain unchanged after a pre-publication failure");
+                require(!std::filesystem::exists(path.string() + ".tmp." + std::to_string(::getpid())),
+                        "Raft log failure must remove its incomplete temporary file");
+            }
+            RaftLog recovered(path);
+            require(recovered.last_index() == 1 &&
+                    recovered.entries_from(1).front().command == "SET stable baseline",
+                    "Raft log restart must recover the old log after short-write or close failure");
+        }
     }
 
     // Directory fsync happens after rename. Its failure is reported, but the
