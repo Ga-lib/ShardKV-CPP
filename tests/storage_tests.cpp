@@ -35,6 +35,10 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <functional>
+#include <set>
+#include <cstring>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -1331,6 +1335,148 @@ void test_raft_leader_loss_failover_committed_consistency(const std::filesystem:
     for(auto& node:nodes) if(node) node->runtime.stop();
 }
 
+
+void test_raft_independent_node_sigkill_and_catchup(const std::filesystem::path& root) {
+    using namespace std::chrono_literals;
+    const auto executable=std::filesystem::read_symlink("/proc/self/exe");
+    const auto node_binary=executable.parent_path()/"shardkv-raft-node";
+    require(std::filesystem::exists(node_binary),
+            "independent-node SIGKILL test requires the shardkv-raft-node executable beside the test binary");
+    std::filesystem::create_directories(root);
+    const std::array<std::string,3> ids{"proc1","proc2","proc3"};
+    std::array<std::uint16_t,6> ports{};
+    std::set<std::uint16_t> allocated;
+    for(auto& port:ports) {
+        do { port=unused_port(); } while(!allocated.insert(port).second);
+    }
+    const std::array<std::uint16_t,3> client_ports{ports[0],ports[1],ports[2]};
+    const std::array<std::uint16_t,3> raft_ports{ports[3],ports[4],ports[5]};
+    const std::array<std::filesystem::path,3> dirs{
+        root/"node-1",root/"node-2",root/"node-3"};
+    std::array<pid_t,3> pids{-1,-1,-1};
+    struct ProcessCleanup {
+        std::array<pid_t,3>& pids;
+        ~ProcessCleanup() {
+            for(auto& pid:pids) if(pid>0) {
+                (void)::kill(pid,SIGTERM);
+                int status=0;
+                if(::waitpid(pid,&status,0)<0 && errno==EINTR) (void)::waitpid(pid,&status,0);
+                pid=-1;
+            }
+        }
+    } cleanup{pids};
+
+    const auto launch=[&](std::size_t index) {
+        const auto client=std::to_string(client_ports[index]);
+        const auto raft=std::to_string(raft_ports[index]);
+        const auto peer_a=(index==0?ids[1]:ids[0])+"@127.0.0.1:"+
+            std::to_string(raft_ports[index==0?1:0]);
+        const auto peer_b=(index==2?ids[1]:ids[2])+"@127.0.0.1:"+
+            std::to_string(raft_ports[index==2?1:2]);
+        const auto directory=dirs[index].string();
+        const auto pid=::fork();
+        if(pid<0) throw std::runtime_error("fork failed launching independent Raft node");
+        if(pid==0) {
+            ::execl(node_binary.c_str(),node_binary.c_str(),ids[index].c_str(),
+                    directory.c_str(),client.c_str(),raft.c_str(),
+                    peer_a.c_str(),peer_b.c_str(),static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        pids[index]=pid;
+    };
+    const auto admin_status=[&](std::size_t index)->std::string {
+        const auto path=(dirs[index]/"raft-admin.sock").string();
+        const int fd=::socket(AF_UNIX,SOCK_STREAM,0);
+        if(fd<0) return {};
+        sockaddr_un address{};
+        address.sun_family=AF_UNIX;
+        if(path.size()>=sizeof(address.sun_path)) { ::close(fd); return {}; }
+        std::memcpy(address.sun_path,path.c_str(),path.size()+1);
+        timeval timeout{1,0};
+        (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+        if(::connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))!=0) {
+            ::close(fd); return {};
+        }
+        const std::string command="STATUS\n";
+        if(::send(fd,command.data(),command.size(),MSG_NOSIGNAL)!=static_cast<ssize_t>(command.size())) {
+            ::close(fd); return {};
+        }
+        std::string response;
+        char buffer[512]{};
+        const auto count=::recv(fd,buffer,sizeof(buffer)-1,0);
+        if(count>0) response.assign(buffer,static_cast<std::size_t>(count));
+        ::close(fd);
+        return response;
+    };
+    const auto wait_for=[&](const std::function<bool()>& condition,
+                            std::chrono::milliseconds timeout,const char* failure) {
+        const auto deadline=std::chrono::steady_clock::now()+timeout;
+        while(std::chrono::steady_clock::now()<deadline) {
+            if(condition()) return;
+            std::this_thread::sleep_for(25ms);
+        }
+        require(condition(),failure);
+    };
+
+    for(std::size_t i=0;i<3;++i) launch(i);
+    wait_for([&] {
+        for(std::size_t i=0;i<3;++i) {
+            int status=0;
+            if(::waitpid(pids[i],&status,WNOHANG)==pids[i]) {
+                pids[i]=-1;
+                return false;
+            }
+        }
+        int leaders=0;
+        for(std::size_t i=0;i<3;++i)
+            if(admin_status(i).find("role=leader")!=std::string::npos) ++leaders;
+        return leaders==1;
+    },15s,"independent Raft node processes must elect exactly one leader");
+
+    std::size_t leader=0;
+    for(std::size_t i=0;i<3;++i)
+        if(admin_status(i).find("role=leader")!=std::string::npos) leader=i;
+    require(request(client_ports[leader],"SET sigkill-baseline durable")== "OK",
+            "independent process cluster must commit a baseline write");
+    wait_for([&] {
+        for(std::size_t i=0;i<3;++i)
+            if(request(client_ports[i],"GET sigkill-baseline")!="VALUE durable") return false;
+        return true;
+    },8s,"all independent Raft processes must apply the baseline write");
+
+    std::size_t follower=(leader+1)%3;
+    const auto killed_pid=pids[follower];
+    require(::kill(killed_pid,SIGKILL)==0,"test must SIGKILL exactly one follower process");
+    int killed_status=0;
+    require(::waitpid(killed_pid,&killed_status,0)==killed_pid,
+            "test must reap the SIGKILLed follower process");
+    pids[follower]=-1;
+    require(WIFSIGNALED(killed_status)&&WTERMSIG(killed_status)==SIGKILL,
+            "the isolated Raft follower must terminate from SIGKILL");
+
+    require(request(client_ports[leader],"SET during-sigkill one")=="OK",
+            "remaining two-node majority must commit while one follower process is dead");
+    require(request(client_ports[leader],"SET during-sigkill two")=="OK",
+            "remaining majority must continue committing subsequent writes");
+    require(request(client_ports[leader],"SET during-sigkill three")=="OK",
+            "remaining majority must continue committing under sustained follower loss");
+    require(admin_status(leader).find("role=leader")!=std::string::npos,
+            "leader must retain leadership while the two-node majority remains available");
+
+    launch(follower);
+    wait_for([&] {
+        const auto status=admin_status(follower);
+        return status.find("OK node=")!=std::string::npos;
+    },10s,"SIGKILLed follower must restart using its existing durable data directory");
+    wait_for([&] {
+        return request(client_ports[follower],"GET sigkill-baseline")=="VALUE durable" &&
+               request(client_ports[follower],"GET during-sigkill")=="VALUE three";
+    },15s,"restarted follower must catch up every committed write from the surviving majority");
+    for(std::size_t i=0;i<3;++i)
+        require(request(client_ports[i],"GET during-sigkill")=="VALUE three",
+                "all three independent nodes must converge on the final committed value");
+}
+
 int main() {
     const auto root = std::filesystem::temp_directory_path() / "shardkv-test-data";
     const auto dir = root / "storage";
@@ -1344,6 +1490,7 @@ int main() {
         test_raft_process_crash_recovery_and_suffix_repair(root);
         test_raft_vote_persistence_across_crash(root);
         test_raft_sigkill_during_live_replication(root);
+        test_raft_independent_node_sigkill_and_catchup(root/"raft-independent-node-sigkill");
         test_raft_leader_loss_failover_committed_consistency(root);
         test_raft_snapshot_crash_window_recovery(root);
         test_raft_persistent_store_corruption_rejection(root);
