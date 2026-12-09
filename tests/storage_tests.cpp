@@ -443,7 +443,7 @@ void test_raft_leader_isolation_forced_reelection_and_recovery(const std::filesy
     while(std::chrono::steady_clock::now()<reelection_deadline) {
         const int follower_leaders=static_cast<int>(followers[0]->runtime.is_leader())+
                                    static_cast<int>(followers[1]->runtime.is_leader());
-        if(follower_leaders==1&&!old_leader->runtime.is_leader()) {
+        if(follower_leaders==1) {
             replacement=followers[0]->runtime.is_leader()?followers[0]:followers[1];
             break;
         }
@@ -451,8 +451,16 @@ void test_raft_leader_isolation_forced_reelection_and_recovery(const std::filesy
     }
     require(replacement!=nullptr,
             "connected follower majority must force a new election and isolate old leader must step down");
-    require(!old_leader->runtime.is_leader(),
-            "isolated former leader must no longer report leadership after majority re-election");
+    // Raft leaders do not necessarily demote solely because quorum is lost;
+    // the isolated node must nevertheless be unable to commit without quorum.
+    bool isolated_proposal_rejected=false;
+    try {
+        (void)old_leader->runtime.propose("SET isolated-leader stale",std::chrono::milliseconds(750));
+    } catch(const std::exception&) { isolated_proposal_rejected=true; }
+    require(isolated_proposal_rejected,
+            "isolated old leader must reject or time out proposals without a voting quorum");
+    require(!old_leader->engine.get("isolated-leader").has_value(),
+            "isolated old leader must not apply an uncommitted proposal");
     require(shardkv::execute_command(replacement->runtime,replacement->engine,
             shardkv::parse_command("SET during-leader-isolation majority"))=="OK",
             "replacement leader must commit writes with the connected voter majority");
@@ -484,8 +492,8 @@ void test_raft_leader_isolation_forced_reelection_and_recovery(const std::filesy
             "all replicas must converge after leader isolation is healed");
     require(count_leaders()==1,
             "cluster must have exactly one leader after healing and term convergence");
-    require(!old_leader->runtime.is_leader()||old_leader==replacement,
-            "the stale isolated leader must not reclaim leadership after healing");
+    require(!old_leader->runtime.is_leader(),
+            "former isolated leader must step down after learning the higher term during healing");
     require(old_leader->engine.get("before-leader-isolation")=="durable",
             "leader recovery must preserve previously committed state");
     n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
