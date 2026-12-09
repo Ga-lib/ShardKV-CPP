@@ -7,6 +7,7 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Configure
@@ -14,7 +15,7 @@ jobs:
       - name: Build
         run: cmake --build build --parallel 2
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure --timeout 300
       - name: Benchmark smoke test
         run: ./build/shardkv-benchmark 10000 2
       - name: Three-node Raft benchmark and failover smoke test
@@ -22,6 +23,7 @@ jobs:
 
   sanitizers:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Configure with AddressSanitizer and UndefinedBehaviorSanitizer
@@ -33,4 +35,4 @@ jobs:
       - name: Build sanitized binaries
         run: cmake --build build-sanitized --parallel 2
       - name: Run tests under sanitizers
-        run: ctest --test-dir build-sanitized --output-on-failure
+        run: ctest --test-dir build-sanitized --output-on-failure --timeout 300
