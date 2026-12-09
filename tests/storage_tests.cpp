@@ -22,6 +22,8 @@
 #include "shardkv/storage/engine.hpp"
 
 #include <array>
+#include <atomic>
+#include <poll.h>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -302,7 +304,7 @@ void test_raft_symmetric_partition_and_healing(const std::filesystem::path& root
     TestRaftRuntimeNode* isolated=leader==&n1?&n3:&n1;
     TestRaftRuntimeNode* survivor=leader!=&n2&&isolated!=&n2?&n2:
         (leader!=&n1&&isolated!=&n1?&n1:&n3);
-    const auto id=[](TestRaftRuntimeNode* node){return node==nullptr?std::string{}:
+    const auto id=[&](TestRaftRuntimeNode* node){return node==nullptr?std::string{}:
         (node->runtime.listen_port()==p1?std::string("n1"):
          node->runtime.listen_port()==p2?std::string("n2"):std::string("n3"));};
     const auto port_for=[&](const std::string& peer){return peer=="n1"?p1:(peer=="n2"?p2:p3);};
@@ -366,7 +368,7 @@ void test_raft_delayed_rpc_delivery_and_recovery(const std::filesystem::path& ro
     TestRaftRuntimeNode* leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
     TestRaftRuntimeNode* delayed=leader==&n1?&n2:&n1;
     const auto delayed_id=delayed==&n1?std::string("n1"):(delayed==&n2?std::string("n2"):std::string("n3"));
-    DelayedRaftProxy proxy(delayed->runtime.listen_port(),std::chrono::milliseconds(300));
+    DelayedRaftProxy proxy(delayed->runtime.listen_port(),std::chrono::milliseconds(150));
     leader->runtime.register_peer_endpoints({{delayed_id,endpoint(proxy.port())}});
     require(shardkv::execute_command(leader->runtime,leader->engine,
             shardkv::parse_command("SET delayed-rpc delivered"))=="OK",
