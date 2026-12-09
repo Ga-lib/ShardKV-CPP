@@ -64,6 +64,8 @@ std::string handle_admin_command(const std::string& line, const std::string& nod
             " commit_index=" + std::to_string(runtime.commit_index()) +
             " members=" + std::to_string(config.members().size());
     }
+    if (verb != "LEARNER_STATUS" && !runtime.is_leader())
+        return "ERROR membership mutations must run on the current leader";
     if (!(input >> id) || (input >> extra)) return "ERROR expected exactly one node ID";
     const auto found = std::find_if(registry.begin(), registry.end(),
         [&](const auto& peer) { return peer.id == id; });
