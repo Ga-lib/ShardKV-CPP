@@ -560,12 +560,12 @@ void test_raft_reordered_append_entries_preserves_committed_suffix(const std::fi
     std::optional<AppendEntriesResponse> older_response,newer_response;
     std::string older_error,newer_error;
     std::thread older_sender([&]{
-        try{older_response=send_append_entries(routed,older);}catch(const std::exception& e){older_error=e.what();}catch(...){older_error="unknown older RPC failure";}
+        try{older_response=send_append_entries(routed,older,std::chrono::seconds(2));}catch(const std::exception& e){older_error=e.what();}catch(...){older_error="unknown older RPC failure";}
     });
     require(proxy.wait_for_first_request(std::chrono::seconds(2)),
             "reordering proxy must capture the first complete RPC before accepting the second");
     std::thread newer_sender([&]{
-        try{newer_response=send_append_entries(routed,newer);}catch(const std::exception& e){newer_error=e.what();}catch(...){newer_error="unknown newer RPC failure";}
+        try{newer_response=send_append_entries(routed,newer,std::chrono::seconds(2));}catch(const std::exception& e){newer_error=e.what();}catch(...){newer_error="unknown newer RPC failure";}
     });
     older_sender.join();newer_sender.join();
     require(proxy.reordered(),"proxy must deliberately forward the newer complete RPC first");

@@ -2,6 +2,7 @@
 #include "shardkv/replication/raft_node.hpp"
 #include "shardkv/replication/raft_snapshot_transfer.hpp"
 #include <span>
+#include <chrono>
 #include <vector>
 #include <cstdint>
 #include <memory>
@@ -11,7 +12,8 @@ namespace shardkv::replication {
 struct RaftEndpoint { std::string host; std::uint16_t port{}; };
 
 [[nodiscard]] RequestVoteResponse send_request_vote(const RaftEndpoint&, const RequestVoteRequest&);
-[[nodiscard]] AppendEntriesResponse send_append_entries(const RaftEndpoint&, const AppendEntriesRequest&);
+[[nodiscard]] AppendEntriesResponse send_append_entries(const RaftEndpoint&, const AppendEntriesRequest&,
+                                                          std::chrono::milliseconds timeout = std::chrono::milliseconds(250));
 [[nodiscard]] InstallSnapshotResponse send_install_snapshot(const RaftEndpoint&, const InstallSnapshotRequest&);
 struct SnapshotTransferBeginResponse { std::uint64_t term{0}; bool success{false}; std::uint64_t durable_offset{0}; };
 struct SnapshotTransferChunkResponse { std::uint64_t term{0}; bool success{false}; std::uint64_t durable_offset{0}; };
