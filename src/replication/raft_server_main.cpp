@@ -22,6 +22,9 @@
 #include <stdexcept>
 #include <string>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+#include <sstream>
 #include <sys/time.h>
 #include <utility>
 #include <thread>
@@ -44,6 +47,130 @@ shardkv::replication::RaftPeerConfig parse_peer(const std::string& value) {
     if(!end||*end!='\0'||port<1||port>65535)throw std::invalid_argument("invalid peer port");
     return {value.substr(0,at),{host,static_cast<std::uint16_t>(port)}};
 }
+std::string handle_admin_command(const std::string& line, const std::string& node_id,
+    shardkv::replication::RaftClusterRuntime& runtime,
+    shardkv::replication::RaftConfigurationStore& configurations,
+    const std::vector<shardkv::replication::RaftPeerConfig>& registry) {
+    using namespace shardkv::replication;
+    std::istringstream input(line);
+    std::string verb, id, extra;
+    input >> verb;
+    if (verb == "STATUS") {
+        if (input >> extra) return "ERROR too many arguments";
+        const auto config = configurations.configuration();
+        return std::string("OK node=") + node_id +
+            " role=" + (runtime.is_leader() ? "leader" : "follower") +
+            " term=" + std::to_string(runtime.current_term()) +
+            " commit_index=" + std::to_string(runtime.commit_index()) +
+            " members=" + std::to_string(config.members().size());
+    }
+    if (!(input >> id) || (input >> extra)) return "ERROR expected exactly one node ID";
+    const auto found = std::find_if(registry.begin(), registry.end(),
+        [&](const auto& peer) { return peer.id == id; });
+    if (found == registry.end()) return "ERROR node ID is not in the startup endpoint registry";
+    if (verb == "ADD_LEARNER") {
+        runtime.register_learner(*found);
+        return "OK learner registered; monitor LEARNER_STATUS before promotion";
+    }
+    if (verb == "LEARNER_STATUS") {
+        return "OK learner_match_index=" + std::to_string(runtime.learner_match_index(id)) +
+               " commit_index=" + std::to_string(runtime.commit_index());
+    }
+    if (verb == "PROMOTE") {
+        runtime.promote_learner(id);
+        return "OK learner promoted through joint consensus";
+    }
+    if (verb == "REMOVE") {
+        if (id == node_id) return "ERROR a node cannot remove itself through this command";
+        auto members = configurations.configuration().members();
+        if (members.erase(id) == 0) return "ERROR node is not a current voter";
+        std::vector<RaftPeerConfig> endpoints;
+        for (const auto& member : members) {
+            if (member == node_id) continue;
+            const auto endpoint = std::find_if(registry.begin(), registry.end(),
+                [&](const auto& peer) { return peer.id == member; });
+            if (endpoint == registry.end())
+                return "ERROR startup endpoint registry is missing voter " + member;
+            endpoints.push_back(*endpoint);
+        }
+        runtime.change_configuration({members.begin(), members.end()}, std::move(endpoints));
+        return "OK voter removed through joint consensus";
+    }
+    return "ERROR supported commands: STATUS, ADD_LEARNER, LEARNER_STATUS, PROMOTE, REMOVE";
+}
+
+class LocalAdminSocket {
+public:
+    explicit LocalAdminSocket(const std::filesystem::path& path) : path_(path.string()) {
+        if (path_.size() >= sizeof(sockaddr_un::sun_path))
+            throw std::invalid_argument("admin socket path is too long");
+        struct stat existing{};
+        if (::lstat(path_.c_str(), &existing) == 0) {
+            if (!S_ISSOCK(existing.st_mode))
+                throw std::runtime_error("refusing to replace a non-socket admin path");
+            if (::unlink(path_.c_str()) != 0)
+                throw std::runtime_error("cannot remove stale admin socket");
+        } else if (errno != ENOENT) {
+            throw std::runtime_error("cannot inspect admin socket path");
+        }
+        fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd_ < 0) throw std::runtime_error("cannot create local admin socket");
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        std::memcpy(address.sun_path, path_.c_str(), path_.size() + 1);
+        if (::bind(fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+            ::chmod(path_.c_str(), 0600) != 0 || ::listen(fd_, 8) != 0) {
+            const auto error = errno;
+            ::close(fd_); fd_ = -1; (void)::unlink(path_.c_str());
+            throw std::runtime_error(std::string("cannot bind local admin socket: ") + std::strerror(error));
+        }
+    }
+    ~LocalAdminSocket() {
+        if (fd_ >= 0) ::close(fd_);
+        if (!path_.empty()) (void)::unlink(path_.c_str());
+    }
+    LocalAdminSocket(const LocalAdminSocket&) = delete;
+    LocalAdminSocket& operator=(const LocalAdminSocket&) = delete;
+    [[nodiscard]] int fd() const noexcept { return fd_; }
+    void serve_one(const std::string& node_id,
+        shardkv::replication::RaftClusterRuntime& runtime,
+        shardkv::replication::RaftConfigurationStore& configurations,
+        const std::vector<shardkv::replication::RaftPeerConfig>& registry) const {
+        const int client = ::accept(fd_, nullptr, nullptr);
+        if (client < 0) return;
+        timeval timeout{3, 0};
+        (void)::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        std::string response;
+#if defined(SO_PEERCRED)
+        ucred credentials{};
+        socklen_t credentials_size = sizeof(credentials);
+        if (::getsockopt(client, SOL_SOCKET, SO_PEERCRED, &credentials, &credentials_size) != 0 ||
+            credentials.uid != ::geteuid()) {
+            response = "ERROR local admin peer credentials rejected";
+        } else
+#endif
+        {
+            char buffer[4097]{};
+            const auto count = ::recv(client, buffer, sizeof(buffer) - 1, 0);
+            if (count <= 0 || static_cast<std::size_t>(count) > 4096) {
+                response = "ERROR invalid admin request";
+            } else {
+                std::string line(buffer, static_cast<std::size_t>(count));
+                const auto newline = line.find('\n');
+                if (newline != std::string::npos) line.resize(newline);
+                try { response = handle_admin_command(line, node_id, runtime, configurations, registry); }
+                catch (const std::exception& error) { response = std::string("ERROR ") + error.what(); }
+            }
+        }
+        response.push_back('\n');
+        (void)::send(client, response.data(), response.size(), MSG_NOSIGNAL);
+        ::close(client);
+    }
+private:
+    std::string path_;
+    int fd_{-1};
+};
+
 void serve_client(int fd,shardkv::Engine& engine,shardkv::replication::RaftClusterRuntime& runtime) {
     timeval timeout{60,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::string pending;char buffer[4096];
@@ -119,17 +246,24 @@ int main(int argc,char**argv){
         shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots,
             std::chrono::milliseconds(1000),std::chrono::milliseconds(2000),std::chrono::milliseconds(100),4096,&transfers,&configurations);
         shardkv::network::install_shutdown_handlers();runtime.start();
+        LocalAdminSocket admin_socket(directory/"raft-admin.sock");
         const int listener=::socket(AF_INET,SOCK_STREAM,0);if(listener<0)throw std::runtime_error("client socket creation failed");
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
         sockaddr_in address{};address.sin_family=AF_INET;address.sin_addr.s_addr=htonl(INADDR_ANY);address.sin_port=htons(client_port);
         if(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0||::listen(listener,128)<0){auto error=errno;::close(listener);throw std::runtime_error(std::string("client bind/listen failed: ")+std::strerror(error));}
-        std::cout<<"ShardKV Raft node "<<node_id<<" client="<<client_port<<" raft="<<runtime.listen_port()<<std::endl;
+        std::cout<<"ShardKV Raft node "<<node_id<<" client="<<client_port<<" raft="<<runtime.listen_port()<<" admin="<<(directory/"raft-admin.sock")<<std::endl;
         shardkv::network::TcpWorkerPool workers(16,256,[&](int fd){serve_client(fd,engine,runtime);});
         while(!shardkv::network::shutdown_requested){
-            pollfd ready{listener,POLLIN,0};const int rc=::poll(&ready,1,200);
+            pollfd ready[2]{{listener,POLLIN,0},{admin_socket.fd(),POLLIN,0}};
+            const int rc=::poll(ready,2,200);
             if(rc<0){if(errno==EINTR)continue;auto error=errno;::close(listener);throw std::runtime_error(std::string("client poll failed: ")+std::strerror(error));}
             if(rc==0)continue;
-            if(!(ready.revents&POLLIN)){if(ready.revents&(POLLERR|POLLHUP|POLLNVAL))break;continue;}
+            if(ready[1].revents&POLLIN)
+                admin_socket.serve_one(node_id,runtime,configurations,peers);
+            if(!(ready[0].revents&POLLIN)){
+                if(ready[0].revents&(POLLERR|POLLHUP|POLLNVAL))break;
+                continue;
+            }
             const int client=::accept(listener,nullptr,nullptr);
             if(client<0){if(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK)continue;auto error=errno;::close(listener);throw std::runtime_error(std::string("client accept failed: ")+std::strerror(error));}
             if(!workers.submit(client)){const std::string busy="ERROR server busy\n";(void)::send(client,busy.data(),busy.size(),MSG_NOSIGNAL);::close(client);}
