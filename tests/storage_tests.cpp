@@ -1866,7 +1866,7 @@ void test_raft_snapshot_install_crash_windows(const std::filesystem::path& root)
     const std::array<test_hooks::FailurePoint,2> crash_points{
         test_hooks::FailurePoint::AfterSnapshotRestore, test_hooks::FailurePoint::AfterSnapshotLogUpdate};
     for (const auto point : crash_points) {
-        const auto dir = root / (point == FailurePoint::AfterSnapshotRestore
+        const auto dir = root / (point == test_hooks::FailurePoint::AfterSnapshotRestore
             ? "raft-install-crash-after-restore" : "raft-install-crash-after-log");
         std::filesystem::create_directories(dir);
         {
