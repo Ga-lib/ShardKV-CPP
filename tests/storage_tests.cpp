@@ -433,10 +433,11 @@ void test_raft_leader_isolation_forced_reelection_and_recovery(const std::filesy
 
     // Cut both directions between the old leader and both followers. The two
     // followers remain connected, so they retain a voting majority.
-    old_leader->runtime.register_peer_endpoints({
-        {id(followers[0]),endpoint(blackhole)},{id(followers[1]),endpoint(blackhole)}});
+    old_leader->runtime.register_peer_endpoints(std::vector<RaftPeerConfig>{
+        RaftPeerConfig{id(followers[0]),endpoint(blackhole)},
+        RaftPeerConfig{id(followers[1]),endpoint(blackhole)}});
     for(auto* follower:followers)
-        follower->runtime.register_peer_endpoints({{old_id,endpoint(blackhole)}});
+        follower->runtime.register_peer_endpoints(std::vector<RaftPeerConfig>{RaftPeerConfig{old_id,endpoint(blackhole)}});
     const auto reelection_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     TestRaftRuntimeNode* replacement=nullptr;
     while(std::chrono::steady_clock::now()<reelection_deadline) {
