@@ -51,13 +51,21 @@ void sync_path(const std::filesystem::path& path, bool directory = false) {
     const int flags = directory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY;
     const int fd = ::open(path.c_str(), flags);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Raft metadata for fsync");
-    #ifdef SHARDKV_ENABLE_TEST_HOOKS
-    test_hooks::maybe_fail(test_hooks::FailurePoint::Fsync, "injected Raft metadata fsync failure");
+    try {
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+        test_hooks::maybe_fail(directory ? test_hooks::FailurePoint::DirectoryFsync
+                                         : test_hooks::FailurePoint::Fsync,
+                              "injected Raft metadata fsync failure");
 #endif
-    const int result = ::fsync(fd);
-    const int saved = errno;
-    ::close(fd);
-    if (result < 0) throw std::system_error(saved, std::generic_category(), "fsync Raft metadata");
+        const int result = ::fsync(fd);
+        const int saved = errno;
+        if (::close(fd) < 0 && result == 0)
+            throw std::system_error(errno, std::generic_category(), "close Raft metadata fsync descriptor");
+        if (result < 0) throw std::system_error(saved, std::generic_category(), "fsync Raft metadata");
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
 }
 std::vector<std::uint8_t> encode(std::uint64_t term, const std::optional<std::string>& vote) {
     std::vector<std::uint8_t> bytes;
@@ -111,6 +119,8 @@ void RaftMetadataStore::persist(std::uint64_t term, std::optional<std::string> v
 #endif
     std::filesystem::rename(temp, path_, ec);
     if (ec) throw std::filesystem::filesystem_error("publish Raft metadata failed", temp, path_, ec);
+    // rename() has published the new file. Keep memory aligned with that visible
+    // state even if the following directory fsync reports uncertain durability.
     state_ = State{term, std::move(voted_for)};
     const auto parent = path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path();
     sync_path(parent, true);

@@ -26,11 +26,15 @@ std::uint32_t crc32(const std::uint8_t*p,std::size_t n){std::uint32_t c=0xffffff
 void sync_path(const std::filesystem::path&path,bool directory=false){
  const int fd=::open(path.c_str(),directory?(O_RDONLY|O_DIRECTORY):O_RDONLY);
  if(fd<0)throw std::system_error(errno,std::generic_category(),"open Raft log for fsync");
- #ifdef SHARDKV_ENABLE_TEST_HOOKS
- test_hooks::maybe_fail(test_hooks::FailurePoint::Fsync,"injected Raft log fsync failure");
+ try {
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+  test_hooks::maybe_fail(directory?test_hooks::FailurePoint::DirectoryFsync:test_hooks::FailurePoint::Fsync,
+                         "injected Raft log fsync failure");
 #endif
- const int result=::fsync(fd),saved=errno;::close(fd);
- if(result<0)throw std::system_error(saved,std::generic_category(),"fsync Raft log");
+  const int result=::fsync(fd),saved=errno;
+  if(::close(fd)<0&&result==0)throw std::system_error(errno,std::generic_category(),"close Raft log fsync descriptor");
+  if(result<0)throw std::system_error(saved,std::generic_category(),"fsync Raft log");
+ } catch(...) {::close(fd);throw;}
 }
 std::vector<std::uint8_t> encode(std::uint64_t base_index,std::uint64_t base_term,const std::vector<RaftLogEntry>&entries){
  if((base_index==0)!=(base_term==0))throw std::invalid_argument("invalid Raft compacted log boundary");
@@ -80,6 +84,7 @@ void RaftLog::replace_suffix(std::uint64_t first_index,const std::vector<RaftLog
  std::vector<RaftLogEntry>next(entries_.begin(),entries_.begin()+static_cast<std::ptrdiff_t>(keep));
  next.insert(next.end(),replacement.begin(),replacement.end());
  (void)encode(base_index_,base_term_,next);publish(base_index_,base_term_,next);entries_=std::move(next);
+ // The caller updates its in-memory view before syncing the containing directory.
 }
 void RaftLog::compact_prefix(std::uint64_t index,std::uint64_t term){
  std::lock_guard lock(mutex_);
@@ -92,6 +97,7 @@ void RaftLog::compact_prefix(std::uint64_t index,std::uint64_t term){
  std::vector<RaftLogEntry>remaining(entries_.begin()+static_cast<std::ptrdiff_t>(discard),entries_.end());
  (void)encode(index,term,remaining);
  publish(index,term,remaining);base_index_=index;base_term_=term;entries_=std::move(remaining);
+ const auto parent=path_.parent_path().empty()?std::filesystem::path("."):path_.parent_path();sync_path(parent,true);
 }
 void RaftLog::install_snapshot_boundary(std::uint64_t index,std::uint64_t term){
  std::lock_guard lock(mutex_);
@@ -104,6 +110,7 @@ void RaftLog::install_snapshot_boundary(std::uint64_t index,std::uint64_t term){
  (void)encode(index,term,{});
  publish(index,term,{});
  base_index_=index;base_term_=term;entries_.clear();
+ const auto parent=path_.parent_path().empty()?std::filesystem::path("."):path_.parent_path();sync_path(parent,true);
 }
 void RaftLog::publish(std::uint64_t base_index,std::uint64_t base_term,const std::vector<RaftLogEntry>&entries){
  const auto bytes=encode(base_index,base_term,entries);

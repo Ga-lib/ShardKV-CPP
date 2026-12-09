@@ -42,10 +42,21 @@ std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
 void sync_path(const std::filesystem::path& path, bool directory = false) {
     const int fd = ::open(path.c_str(), directory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Raft snapshot for fsync");
-    const int result = ::fsync(fd);
-    const int saved = errno;
-    ::close(fd);
-    if (result < 0) throw std::system_error(saved, std::generic_category(), "fsync Raft snapshot");
+    try {
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+        test_hooks::maybe_fail(directory ? test_hooks::FailurePoint::DirectoryFsync
+                                         : test_hooks::FailurePoint::Fsync,
+                              "injected Raft snapshot fsync failure");
+#endif
+        const int result = ::fsync(fd);
+        const int saved = errno;
+        if (::close(fd) < 0 && result == 0)
+            throw std::system_error(errno, std::generic_category(), "close Raft snapshot fsync descriptor");
+        if (result < 0) throw std::system_error(saved, std::generic_category(), "fsync Raft snapshot");
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
 }
 std::array<std::uint8_t, kHeaderSize> make_header(const RaftSnapshot& snapshot) {
     if ((snapshot.last_included_index == 0) != (snapshot.last_included_term == 0))
@@ -152,9 +163,11 @@ void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
         std::filesystem::remove(temp);
         throw std::filesystem::filesystem_error("publish Raft snapshot failed", temp, path_, ec);
     }
+    // rename() made the snapshot visible. Align the in-memory snapshot before
+    // attempting the directory durability barrier.
+    snapshot_ = snapshot;
     const auto parent = path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path();
     sync_path(parent, true);
-    snapshot_ = snapshot;
 }
 
 void RaftSnapshotStore::recover() {

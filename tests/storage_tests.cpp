@@ -1549,6 +1549,84 @@ void test_raft_fsync_and_rename_failures_preserve_recoverable_state(
                     "snapshot restart must recover the previous snapshot after fsync/rename failure");
         }
     }
+
+    // Directory fsync happens after rename. Its failure is reported, but the
+    // replacement is already visible and in-memory state must match that file.
+    {
+        const auto path=dir/"metadata-directory-fsync.bin";
+        {
+            RaftMetadataStore store(path);
+            store.persist(2,std::string("old-candidate"));
+            test_hooks::fail_next(test_hooks::FailurePoint::DirectoryFsync);
+            bool failed=false;
+            try { store.persist(3,std::string("new-candidate")); }
+            catch(const std::system_error&) { failed=true; }
+            test_hooks::fail_next(test_hooks::FailurePoint::None);
+            require(failed,"metadata must report parent-directory fsync failure");
+            require(store.state().current_term==3&&store.state().voted_for=="new-candidate",
+                    "metadata memory must match the file already published by rename");
+        }
+        RaftMetadataStore recovered(path);
+        require(recovered.state().current_term==3&&recovered.state().voted_for=="new-candidate",
+                "metadata restart must observe the renamed file after directory-fsync error");
+    }
+    {
+        const auto path=dir/"log-directory-fsync.bin";
+        {
+            RaftLog store(path);
+            store.replace_suffix(1,{{1,"SET old value"}});
+            test_hooks::fail_next(test_hooks::FailurePoint::DirectoryFsync);
+            bool failed=false;
+            try { store.replace_suffix(2,{{2,"SET new value"}}); }
+            catch(const std::system_error&) { failed=true; }
+            test_hooks::fail_next(test_hooks::FailurePoint::None);
+            require(failed,"Raft log must report parent-directory fsync failure");
+            require(store.last_index()==2&&store.entries_from(2).front().command=="SET new value",
+                    "Raft log memory must match the suffix already published by rename");
+        }
+        RaftLog recovered(path);
+        require(recovered.last_index()==2&&recovered.entries_from(2).front().command=="SET new value",
+                "Raft log restart must observe the renamed suffix after directory-fsync error");
+    }
+    {
+        const auto path=dir/"commit-directory-fsync.bin";
+        {
+            RaftCommitIndexStore store(path);
+            store.persist(1);
+            test_hooks::fail_next(test_hooks::FailurePoint::DirectoryFsync);
+            bool failed=false;
+            try { store.persist(2); }
+            catch(const std::system_error&) { failed=true; }
+            test_hooks::fail_next(test_hooks::FailurePoint::None);
+            require(failed,"commit index must report parent-directory fsync failure");
+            require(store.value()==2,
+                    "commit index memory must match the value already published by rename");
+        }
+        RaftCommitIndexStore recovered(path);
+        require(recovered.value()==2,
+                "commit-index restart must observe the renamed value after directory-fsync error");
+    }
+    {
+        const auto path=dir/"snapshot-directory-fsync.bin";
+        const RaftSnapshot old_snapshot{1,1,{1,2,3}};
+        const RaftSnapshot new_snapshot{2,2,{4,5,6}};
+        {
+            RaftSnapshotStore store(path);
+            store.persist(old_snapshot);
+            test_hooks::fail_next(test_hooks::FailurePoint::DirectoryFsync);
+            bool failed=false;
+            try { store.persist(new_snapshot); }
+            catch(const std::system_error&) { failed=true; }
+            test_hooks::fail_next(test_hooks::FailurePoint::None);
+            require(failed,"snapshot store must report parent-directory fsync failure");
+            require(store.load()==new_snapshot,
+                    "snapshot memory must match the snapshot already published by rename");
+        }
+        RaftSnapshotStore recovered(path);
+        require(recovered.load()==new_snapshot,
+                "snapshot restart must observe the renamed snapshot after directory-fsync error");
+    }
+
 }
 
 void test_raft_process_crash_recovery_and_suffix_repair(const std::filesystem::path& root) {
