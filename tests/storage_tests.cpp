@@ -1020,6 +1020,66 @@ void test_raft_persistent_store_corruption_rejection(const std::filesystem::path
 }
 
 
+
+void test_raft_vote_persistence_across_crash(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto dir=root/"raft-vote-crash";
+    std::filesystem::create_directories(dir);
+    const auto cast_vote_and_crash=[&](const std::string& candidate,std::uint64_t term) {
+        const auto child=::fork();
+        if(child<0) throw std::runtime_error("fork failed for durable vote crash test");
+        if(child==0) {
+            try {
+                RaftMetadataStore metadata(dir/"metadata.bin");
+                RaftLog log(dir/"raft.log");
+                RaftCommitIndexStore commit(dir/"commit.bin");
+                AppendEntriesHandler append(metadata,log,commit);
+                RaftNode node("voter",{"candidate-a","candidate-b"},metadata,log,append);
+                const auto response=node.handle_request_vote({term,candidate,0,0});
+                if(!response.vote_granted) ::_exit(93);
+                // Deliberately bypass destructors immediately after the vote response.
+                ::_exit(0);
+            } catch(...) { ::_exit(94); }
+        }
+        int status=0;
+        require(::waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0,
+                "voter process must crash immediately after durably granting its vote");
+    };
+
+    cast_vote_and_crash("candidate-a",9);
+    {
+        RaftMetadataStore metadata(dir/"metadata.bin");
+        RaftLog log(dir/"raft.log");
+        RaftCommitIndexStore commit(dir/"commit.bin");
+        AppendEntriesHandler append(metadata,log,commit);
+        RaftNode recovered("voter",{"candidate-a","candidate-b"},metadata,log,append);
+        require(metadata.state().current_term==9&&
+                metadata.state().voted_for==std::optional<std::string>("candidate-a"),
+                "restart must recover the exact term and candidate voted for before the crash");
+        const auto competing=recovered.handle_request_vote({9,"candidate-b",0,0});
+        require(!competing.vote_granted,
+                "a restarted voter must not grant a second candidate a vote in the same term");
+        const auto retry=recovered.handle_request_vote({9,"candidate-a",0,0});
+        require(retry.vote_granted,
+                "a restarted voter may safely repeat its already-granted vote");
+    }
+
+    cast_vote_and_crash("candidate-b",10);
+    {
+        RaftMetadataStore metadata(dir/"metadata.bin");
+        RaftLog log(dir/"raft.log");
+        RaftCommitIndexStore commit(dir/"commit.bin");
+        AppendEntriesHandler append(metadata,log,commit);
+        RaftNode recovered("voter",{"candidate-a","candidate-b"},metadata,log,append);
+        require(metadata.state().current_term==10&&
+                metadata.state().voted_for==std::optional<std::string>("candidate-b"),
+                "a second abrupt restart must preserve the newer term and vote");
+        const auto stale=recovered.handle_request_vote({9,"candidate-a",0,0});
+        require(!stale.vote_granted&&recovered.current_term()==10,
+                "a restarted voter must reject stale-term requests without rolling back its term");
+    }
+}
+
 int main() {
     const auto root = std::filesystem::temp_directory_path() / "shardkv-test-data";
     const auto dir = root / "storage";
@@ -1031,6 +1091,7 @@ int main() {
     try {
         test_raft_joint_configuration();
         test_raft_process_crash_recovery_and_suffix_repair(root);
+        test_raft_vote_persistence_across_crash(root);
         test_raft_snapshot_crash_window_recovery(root);
         test_raft_persistent_store_corruption_rejection(root);
         test_raft_unavailable_follower_catchup(root/"raft-unavailable-follower");
