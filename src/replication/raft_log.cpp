@@ -84,7 +84,7 @@ void RaftLog::replace_suffix(std::uint64_t first_index,const std::vector<RaftLog
  std::vector<RaftLogEntry>next(entries_.begin(),entries_.begin()+static_cast<std::ptrdiff_t>(keep));
  next.insert(next.end(),replacement.begin(),replacement.end());
  (void)encode(base_index_,base_term_,next);publish(base_index_,base_term_,next);entries_=std::move(next);
- // The caller updates its in-memory view before syncing the containing directory.
+ const auto parent=path_.parent_path().empty()?std::filesystem::path("."):path_.parent_path();sync_path(parent,true);
 }
 void RaftLog::compact_prefix(std::uint64_t index,std::uint64_t term){
  std::lock_guard lock(mutex_);
@@ -125,7 +125,7 @@ void RaftLog::publish(std::uint64_t base_index,std::uint64_t base_term,const std
 #endif
  std::filesystem::rename(temp,path_,ec);
  if(ec)throw std::filesystem::filesystem_error("publish Raft log failed",temp,path_,ec);
- const auto parent=path_.parent_path().empty()?std::filesystem::path("."):path_.parent_path();sync_path(parent,true);
+
 }
 void RaftLog::recover(){
  if(!std::filesystem::exists(path_))return;
