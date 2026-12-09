@@ -158,3 +158,14 @@ The benchmark runs a configurable concurrent 80% GET / 20% PUT workload against 
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+
+## Three-node Raft benchmark
+
+The CI workflow also runs a loopback benchmark against three real Raft node processes. It records per-operation latency percentiles for alternating quorum writes and linearizable reads, then terminates the elected leader and verifies that the remaining quorum elects a replacement, accepts a new write, and retains the previously committed values:
+
+```bash
+python3 benchmarks/raft_cluster_benchmark.py --binary ./build/shardkv-raft-node --operations 100 --failover
+```
+
+This is a correctness-oriented local-cluster benchmark, not a production capacity claim. Results depend on the host and loopback environment; the CI job deliberately does not enforce timing thresholds.

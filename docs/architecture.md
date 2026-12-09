@@ -60,3 +60,8 @@ Recovery skips the WAL prefix covered by the snapshot. If a process stops after 
 ## Offline membership migration
 
 shardkv-rebalance compares old and new consistent-hash rings. It copies a value to the new owner before deleting the old copy. Re-running after interruption is safe. All storage servers must be stopped; this is not an online migration protocol.
+
+
+## Distributed benchmark scope
+
+`benchmarks/raft_cluster_benchmark.py` starts three independent Raft processes with separate data directories and ports, measures alternating quorum writes and linearizable reads, and optionally stops the elected leader. The failover phase waits for a replacement leader, commits a new value, and verifies the previously committed key/value set. It reports p50/p95/p99 client-operation latency but intentionally has no hard performance threshold: loopback CI timings are not representative of production networks or hardware. The harness is a repeatable correctness/performance smoke test, not a capacity benchmark.

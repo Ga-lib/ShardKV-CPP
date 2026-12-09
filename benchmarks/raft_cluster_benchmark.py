@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Reproducible three-node Raft workload and leader-failover benchmark."""
+import argparse
+import math
+import os
+import pathlib
+import socket
+import statistics
+import subprocess
+import tempfile
+import time
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def request(port, command, timeout=3.0):
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall((command + "\n").encode())
+        data = bytearray()
+        while not data.endswith(b"\n"):
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("server closed connection before replying")
+            data.extend(chunk)
+            if len(data) > 1024 * 1024:
+                raise RuntimeError("oversized server response")
+        return data.decode().strip()
+
+
+def parse_info(line):
+    if not line.startswith("INFO "):
+        raise RuntimeError("unexpected INFO response: " + line)
+    return dict(field.split("=", 1) for field in line.split()[1:] if "=" in field)
+
+
+def leader(nodes):
+    leaders = []
+    for node in nodes:
+        if node["process"].poll() is not None:
+            continue
+        try:
+            info = parse_info(request(node["client"], "INFO", timeout=0.5))
+            if info.get("role") == "leader":
+                leaders.append(node)
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return leaders[0] if len(leaders) == 1 else None
+
+
+def wait_for_leader(nodes, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        current = leader(nodes)
+        if current is not None:
+            return current
+        for node in nodes:
+            if node["process"].poll() is not None:
+                log = pathlib.Path(node["log"]).read_text(errors="replace")
+                raise RuntimeError(f"Raft node {node['id']} exited: {log[-4000:]}")
+        time.sleep(0.1)
+    raise RuntimeError("timed out waiting for exactly one Raft leader")
+
+
+def percentile(values, p):
+    ordered = sorted(values)
+    return ordered[math.ceil(p * len(ordered)) - 1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, help="path to shardkv-raft-node")
+    parser.add_argument("--operations", type=int, default=100)
+    parser.add_argument("--startup-timeout", type=float, default=15.0)
+    parser.add_argument("--failover", action="store_true",
+                        help="stop the leader and verify a replacement commits and reads data")
+    args = parser.parse_args()
+    if args.operations < 2 or args.startup_timeout <= 0:
+        parser.error("--operations must be >= 2 and startup timeout must be positive")
+
+    binary = os.path.abspath(args.binary)
+    if not os.path.isfile(binary):
+        parser.error("Raft node binary does not exist: " + binary)
+
+    with tempfile.TemporaryDirectory(prefix="shardkv-raft-bench-") as root:
+        root = pathlib.Path(root)
+        nodes = []
+        for index in range(3):
+            nodes.append({
+                "id": f"bench-{index}",
+                "client": free_port(),
+                "raft": free_port(),
+                "directory": root / f"node-{index}",
+                "log": root / f"node-{index}.log",
+            })
+        for node in nodes:
+            peers = [f'{peer["id"]}@127.0.0.1:{peer["raft"]}'
+                     for peer in nodes if peer is not node]
+            command = [binary, node["id"], str(node["directory"]),
+                       str(node["client"]), str(node["raft"]), *peers]
+            log_file = open(node["log"], "w", encoding="utf-8")
+            node["process"] = subprocess.Popen(
+                command, stdout=log_file, stderr=subprocess.STDOUT)
+            node["log_file"] = log_file
+
+        samples_us = []
+        writes = 0
+        reads = 0
+        try:
+            current = wait_for_leader(nodes, args.startup_timeout)
+            for index in range(args.operations):
+                if index % 2 == 0:
+                    command = f"SET bench:{index} value:{index}"
+                    expected = "OK"
+                    writes += 1
+                else:
+                    key_index = index - 1
+                    command = f"GET bench:{key_index}"
+                    expected = f"VALUE value:{key_index}"
+                    reads += 1
+                start = time.perf_counter_ns()
+                response = request(current["client"], command, timeout=8.0)
+                elapsed = (time.perf_counter_ns() - start) / 1000.0
+                if response != expected:
+                    raise RuntimeError(
+                        f"{command!r} returned {response!r}, expected {expected!r}")
+                samples_us.append(elapsed)
+
+            elapsed_s = sum(samples_us) / 1_000_000.0
+            print(
+                f"nodes=3 operations={args.operations} writes={writes} reads={reads} "
+                f"latency_us_p50={percentile(samples_us, 0.50):.1f} "
+                f"latency_us_p95={percentile(samples_us, 0.95):.1f} "
+                f"latency_us_p99={percentile(samples_us, 0.99):.1f} "
+                f"measured_operation_latency_sum_seconds={elapsed_s:.3f} "
+                f"benchmark_scope=three_node_raft_loopback")
+            if args.failover:
+                old_leader = current
+                old_leader["process"].terminate()
+                old_leader["process"].wait(timeout=5)
+                remaining = [node for node in nodes if node is not old_leader]
+                replacement = wait_for_leader(remaining, args.startup_timeout)
+                response = request(replacement["client"], "SET after-failover durable", timeout=8.0)
+                if response != "OK":
+                    raise RuntimeError("replacement leader failed to commit after failover: " + response)
+                for index in range(0, args.operations, 2):
+                    response = request(replacement["client"], f"GET bench:{index}", timeout=8.0)
+                    if response != f"VALUE value:{index}":
+                        raise RuntimeError(f"committed key bench:{index} missing after failover")
+                if request(replacement["client"], "GET after-failover", timeout=8.0) != "VALUE durable":
+                    raise RuntimeError("post-failover write was not readable")
+                print("failover=passed committed_data=verified replacement_leader=verified")
+        finally:
+            for node in nodes:
+                process = node["process"]
+                if process.poll() is None:
+                    process.terminate()
+            for node in nodes:
+                process = node["process"]
+                if process.poll() is None:
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                node["log_file"].close()
+
+
+if __name__ == "__main__":
+    main()
