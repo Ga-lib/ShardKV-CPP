@@ -406,7 +406,7 @@ void test_raft_leader_isolation_forced_reelection_and_recovery(const std::filesy
     TestRaftRuntimeNode n3(root/"leader-isolation-n3","n3",{"n1","n2"},
         {{"n1",endpoint(p1)},{"n2",endpoint(p2)}},p3);
     n1.runtime.start();n2.runtime.start();n3.runtime.start();
-    const auto id=[](TestRaftRuntimeNode* node) {
+    const auto id=[&](TestRaftRuntimeNode* node) {
         return node->runtime.listen_port()==p1?std::string("n1"):
                node->runtime.listen_port()==p2?std::string("n2"):std::string("n3");
     };
