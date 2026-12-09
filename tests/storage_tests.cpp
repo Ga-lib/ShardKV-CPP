@@ -2085,7 +2085,8 @@ int main() {
     std::vector<pid_t> gateway_children;
     try {
         test_raft_joint_configuration();
-        test_raft_disk_write_failures_preserve_durable_state(root);\n        test_raft_process_crash_recovery_and_suffix_repair(root);
+        test_raft_disk_write_failures_preserve_durable_state(root);
+        test_raft_process_crash_recovery_and_suffix_repair(root);
         test_raft_vote_persistence_across_crash(root);
         test_raft_sigkill_during_live_replication(root);
         test_raft_independent_node_sigkill_and_catchup(root/"raft-independent-node-sigkill");
