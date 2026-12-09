@@ -11,6 +11,7 @@
 #include "shardkv/replication/raft_log.hpp"
 #include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/raft_snapshot.hpp"
+#include "shardkv/replication/raft_test_hooks.hpp"
 #include "shardkv/replication/raft_snapshot_transfer.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
 #include "shardkv/replication/append_entries.hpp"
@@ -48,27 +49,6 @@
 #include <vector>
 #include <memory>
 #include <map>
-
-namespace raft_test_faults {
-std::atomic<bool> fail_fsync{false};
-std::atomic<bool> fail_rename{false};
-}
-extern "C" int __real_fsync(int);
-extern "C" int __wrap_fsync(int fd) {
-    if (raft_test_faults::fail_fsync.exchange(false)) {
-        errno = EIO;
-        return -1;
-    }
-    return __real_fsync(fd);
-}
-extern "C" int __real_rename(const char*, const char*);
-extern "C" int __wrap_rename(const char* from, const char* to) {
-    if (raft_test_faults::fail_rename.exchange(false)) {
-        errno = EIO;
-        return -1;
-    }
-    return __real_rename(from, to);
-}
 
 namespace {
 void require(bool condition, const char* message) {
@@ -1495,13 +1475,12 @@ void test_raft_fsync_and_rename_failures_preserve_recoverable_state(
 
     const auto expect_injected_failure=[](bool fsync_failure,const auto& operation,
                                            const char* message) {
-        if(fsync_failure) raft_test_faults::fail_fsync.store(true);
-        else raft_test_faults::fail_rename.store(true);
+        if(fsync_failure) test_hooks::fail_next(test_hooks::FailurePoint::Fsync);
+        else test_hooks::fail_next(test_hooks::FailurePoint::Rename);
         bool failed=false;
         try { operation(); }
         catch(const std::exception&) { failed=true; }
-        raft_test_faults::fail_fsync.store(false);
-        raft_test_faults::fail_rename.store(false);
+        test_hooks::fail_next(test_hooks::FailurePoint::None);
         require(failed,message);
     };
 

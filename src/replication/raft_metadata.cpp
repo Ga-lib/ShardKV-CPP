@@ -1,4 +1,7 @@
 #include "shardkv/replication/raft_metadata.hpp"
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+#include "shardkv/replication/raft_test_hooks.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -48,6 +51,9 @@ void sync_path(const std::filesystem::path& path, bool directory = false) {
     const int flags = directory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY;
     const int fd = ::open(path.c_str(), flags);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Raft metadata for fsync");
+    #ifdef SHARDKV_ENABLE_TEST_HOOKS
+    test_hooks::maybe_fail(test_hooks::FailurePoint::Fsync, "injected Raft metadata fsync failure");
+#endif
     const int result = ::fsync(fd);
     const int saved = errno;
     ::close(fd);
@@ -100,6 +106,9 @@ void RaftMetadataStore::persist(std::uint64_t term, std::optional<std::string> v
     }
     sync_path(temp);
     std::error_code ec;
+    #ifdef SHARDKV_ENABLE_TEST_HOOKS
+    test_hooks::maybe_fail(test_hooks::FailurePoint::Rename, "injected Raft metadata rename failure");
+#endif
     std::filesystem::rename(temp, path_, ec);
     if (ec) throw std::filesystem::filesystem_error("publish Raft metadata failed", temp, path_, ec);
     state_ = State{term, std::move(voted_for)};

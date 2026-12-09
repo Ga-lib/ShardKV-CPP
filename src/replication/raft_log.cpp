@@ -1,4 +1,7 @@
 #include "shardkv/replication/raft_log.hpp"
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+#include "shardkv/replication/raft_test_hooks.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -23,6 +26,9 @@ std::uint32_t crc32(const std::uint8_t*p,std::size_t n){std::uint32_t c=0xffffff
 void sync_path(const std::filesystem::path&path,bool directory=false){
  const int fd=::open(path.c_str(),directory?(O_RDONLY|O_DIRECTORY):O_RDONLY);
  if(fd<0)throw std::system_error(errno,std::generic_category(),"open Raft log for fsync");
+ #ifdef SHARDKV_ENABLE_TEST_HOOKS
+ test_hooks::maybe_fail(test_hooks::FailurePoint::Fsync,"injected Raft log fsync failure");
+#endif
  const int result=::fsync(fd),saved=errno;::close(fd);
  if(result<0)throw std::system_error(saved,std::generic_category(),"fsync Raft log");
 }
@@ -105,7 +111,10 @@ void RaftLog::publish(std::uint64_t base_index,std::uint64_t base_term,const std
  {std::ofstream out(temp,std::ios::binary|std::ios::trunc);if(!out)throw std::runtime_error("cannot create temporary Raft log");
   out.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));out.flush();
   if(!out)throw std::runtime_error("cannot write temporary Raft log");out.close();if(!out)throw std::runtime_error("cannot close temporary Raft log");}
- sync_path(temp);std::error_code ec;std::filesystem::rename(temp,path_,ec);
+ sync_path(temp);std::error_code ec;#ifdef SHARDKV_ENABLE_TEST_HOOKS
+ test_hooks::maybe_fail(test_hooks::FailurePoint::Rename,"injected Raft log rename failure");
+#endif
+ std::filesystem::rename(temp,path_,ec);
  if(ec)throw std::filesystem::filesystem_error("publish Raft log failed",temp,path_,ec);
  const auto parent=path_.parent_path().empty()?std::filesystem::path("."):path_.parent_path();sync_path(parent,true);
 }

@@ -57,11 +57,10 @@ target_link_libraries(shardkv-replicate PRIVATE shardkv)
 
 include(CTest)
 if(BUILD_TESTING)
+    target_compile_definitions(shardkv PRIVATE SHARDKV_ENABLE_TEST_HOOKS)
     add_executable(shardkv-tests tests/storage_tests.cpp)
+    target_compile_definitions(shardkv-tests PRIVATE SHARDKV_ENABLE_TEST_HOOKS)
     target_link_libraries(shardkv-tests PRIVATE shardkv)
-    if(UNIX AND NOT APPLE)
-        target_link_options(shardkv-tests PRIVATE -Wl,--wrap=fsync -Wl,--wrap=rename)
-    endif()
     add_test(NAME shardkv-tests COMMAND shardkv-tests)
 endif()
 

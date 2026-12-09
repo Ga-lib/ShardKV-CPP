@@ -1,4 +1,7 @@
 #include "shardkv/replication/raft_snapshot.hpp"
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+#include "shardkv/replication/raft_test_hooks.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -125,6 +128,9 @@ void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
             static_cast<std::uint8_t>(checksum>>24U),static_cast<std::uint8_t>(checksum>>16U),
             static_cast<std::uint8_t>(checksum>>8U),static_cast<std::uint8_t>(checksum)};
         write_all(fd,trailer.data(),trailer.size());
+        #ifdef SHARDKV_ENABLE_TEST_HOOKS
+        test_hooks::maybe_fail(test_hooks::FailurePoint::Fsync, "injected Raft snapshot fsync failure");
+#endif
         if (::fsync(fd) < 0)
             throw std::system_error(errno, std::generic_category(), "fsync temporary Raft snapshot");
         if (::close(fd) < 0)
@@ -137,6 +143,10 @@ void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
     }
 
     std::error_code ec;
+    #ifdef SHARDKV_ENABLE_TEST_HOOKS
+    try { test_hooks::maybe_fail(test_hooks::FailurePoint::Rename, "injected Raft snapshot rename failure"); }
+    catch (...) { std::filesystem::remove(temp); throw; }
+#endif
     std::filesystem::rename(temp, path_, ec);
     if (ec) {
         std::filesystem::remove(temp);

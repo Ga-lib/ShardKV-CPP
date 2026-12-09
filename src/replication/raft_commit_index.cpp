@@ -1,4 +1,7 @@
 #include "shardkv/replication/raft_commit_index.hpp"
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+#include "shardkv/replication/raft_test_hooks.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -38,6 +41,9 @@ std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
 void sync_path(const std::filesystem::path& path, bool directory = false) {
     const int fd = ::open(path.c_str(), directory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Raft commit index");
+    #ifdef SHARDKV_ENABLE_TEST_HOOKS
+    test_hooks::maybe_fail(test_hooks::FailurePoint::Fsync, "injected Raft commit-index fsync failure");
+#endif
     const int result = ::fsync(fd);
     const int saved = errno;
     ::close(fd);
@@ -82,6 +88,9 @@ void RaftCommitIndexStore::persist(std::uint64_t commit_index) {
     }
     sync_path(temp);
     std::error_code ec;
+    #ifdef SHARDKV_ENABLE_TEST_HOOKS
+    test_hooks::maybe_fail(test_hooks::FailurePoint::Rename, "injected Raft commit-index rename failure");
+#endif
     std::filesystem::rename(temp, path_, ec);
     if (ec) throw std::filesystem::filesystem_error("publish Raft commit index failed", temp, path_, ec);
     const auto parent = path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path();
