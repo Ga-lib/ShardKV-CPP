@@ -1,4 +1,5 @@
 #include "shardkv/replication/raft_log.hpp"
+#include "shardkv/replication/detail/unique_fd.hpp"
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
 #include "shardkv/replication/raft_test_hooks.hpp"
 #endif
@@ -24,17 +25,19 @@ std::uint32_t get32(const std::uint8_t*p){return(std::uint32_t(p[0])<<24U)|(std:
 std::uint64_t get64(const std::uint8_t*p){std::uint64_t v=0;for(int i=0;i<8;++i)v=(v<<8U)|p[i];return v;}
 std::uint32_t crc32(const std::uint8_t*p,std::size_t n){std::uint32_t c=0xffffffffU;for(std::size_t i=0;i<n;++i){c^=p[i];for(int j=0;j<8;++j)c=(c>>1U)^(0xedb88320U&(0U-(c&1U)));}return ~c;}
 void sync_path(const std::filesystem::path&path,bool directory=false){
- const int fd=::open(path.c_str(),directory?(O_RDONLY|O_DIRECTORY):O_RDONLY);
- if(fd<0)throw std::system_error(errno,std::generic_category(),"open Raft log for fsync");
- try {
+ detail::UniqueFd fd(::open(path.c_str(),directory?(O_RDONLY|O_DIRECTORY):O_RDONLY));
+ if(fd.get()<0)throw std::system_error(errno,std::generic_category(),"open Raft log for fsync");
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
-  test_hooks::maybe_fail(directory?test_hooks::FailurePoint::DirectoryFsync:test_hooks::FailurePoint::Fsync,
-                         "injected Raft log fsync failure");
+ test_hooks::maybe_fail(directory?test_hooks::FailurePoint::DirectoryFsync:test_hooks::FailurePoint::Fsync,
+                        "injected Raft log fsync failure");
 #endif
-  const int result=::fsync(fd),saved=errno;
-  if(::close(fd)<0&&result==0)throw std::system_error(errno,std::generic_category(),"close Raft log fsync descriptor");
-  if(result<0)throw std::system_error(saved,std::generic_category(),"fsync Raft log");
- } catch(...) {::close(fd);throw;}
+ const int result=::fsync(fd.get()),saved=errno;
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+ test_hooks::maybe_fail(test_hooks::FailurePoint::SyncClose,"injected Raft log fsync-descriptor close failure");
+#endif
+ const int close_result=fd.close(),close_error=errno;
+ if(result<0)throw std::system_error(saved,std::generic_category(),"fsync Raft log");
+ if(close_result<0)throw std::system_error(close_error,std::generic_category(),"close Raft log fsync descriptor");
 }
 std::vector<std::uint8_t> encode(std::uint64_t base_index,std::uint64_t base_term,const std::vector<RaftLogEntry>&entries){
  if((base_index==0)!=(base_term==0))throw std::invalid_argument("invalid Raft compacted log boundary");
@@ -115,34 +118,32 @@ void RaftLog::install_snapshot_boundary(std::uint64_t index,std::uint64_t term){
 void RaftLog::publish(std::uint64_t base_index,std::uint64_t base_term,const std::vector<RaftLogEntry>&entries){
  const auto bytes=encode(base_index,base_term,entries);
  const auto temp=path_.string()+".tmp."+std::to_string(::getpid());
- int fd=-1;
+ detail::UniqueFd fd;
  try {
-  fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);
-  if(fd<0)throw std::system_error(errno,std::generic_category(),"create temporary Raft log");
+  fd=detail::UniqueFd(::open(temp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600));
+  if(fd.get()<0)throw std::system_error(errno,std::generic_category(),"create temporary Raft log");
   std::size_t offset=0;
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
   // Write a real prefix before injecting the short-write error. Recovery must
   // continue to see the old published file, never this incomplete temporary.
   if(bytes.size()>1) {
    const auto prefix=std::max<std::size_t>(1,bytes.size()/2);
-   const auto written=::write(fd,bytes.data(),prefix);
+   const auto written=::write(fd.get(),bytes.data(),prefix);
    if(written<0)throw std::system_error(errno,std::generic_category(),"write temporary Raft log");
    offset=static_cast<std::size_t>(written);
    test_hooks::maybe_fail(test_hooks::FailurePoint::ShortWrite,"injected short Raft log write");
   }
 #endif
   while(offset<bytes.size()) {
-   const auto written=::write(fd,bytes.data()+offset,bytes.size()-offset);
+   const auto written=::write(fd.get(),bytes.data()+offset,bytes.size()-offset);
    if(written<0){if(errno==EINTR)continue;throw std::system_error(errno,std::generic_category(),"write temporary Raft log");}
    if(written==0)throw std::runtime_error("short write while publishing Raft log");
    offset+=static_cast<std::size_t>(written);
   }
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
-  try { test_hooks::maybe_fail(test_hooks::FailurePoint::Close,"injected Raft log close failure"); }
-  catch(...) { (void)::close(fd);fd=-1;throw; }
+  test_hooks::maybe_fail(test_hooks::FailurePoint::Close,"injected Raft log close failure");
 #endif
-  if(::close(fd)<0){fd=-1;throw std::system_error(errno,std::generic_category(),"close temporary Raft log");}
-  fd=-1;
+  if(fd.close()<0)throw std::system_error(errno,std::generic_category(),"close temporary Raft log");
   sync_path(temp);
   std::error_code ec;
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
@@ -151,7 +152,7 @@ void RaftLog::publish(std::uint64_t base_index,std::uint64_t base_term,const std
   std::filesystem::rename(temp,path_,ec);
   if(ec)throw std::filesystem::filesystem_error("publish Raft log failed",temp,path_,ec);
  } catch(...) {
-  if(fd>=0)(void)::close(fd);
+  (void)fd.close();
   std::error_code ignored;
   std::filesystem::remove(temp,ignored);
   throw;

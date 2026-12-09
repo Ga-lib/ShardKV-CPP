@@ -4,7 +4,7 @@
 #include <cerrno>
 #include <system_error>
 namespace shardkv::replication::test_hooks {
-enum class FailurePoint : int { None = 0, Fsync = 1, Rename = 2, DirectoryFsync = 3, ShortWrite = 4, Close = 5 };
+enum class FailurePoint : int { None = 0, Fsync = 1, Rename = 2, DirectoryFsync = 3, ShortWrite = 4, Close = 5, SyncClose = 6 };
 inline std::atomic<int>& pending_failure() {
  static std::atomic<int> point{static_cast<int>(FailurePoint::None)}; return point;
 }

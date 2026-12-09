@@ -1,4 +1,5 @@
 #include "shardkv/replication/raft_snapshot.hpp"
+#include "shardkv/replication/detail/unique_fd.hpp"
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
 #include "shardkv/replication/raft_test_hooks.hpp"
 #endif
@@ -40,23 +41,21 @@ std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
     return ~crc;
 }
 void sync_path(const std::filesystem::path& path, bool directory = false) {
-    const int fd = ::open(path.c_str(), directory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY);
-    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Raft snapshot for fsync");
-    try {
+    detail::UniqueFd fd(::open(path.c_str(), directory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY));
+    if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "open Raft snapshot for fsync");
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
-        test_hooks::maybe_fail(directory ? test_hooks::FailurePoint::DirectoryFsync
-                                         : test_hooks::FailurePoint::Fsync,
-                              "injected Raft snapshot fsync failure");
+    test_hooks::maybe_fail(directory ? test_hooks::FailurePoint::DirectoryFsync : test_hooks::FailurePoint::Fsync,
+                          "injected Raft snapshot fsync failure");
 #endif
-        const int result = ::fsync(fd);
-        const int saved = errno;
-        if (::close(fd) < 0 && result == 0)
-            throw std::system_error(errno, std::generic_category(), "close Raft snapshot fsync descriptor");
-        if (result < 0) throw std::system_error(saved, std::generic_category(), "fsync Raft snapshot");
-    } catch (...) {
-        ::close(fd);
-        throw;
-    }
+    const int result = ::fsync(fd.get());
+    const int saved = errno;
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+    test_hooks::maybe_fail(test_hooks::FailurePoint::SyncClose, "injected Raft snapshot fsync-descriptor close failure");
+#endif
+    const int close_result = fd.close();
+    const int close_error = errno;
+    if (result < 0) throw std::system_error(saved, std::generic_category(), "fsync Raft snapshot");
+    if (close_result < 0) throw std::system_error(close_error, std::generic_category(), "close Raft snapshot fsync descriptor");
 }
 std::array<std::uint8_t, kHeaderSize> make_header(const RaftSnapshot& snapshot) {
     if ((snapshot.last_included_index == 0) != (snapshot.last_included_term == 0))
@@ -124,52 +123,45 @@ void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
 
     const auto temp = path_.string() + ".tmp." + std::to_string(::getpid()) + "." +
                       std::to_string(temp_sequence.fetch_add(1, std::memory_order_relaxed));
-    const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft snapshot");
+    detail::UniqueFd fd(::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
+    if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft snapshot");
     try {
         std::uint32_t crc=crc32_update(0xffffffffU,header.data(),header.size());
-        write_all(fd,header.data(),header.size());
+        write_all(fd.get(),header.data(),header.size());
         if(!snapshot.state.empty()) {
             crc=crc32_update(crc,snapshot.state.data(),snapshot.state.size());
-            write_all(fd,snapshot.state.data(),snapshot.state.size());
+            write_all(fd.get(),snapshot.state.data(),snapshot.state.size());
         }
         const auto checksum=~crc;
         const std::array<std::uint8_t,4> trailer{
             static_cast<std::uint8_t>(checksum>>24U),static_cast<std::uint8_t>(checksum>>16U),
             static_cast<std::uint8_t>(checksum>>8U),static_cast<std::uint8_t>(checksum)};
-        write_all(fd,trailer.data(),trailer.size());
-        #ifdef SHARDKV_ENABLE_TEST_HOOKS
+        write_all(fd.get(),trailer.data(),trailer.size());
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
         test_hooks::maybe_fail(test_hooks::FailurePoint::Fsync, "injected Raft snapshot fsync failure");
 #endif
-        if (::fsync(fd) < 0)
+        if (::fsync(fd.get()) < 0)
             throw std::system_error(errno, std::generic_category(), "fsync temporary Raft snapshot");
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
         test_hooks::maybe_fail(test_hooks::FailurePoint::Close, "injected Raft snapshot close failure");
 #endif
-        if (::close(fd) < 0)
+        if (fd.close() < 0)
             throw std::system_error(errno, std::generic_category(), "close temporary Raft snapshot");
+        std::error_code ec;
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+        test_hooks::maybe_fail(test_hooks::FailurePoint::Rename, "injected Raft snapshot rename failure");
+#endif
+        std::filesystem::rename(temp, path_, ec);
+        if (ec) throw std::filesystem::filesystem_error("publish Raft snapshot failed", temp, path_, ec);
+        snapshot_ = snapshot;
+        const auto parent = path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path();
+        sync_path(parent, true);
     } catch (...) {
-        ::close(fd);
+        (void)fd.close();
         std::error_code ignored;
         std::filesystem::remove(temp, ignored);
         throw;
     }
-
-    std::error_code ec;
-    #ifdef SHARDKV_ENABLE_TEST_HOOKS
-    try { test_hooks::maybe_fail(test_hooks::FailurePoint::Rename, "injected Raft snapshot rename failure"); }
-    catch (...) { std::filesystem::remove(temp); throw; }
-#endif
-    std::filesystem::rename(temp, path_, ec);
-    if (ec) {
-        std::filesystem::remove(temp);
-        throw std::filesystem::filesystem_error("publish Raft snapshot failed", temp, path_, ec);
-    }
-    // rename() made the snapshot visible. Align the in-memory snapshot before
-    // attempting the directory durability barrier.
-    snapshot_ = snapshot;
-    const auto parent = path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path();
-    sync_path(parent, true);
 }
 
 void RaftSnapshotStore::recover() {
@@ -179,20 +171,20 @@ void RaftSnapshotStore::recover() {
         size > kHeaderSize + kMaxSnapshotBytes + kChecksumSize)
         throw std::runtime_error("invalid or truncated Raft snapshot size");
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-    const int fd = ::open(path_.c_str(), O_RDONLY);
-    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Raft snapshot");
+    detail::UniqueFd fd(::open(path_.c_str(), O_RDONLY));
+    if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "open Raft snapshot");
     std::size_t offset = 0;
     while (offset < bytes.size()) {
-        const auto count = ::read(fd, bytes.data() + offset, bytes.size() - offset);
+        const auto count = ::read(fd.get(), bytes.data() + offset, bytes.size() - offset);
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) {
             const int saved = errno;
-            ::close(fd);
             throw std::system_error(saved, std::generic_category(), "read Raft snapshot");
         }
         offset += static_cast<std::size_t>(count);
     }
-    ::close(fd);
+    if (fd.close() < 0)
+        throw std::system_error(errno, std::generic_category(), "close Raft snapshot after recovery read");
 
     if (!std::equal(kMagic.begin(), kMagic.end(), bytes.begin()))
         throw std::runtime_error("invalid Raft snapshot header");

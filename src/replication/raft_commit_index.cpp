@@ -1,4 +1,5 @@
 #include "shardkv/replication/raft_commit_index.hpp"
+#include "shardkv/replication/detail/unique_fd.hpp"
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
 #include "shardkv/replication/raft_test_hooks.hpp"
 #endif
@@ -39,23 +40,21 @@ std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
     return ~crc;
 }
 void sync_path(const std::filesystem::path& path, bool directory = false) {
-    const int fd = ::open(path.c_str(), directory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY);
-    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Raft commit index");
-    try {
+    detail::UniqueFd fd(::open(path.c_str(), directory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY));
+    if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "open Raft commit index for fsync");
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
-        test_hooks::maybe_fail(directory ? test_hooks::FailurePoint::DirectoryFsync
-                                         : test_hooks::FailurePoint::Fsync,
-                              "injected Raft commit-index fsync failure");
+    test_hooks::maybe_fail(directory ? test_hooks::FailurePoint::DirectoryFsync : test_hooks::FailurePoint::Fsync,
+                          "injected Raft commit-index fsync failure");
 #endif
-        const int result = ::fsync(fd);
-        const int saved = errno;
-        if (::close(fd) < 0 && result == 0)
-            throw std::system_error(errno, std::generic_category(), "close Raft commit-index fsync descriptor");
-        if (result < 0) throw std::system_error(saved, std::generic_category(), "fsync Raft commit index");
-    } catch (...) {
-        ::close(fd);
-        throw;
-    }
+    const int result = ::fsync(fd.get());
+    const int saved = errno;
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+    test_hooks::maybe_fail(test_hooks::FailurePoint::SyncClose, "injected Raft commit-index fsync-descriptor close failure");
+#endif
+    const int close_result = fd.close();
+    const int close_error = errno;
+    if (result < 0) throw std::system_error(saved, std::generic_category(), "fsync Raft commit index");
+    if (close_result < 0) throw std::system_error(close_error, std::generic_category(), "close Raft commit-index fsync descriptor");
 }
 } // namespace
 
@@ -85,49 +84,53 @@ void RaftCommitIndexStore::persist(std::uint64_t commit_index) {
     bytes[15] = static_cast<std::uint8_t>(checksum);
 
     const auto temp = path_.string() + ".tmp." + std::to_string(::getpid());
-    int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft commit index");
+    detail::UniqueFd fd(::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600));
+    if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft commit index");
     try {
         std::size_t offset = 0;
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
         if (bytes.size() > 1) {
             const auto prefix = std::max<std::size_t>(1, bytes.size() / 2);
-            const auto count = ::write(fd, bytes.data(), prefix);
+            const auto count = ::write(fd.get(), bytes.data(), prefix);
             if (count < 0) throw std::system_error(errno, std::generic_category(), "write temporary Raft commit index");
             offset = static_cast<std::size_t>(count);
             test_hooks::maybe_fail(test_hooks::FailurePoint::ShortWrite, "injected short Raft commit-index write");
         }
 #endif
         while (offset < bytes.size()) {
-            const auto count = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+            const auto count = ::write(fd.get(), bytes.data() + offset, bytes.size() - offset);
             if (count < 0) { if (errno == EINTR) continue; throw std::system_error(errno, std::generic_category(), "write temporary Raft commit index"); }
             if (count == 0) throw std::runtime_error("short write while publishing Raft commit index");
             offset += static_cast<std::size_t>(count);
         }
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
-        try { test_hooks::maybe_fail(test_hooks::FailurePoint::Close, "injected Raft commit-index close failure"); }
-        catch (...) { (void)::close(fd); fd = -1; throw; }
+        test_hooks::maybe_fail(test_hooks::FailurePoint::Close, "injected Raft commit-index close failure");
 #endif
-        if (::close(fd) < 0) { fd = -1; throw std::system_error(errno, std::generic_category(), "close temporary Raft commit index"); }
-        fd = -1;
+        if (fd.close() < 0) throw std::system_error(errno, std::generic_category(), "close temporary Raft commit index");
     } catch (...) {
-        if (fd >= 0) (void)::close(fd);
+        (void)fd.close();
         std::error_code ignored;
         std::filesystem::remove(temp, ignored);
         throw;
     }
-    sync_path(temp);
-    std::error_code ec;
-    #ifdef SHARDKV_ENABLE_TEST_HOOKS
-    test_hooks::maybe_fail(test_hooks::FailurePoint::Rename, "injected Raft commit-index rename failure");
-#endif
-    std::filesystem::rename(temp, path_, ec);
-    if (ec) throw std::filesystem::filesystem_error("publish Raft commit index failed", temp, path_, ec);
-    // The rename is already visible. Publish the matching in-memory value before
-    // directory fsync so a reported durability error cannot split memory from disk.
-    value_ = commit_index;
-    const auto parent = path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path();
-    sync_path(parent, true);
+    try {
+        sync_path(temp);
+        std::error_code ec;
+        #ifdef SHARDKV_ENABLE_TEST_HOOKS
+        test_hooks::maybe_fail(test_hooks::FailurePoint::Rename, "injected Raft commit-index rename failure");
+    #endif
+        std::filesystem::rename(temp, path_, ec);
+        if (ec) throw std::filesystem::filesystem_error("publish Raft commit index failed", temp, path_, ec);
+        // The rename is already visible. Publish the matching in-memory value before
+        // directory fsync so a reported durability error cannot split memory from disk.
+        value_ = commit_index;
+        const auto parent = path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path();
+        sync_path(parent, true);
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
+        throw;
+    }
 }
 
 void RaftCommitIndexStore::recover() {

@@ -1650,6 +1650,61 @@ void test_raft_fsync_and_rename_failures_preserve_recoverable_state(
         }
     }
 
+    // Exercise close-stage failures for the descriptors used by sync_path().
+    // The stores before rename must retain their old state; snapshot directory
+    // sync happens after rename, so its in-memory state must match the new file.
+    {
+        const auto path=dir/"metadata-sync-close.bin";
+        { RaftMetadataStore store(path); store.persist(2,std::string("old-candidate"));
+          test_hooks::fail_next(test_hooks::FailurePoint::SyncClose);
+          bool failed=false; try { store.persist(3,std::string("new-candidate")); } catch(const std::system_error&) { failed=true; }
+          test_hooks::fail_next(test_hooks::FailurePoint::None);
+          require(failed,"metadata must report fsync-descriptor close failure");
+          require(store.state().current_term==2&&store.state().voted_for=="old-candidate","metadata must retain old state after temp descriptor close failure");
+          require(!std::filesystem::exists(path.string()+".tmp."+std::to_string(::getpid())),"metadata must clean temp after fsync-descriptor close failure"); }
+        RaftMetadataStore recovered(path);
+        require(recovered.state().current_term==2&&recovered.state().voted_for=="old-candidate","metadata restart must retain old state after fsync-descriptor close failure");
+    }
+    {
+        const auto path=dir/"commit-sync-close.bin";
+        { RaftCommitIndexStore store(path); store.persist(1);
+          test_hooks::fail_next(test_hooks::FailurePoint::SyncClose);
+          bool failed=false; try { store.persist(2); } catch(const std::system_error&) { failed=true; }
+          test_hooks::fail_next(test_hooks::FailurePoint::None);
+          require(failed,"commit index must report fsync-descriptor close failure");
+          require(store.value()==1,"commit index must retain old value after temp descriptor close failure");
+          require(!std::filesystem::exists(path.string()+".tmp."+std::to_string(::getpid())),"commit index must clean temp after descriptor close failure"); }
+        RaftCommitIndexStore recovered(path);
+        require(recovered.value()==1,"commit-index restart must retain old value after descriptor close failure");
+    }
+    {
+        const auto path=dir/"log-sync-close.bin";
+        { RaftLog store(path); store.replace_suffix(1,{{1,"SET old value"}});
+          test_hooks::fail_next(test_hooks::FailurePoint::SyncClose);
+          bool failed=false; try { store.replace_suffix(2,{{2,"SET new value"}}); } catch(const std::system_error&) { failed=true; }
+          test_hooks::fail_next(test_hooks::FailurePoint::None);
+          require(failed,"Raft log must report fsync-descriptor close failure");
+          require(store.last_index()==1&&store.entries_from(1).front().command=="SET old value","Raft log must retain old suffix after descriptor close failure");
+          require(!std::filesystem::exists(path.string()+".tmp."+std::to_string(::getpid())),"Raft log must clean temp after descriptor close failure"); }
+        RaftLog recovered(path);
+        require(recovered.last_index()==1&&recovered.entries_from(1).front().command=="SET old value","Raft log restart must retain old suffix after descriptor close failure");
+    }
+    {
+        const auto path=dir/"snapshot-sync-close.bin";
+        const RaftSnapshot old_snapshot{1,1,{1,2,3}},new_snapshot{2,2,{4,5,6}};
+        { RaftSnapshotStore store(path); store.persist(old_snapshot);
+          test_hooks::fail_next(test_hooks::FailurePoint::SyncClose);
+          bool failed=false; try { store.persist(new_snapshot); } catch(const std::system_error&) { failed=true; }
+          test_hooks::fail_next(test_hooks::FailurePoint::None);
+          require(failed,"snapshot store must report directory-descriptor close failure");
+          require(store.load()==new_snapshot,"snapshot memory must match the renamed file after directory close failure");
+          const auto prefix=path.filename().string()+".tmp."+std::to_string(::getpid())+".";
+          for(const auto& entry:std::filesystem::directory_iterator(path.parent_path()))
+              require(!entry.path().filename().string().starts_with(prefix),"snapshot must clean temp after directory close failure"); }
+        RaftSnapshotStore recovered(path);
+        require(recovered.load()==new_snapshot,"snapshot restart must observe the renamed snapshot after directory close failure");
+    }
+
     // Directory fsync happens after rename. Its failure is reported, but the
     // replacement is already visible and in-memory state must match that file.
     {
