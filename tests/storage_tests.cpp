@@ -882,23 +882,36 @@ void test_raft_process_crash_recovery_and_suffix_repair(const std::filesystem::p
     using namespace shardkv::replication;
     const auto dir=root/"raft-process-crash";
     std::filesystem::create_directories(dir);
+    int ready_pipe[2]{};
+    require(::pipe(ready_pipe)==0,"SIGKILL crash test must create its readiness pipe");
     const auto child=::fork();
-    if(child<0) throw std::runtime_error("fork failed for Raft crash recovery test");
+    if(child<0) { ::close(ready_pipe[0]); ::close(ready_pipe[1]); throw std::runtime_error("fork failed for Raft crash recovery test"); }
     if(child==0) {
+        ::close(ready_pipe[0]);
         try {
             RaftMetadataStore metadata(dir/"metadata.bin");
             metadata.persist(2,std::string("node-b"));
             RaftLog log(dir/"raft.log");
+            // The first entry is committed; the second is a durable but uncommitted suffix.
             log.replace_suffix(1,{{1,"SET committed durable"},{2,"SET orphan stale"}});
             RaftCommitIndexStore commit(dir/"commit.bin");
             commit.persist(1);
-            // Simulate power loss: bypass destructors and normal shutdown.
-            ::_exit(0);
-        } catch(...) { ::_exit(91); }
+            const char ready='R';
+            if(::write(ready_pipe[1],&ready,1)!=1) ::_exit(91);
+            // Remain alive in the writer process until the parent sends SIGKILL.
+            for(;;) ::pause();
+        } catch(...) { ::_exit(92); }
     }
+    ::close(ready_pipe[1]);
+    char ready{};
+    const auto received=::read(ready_pipe[0],&ready,1);
+    ::close(ready_pipe[0]);
+    require(received==1&&ready=='R',
+            "writer process must finish durable committed and uncommitted Raft writes before crash");
+    require(::kill(child,SIGKILL)==0,"test must SIGKILL the Raft writer without graceful shutdown");
     int status=0;
-    require(::waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0,
-            "crash writer must exit abruptly after durable Raft writes");
+    require(::waitpid(child,&status,0)==child&&WIFSIGNALED(status)&&WTERMSIG(status)==SIGKILL,
+            "Raft writer must be terminated by SIGKILL rather than normal process exit");
 
     {
         RaftMetadataStore metadata(dir/"metadata.bin");
