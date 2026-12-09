@@ -120,6 +120,19 @@ std::uint64_t RaftStateMachine::apply_committed(const RaftLog& log,std::uint64_t
                     if (configuration->phase()==RaftConfiguration::Phase::Joint)
                         valid_transition = valid_transition ||
                             current.old_members()==configuration->old_members();
+                    if (configuration->phase()==RaftConfiguration::Phase::Stable &&
+                        current.old_members()==configuration->old_members()) {
+                        std::size_t changed=0;
+                        for(const auto& [id,endpoint]:current.learners()) {
+                            const auto next=configuration->learners().find(id);
+                            if(next==configuration->learners().end()||next->second!=endpoint) ++changed;
+                        }
+                        for(const auto& [id,endpoint]:configuration->learners()) {
+                            const auto previous=current.learners().find(id);
+                            if(previous==current.learners().end()||previous->second!=endpoint) ++changed;
+                        }
+                        valid_transition = valid_transition || changed==1;
+                    }
                 } else if (configuration->phase()==RaftConfiguration::Phase::Stable) {
                     valid_transition = valid_transition ||
                         current.new_members()==configuration->old_members();
