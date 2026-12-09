@@ -1343,7 +1343,8 @@ int main() {
         test_raft_joint_configuration();
         test_raft_process_crash_recovery_and_suffix_repair(root);
         test_raft_vote_persistence_across_crash(root);
-        test_raft_sigkill_during_live_replication(root);\n        test_raft_leader_loss_failover_committed_consistency(root);
+        test_raft_sigkill_during_live_replication(root);
+        test_raft_leader_loss_failover_committed_consistency(root);
         test_raft_snapshot_crash_window_recovery(root);
         test_raft_persistent_store_corruption_rejection(root);
         test_raft_unavailable_follower_catchup(root/"raft-unavailable-follower");
