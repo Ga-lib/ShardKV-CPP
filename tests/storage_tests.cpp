@@ -49,6 +49,27 @@
 #include <memory>
 #include <map>
 
+namespace raft_test_faults {
+std::atomic<bool> fail_fsync{false};
+std::atomic<bool> fail_rename{false};
+}
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd) {
+    if (raft_test_faults::fail_fsync.exchange(false)) {
+        errno = EIO;
+        return -1;
+    }
+    return __real_fsync(fd);
+}
+extern "C" int __real_rename(const char*, const char*);
+extern "C" int __wrap_rename(const char* from, const char* to) {
+    if (raft_test_faults::fail_rename.exchange(false)) {
+        errno = EIO;
+        return -1;
+    }
+    return __real_rename(from, to);
+}
+
 namespace {
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -1466,6 +1487,91 @@ void test_raft_disk_write_failures_preserve_durable_state(const std::filesystem:
     }
 }
 
+void test_raft_fsync_and_rename_failures_preserve_recoverable_state(
+    const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto dir=root/"raft-fsync-rename-failures";
+    std::filesystem::create_directories(dir);
+
+    const auto expect_injected_failure=[](bool fsync_failure,const auto& operation,
+                                           const char* message) {
+        if(fsync_failure) raft_test_faults::fail_fsync.store(true);
+        else raft_test_faults::fail_rename.store(true);
+        bool failed=false;
+        try { operation(); }
+        catch(const std::exception&) { failed=true; }
+        raft_test_faults::fail_fsync.store(false);
+        raft_test_faults::fail_rename.store(false);
+        require(failed,message);
+    };
+
+    for(const bool fail_fsync : {true,false}) {
+        const auto suffix=fail_fsync?"fsync":"rename";
+        {
+            const auto path=dir/(std::string("metadata-")+suffix+".bin");
+            {
+                RaftMetadataStore store(path);
+                store.persist(2,std::string("old-candidate"));
+                expect_injected_failure(fail_fsync,[&] {
+                    store.persist(3,std::string("new-candidate"));
+                },"metadata fsync/rename fault must be reported");
+                require(store.state().current_term==2&&store.state().voted_for=="old-candidate",
+                        "metadata must not publish new state after file fsync/rename failure");
+            }
+            RaftMetadataStore recovered(path);
+            require(recovered.state().current_term==2&&recovered.state().voted_for=="old-candidate",
+                    "metadata restart must recover the previous vote after fsync/rename failure");
+        }
+        {
+            const auto path=dir/(std::string("log-")+suffix+".bin");
+            {
+                RaftLog store(path);
+                store.replace_suffix(1,{{1,"SET old value"}});
+                expect_injected_failure(fail_fsync,[&] {
+                    store.replace_suffix(2,{{2,"SET new value"}});
+                },"Raft log fsync/rename fault must be reported");
+                require(store.last_index()==1&&store.entries_from(1).front().command=="SET old value",
+                        "Raft log memory must remain unchanged after fsync/rename failure");
+            }
+            RaftLog recovered(path);
+            require(recovered.last_index()==1&&recovered.entries_from(1).front().command=="SET old value",
+                    "Raft log restart must recover the old suffix after fsync/rename failure");
+        }
+        {
+            const auto path=dir/(std::string("commit-")+suffix+".bin");
+            {
+                RaftCommitIndexStore store(path);
+                store.persist(1);
+                expect_injected_failure(fail_fsync,[&] {
+                    store.persist(2);
+                },"commit-index fsync/rename fault must be reported");
+                require(store.value()==1,
+                        "commit index must not advance after file fsync/rename failure");
+            }
+            RaftCommitIndexStore recovered(path);
+            require(recovered.value()==1,
+                    "commit-index restart must recover the previous value after fsync/rename failure");
+        }
+        {
+            const auto path=dir/(std::string("snapshot-")+suffix+".bin");
+            const RaftSnapshot old_snapshot{1,1,{1,2,3}};
+            const RaftSnapshot new_snapshot{2,2,{4,5,6}};
+            {
+                RaftSnapshotStore store(path);
+                store.persist(old_snapshot);
+                expect_injected_failure(fail_fsync,[&] {
+                    store.persist(new_snapshot);
+                },"snapshot fsync/rename fault must be reported");
+                require(store.load()==old_snapshot,
+                        "snapshot memory must retain the previous snapshot after fsync/rename failure");
+            }
+            RaftSnapshotStore recovered(path);
+            require(recovered.load()==old_snapshot,
+                    "snapshot restart must recover the previous snapshot after fsync/rename failure");
+        }
+    }
+}
+
 void test_raft_process_crash_recovery_and_suffix_repair(const std::filesystem::path& root) {
     using namespace shardkv::replication;
     const auto dir=root/"raft-process-crash";
@@ -2086,6 +2192,7 @@ int main() {
     try {
         test_raft_joint_configuration();
         test_raft_disk_write_failures_preserve_durable_state(root);
+        test_raft_fsync_and_rename_failures_preserve_recoverable_state(root);
         test_raft_process_crash_recovery_and_suffix_repair(root);
         test_raft_vote_persistence_across_crash(root);
         test_raft_sigkill_during_live_replication(root);
