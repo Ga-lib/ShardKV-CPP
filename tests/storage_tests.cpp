@@ -1080,6 +1080,104 @@ void test_raft_vote_persistence_across_crash(const std::filesystem::path& root) 
     }
 }
 
+
+void test_raft_leader_loss_failover_committed_consistency(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const std::array<std::uint16_t,3> ports{unused_port(),unused_port(),unused_port()};
+    const std::array<std::string,3> ids{"n1","n2","n3"};
+    const std::array<std::filesystem::path,3> dirs{
+        root/"leader-crash-n1",root/"leader-crash-n2",root/"leader-crash-n3"};
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    const auto make_node=[&](std::size_t i) {
+        std::vector<std::string> peer_ids;
+        std::vector<RaftPeerConfig> peers;
+        for(std::size_t j=0;j<3;++j) if(j!=i) {
+            peer_ids.push_back(ids[j]);
+            peers.push_back({ids[j],endpoint(ports[j])});
+        }
+        return std::make_unique<TestRaftRuntimeNode>(dirs[i],ids[i],peer_ids,peers,ports[i]);
+    };
+    std::array<std::unique_ptr<TestRaftRuntimeNode>,3> nodes{
+        make_node(0),make_node(1),make_node(2)};
+    for(auto& node:nodes) node->runtime.start();
+    const auto wait_for_leader=[&](std::chrono::seconds timeout) {
+        const auto deadline=std::chrono::steady_clock::now()+timeout;
+        while(std::chrono::steady_clock::now()<deadline) {
+            std::size_t count=0;
+            for(const auto& node:nodes) if(node&&node->runtime.is_leader()) ++count;
+            if(count==1) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+    require(wait_for_leader(std::chrono::seconds(10)),
+            "three-node cluster must elect one initial leader before crash injection");
+    std::size_t old_leader=0;
+    for(std::size_t i=0;i<3;++i) if(nodes[i]->runtime.is_leader()) old_leader=i;
+    auto* leader=nodes[old_leader].get();
+    const std::array<std::pair<std::string,std::string>,3> baseline{{
+        {"crash-key-1","committed-one"},{"crash-key-2","committed-two"},
+        {"crash-key-3","committed-three"}}};
+    for(const auto& [key,value]:baseline) {
+        const auto index=leader->runtime.propose("SET "+key+" "+value,std::chrono::seconds(8));
+        require(index>0&&leader->runtime.commit_index()>=index&&leader->runtime.last_applied()>=index,
+                "leader must acknowledge a write only after quorum commit and local application");
+    }
+    for(std::size_t i=0;i<3;++i) if(i!=old_leader) {
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        while(std::chrono::steady_clock::now()<deadline&&
+              nodes[i]->runtime.last_applied()<leader->runtime.commit_index())
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        require(nodes[i]->runtime.last_applied()>=leader->runtime.commit_index(),
+                "both followers must apply the committed baseline before leader loss");
+    }
+
+    // Remove the leader's RPC endpoint and runtime, preserving only its on-disk
+    // state. This is a deterministic node-loss injection at the cluster boundary.
+    nodes[old_leader]->runtime.stop();
+    nodes[old_leader].reset();
+    require(wait_for_leader(std::chrono::seconds(10)),
+            "the surviving majority must elect a replacement after leader loss");
+    std::size_t replacement=0;
+    for(std::size_t i=0;i<3;++i) if(nodes[i]&&nodes[i]->runtime.is_leader()) replacement=i;
+    require(replacement!=old_leader,
+            "the unavailable former leader must not remain the elected leader");
+
+    const auto failover_index=nodes[replacement]->runtime.propose(
+        "SET after-failover majority-write",std::chrono::seconds(8));
+    require(failover_index>0&&nodes[replacement]->runtime.commit_index()>=failover_index,
+            "replacement leader must commit new data with the surviving majority");
+    const std::size_t survivor=3-old_leader-replacement;
+    const auto survivor_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    while(std::chrono::steady_clock::now()<survivor_deadline&&
+          nodes[survivor]->runtime.last_applied()<failover_index)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(nodes[survivor]->runtime.last_applied()>=failover_index,
+            "remaining follower must apply the post-failover committed entry");
+    for(const auto& [key,value]:baseline)
+        require(nodes[replacement]->engine.get(key)==value&&nodes[survivor]->engine.get(key)==value,
+                "committed pre-crash values must remain identical on the surviving majority");
+    require(nodes[replacement]->engine.get("after-failover")=="majority-write"&&
+            nodes[survivor]->engine.get("after-failover")=="majority-write",
+            "post-failover committed value must match on both surviving replicas");
+
+    // Restart the failed node from its durable files and require it to catch up.
+    nodes[old_leader]=make_node(old_leader);
+    nodes[old_leader]->runtime.start();
+    const auto recovery_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(std::chrono::steady_clock::now()<recovery_deadline&&
+          nodes[old_leader]->runtime.last_applied()<failover_index)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(nodes[old_leader]->runtime.last_applied()>=failover_index,
+            "restarted former leader must recover and apply the complete committed prefix");
+    for(const auto& [key,value]:baseline)
+        require(nodes[old_leader]->engine.get(key)==value,
+                "restarted former leader must retain every pre-crash committed value");
+    require(nodes[old_leader]->engine.get("after-failover")=="majority-write",
+            "restarted former leader must catch up the entry committed during its outage");
+    for(auto& node:nodes) if(node) node->runtime.stop();
+}
+
 int main() {
     const auto root = std::filesystem::temp_directory_path() / "shardkv-test-data";
     const auto dir = root / "storage";
@@ -1092,6 +1190,7 @@ int main() {
         test_raft_joint_configuration();
         test_raft_process_crash_recovery_and_suffix_repair(root);
         test_raft_vote_persistence_across_crash(root);
+        test_raft_leader_loss_failover_committed_consistency(root);
         test_raft_snapshot_crash_window_recovery(root);
         test_raft_persistent_store_corruption_rejection(root);
         test_raft_unavailable_follower_catchup(root/"raft-unavailable-follower");
