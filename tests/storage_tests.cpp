@@ -108,7 +108,7 @@ struct TestRaftRuntimeNode {
         : engine(dir / "engine"), metadata(dir / "metadata.bin"), log(dir / "raft.log"),
           commit(dir / "commit.bin"), applied(dir / "applied.bin"),
           snapshots(dir / "snapshot.bin"), transfers(dir / "snapshot.bin"),
-          configurations(dir / "configuration.bin"), machine(engine, applied, configurations),
+          configurations(dir / "configuration.bin"), machine(engine, applied, snapshots, configurations),
           append(metadata, log, commit, machine),
           node(id, peer_ids, metadata, log, append, configurations),
           progress(id, peer_ids, log, commit),
@@ -409,11 +409,11 @@ void test_raft_durable_learner_restart_recovery(const std::filesystem::path& roo
     const auto d1=root/"learner-restart-n1",d2=root/"learner-restart-n2",d3=root/"learner-restart-n3";
     {
         TestRaftRuntimeNode n1(d1,"n1",{"n2","n3"},
-            {{"n2",endpoint(p2)},{"n3",endpoint(p3)},{"n4",endpoint(p4)}},p1);
+            {{"n2",endpoint(p2)},{"n3",endpoint(p3)},{"n4",endpoint(p4)}},p1,1);
         TestRaftRuntimeNode n2(d2,"n2",{"n1","n3"},
-            {{"n1",endpoint(p1)},{"n3",endpoint(p3)},{"n4",endpoint(p4)}},p2);
+            {{"n1",endpoint(p1)},{"n3",endpoint(p3)},{"n4",endpoint(p4)}},p2,1);
         TestRaftRuntimeNode n3(d3,"n3",{"n1","n2"},
-            {{"n1",endpoint(p1)},{"n2",endpoint(p2)},{"n4",endpoint(p4)}},p3);
+            {{"n1",endpoint(p1)},{"n2",endpoint(p2)},{"n4",endpoint(p4)}},p3,1);
         n1.runtime.start();n2.runtime.start();n3.runtime.start();
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
         while(std::chrono::steady_clock::now()<deadline&&
@@ -434,6 +434,9 @@ void test_raft_durable_learner_restart_recovery(const std::filesystem::path& roo
         for(auto* node:{&n1,&n2,&n3})
             require(node->configurations.configuration().learners().contains("n4"),
                     "learner registration must be applied by every voter before restart");
+        require(static_cast<bool>(n1.snapshots.load())||static_cast<bool>(n2.snapshots.load())||
+                static_cast<bool>(n3.snapshots.load()),
+                "a leader snapshot must capture the committed learner registry");
         n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
     }
     {
