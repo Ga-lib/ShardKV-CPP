@@ -444,7 +444,7 @@ void test_raft_durable_learner_restart_recovery(const std::filesystem::path& roo
         TestRaftRuntimeNode n3(d3,"n3",{"n1","n2"},
             {{"n1",endpoint(p1)},{"n2",endpoint(p2)}},p3);
         for(auto* node:{&n1,&n2,&n3}) {
-            const auto& learners=node->configurations.configuration().learners();
+            const auto learners=node->configurations.configuration().learners();
             const auto learner=learners.find("n4");
             require(learner!=learners.end()&&learner->second.first=="127.0.0.1"&&
                     learner->second.second==p4,
