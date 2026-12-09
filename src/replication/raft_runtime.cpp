@@ -47,6 +47,7 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
     if (active_peers.size() != node_.peer_count())
         throw std::invalid_argument("runtime endpoint registry is missing a configured Raft voter");
     peers_ = std::move(active_peers);
+    synchronize_committed_configuration();
 }
 RaftClusterRuntime::~RaftClusterRuntime(){stop();}
 void RaftClusterRuntime::start(){
@@ -196,23 +197,26 @@ void RaftClusterRuntime::register_learner(RaftPeerConfig learner) {
     if (learner.id.empty() || learner.id == node_id_ || learner.endpoint.host.empty() ||
         learner.endpoint.port == 0)
         throw std::invalid_argument("invalid Raft learner endpoint");
-    std::lock_guard replication_lock(replication_mutex_);
-    if (node_.is_configured_peer(learner.id))
-        throw std::invalid_argument("an active voter cannot be registered as a learner");
-    {
-        std::lock_guard peers_lock(peers_mutex_);
-        if (std::any_of(learners_.begin(), learners_.end(), [&](const auto& item) {
-                return item.id == learner.id;
-            }))
-            throw std::invalid_argument("Raft learner is already registered");
+    if (!is_leader())
+        throw std::runtime_error("only the current Raft leader can register a learner");
+    if (!configurations_)
+        throw std::logic_error("learner registration requires a durable configuration store");
+    auto configuration=configurations_->configuration();
+    configuration.add_learner(learner.id,learner.endpoint.host,learner.endpoint.port);
+    (void)propose_impl(RaftConfigurationLogEntry::encode(configuration),
+                       std::chrono::seconds(10),true);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(std::chrono::steady_clock::now()<deadline) {
+        const auto durable=configurations_->configuration();
+        const auto found=durable.learners().find(learner.id);
+        if(found!=durable.learners().end()&&found->second.first==learner.endpoint.host&&
+           found->second.second==learner.endpoint.port) {
+            synchronize_committed_configuration();
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    progress_.add_replication_target(learner.id);
-    known_endpoints_[learner.id] = learner.endpoint;
-    {
-        std::lock_guard peers_lock(peers_mutex_);
-        learners_.push_back(std::move(learner));
-    }
-    wake_.notify_all();
+    throw std::runtime_error("learner registration committed but was not applied locally");
 }
 
 std::uint64_t RaftClusterRuntime::learner_match_index(const std::string& learner_id) const {
@@ -237,6 +241,8 @@ void RaftClusterRuntime::promote_learner(const std::string& learner_id,
     if (!configurations_)
         throw std::logic_error("learner promotion requires durable membership");
     auto configuration = configurations_->configuration();
+    if (!configuration.learners().contains(learner_id))
+        throw std::logic_error("node is not a durably registered learner");
     if (configuration.phase() != RaftConfiguration::Phase::Stable)
         throw std::logic_error("cannot promote a learner during another joint configuration");
     auto members = configuration.members();
@@ -258,11 +264,18 @@ void RaftClusterRuntime::synchronize_committed_configuration() {
     const auto configuration = configurations_->configuration();
     const auto members = configuration.members();
     std::vector<RaftPeerConfig> active;
+    std::vector<RaftPeerConfig> durable_learners;
     for (const auto& id : members) {
         if (id == node_id_) continue;
         const auto found = known_endpoints_.find(id);
-        if (found != known_endpoints_.end())
-            active.push_back({id, found->second});
+        if (found != known_endpoints_.end()) active.push_back({id, found->second});
+    }
+    for(const auto& [id,endpoint]:configuration.learners()) {
+        if(id==node_id_||members.contains(id)) continue;
+        known_endpoints_[id]={endpoint.first,endpoint.second};
+        durable_learners.push_back({id,{endpoint.first,endpoint.second}});
+        try { (void)progress_.match_index(id); }
+        catch(const std::invalid_argument&) { progress_.add_replication_target(id); }
     }
     node_.set_configuration(configuration);
     if (configuration.contains(node_id_))
@@ -270,8 +283,7 @@ void RaftClusterRuntime::synchronize_committed_configuration() {
     {
         std::lock_guard peers_lock(peers_mutex_);
         peers_ = std::move(active);
-        learners_.erase(std::remove_if(learners_.begin(), learners_.end(),
-            [&](const auto& learner) { return members.contains(learner.id); }), learners_.end());
+        learners_ = std::move(durable_learners);
     }
 }
 
@@ -288,6 +300,8 @@ void RaftClusterRuntime::change_configuration(
     if (current.phase()==RaftConfiguration::Phase::Stable &&
         requested.old_members()==current.members()) return;
     RaftConfiguration joint = current;
+    for(const auto& voter:requested.old_members())
+        if(joint.learners().contains(voter)) joint.remove_learner(voter);
     const auto wait_for_configuration = [&](const RaftConfiguration& expected,
                                             std::uint64_t proposal_index,
                                             bool joint_phase) {

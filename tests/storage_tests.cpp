@@ -402,6 +402,72 @@ void test_live_non_voter_bootstrap_and_voter_addition(const std::filesystem::pat
     n1.runtime.stop(); n2.runtime.stop(); n3.runtime.stop(); n4.runtime.stop();
 }
 
+void test_raft_durable_learner_restart_recovery(const std::filesystem::path& root) {
+    using namespace shardkv::replication;
+    const auto p1=unused_port(),p2=unused_port(),p3=unused_port(),p4=unused_port();
+    const auto endpoint=[](std::uint16_t port){return RaftEndpoint{"127.0.0.1",port};};
+    const auto d1=root/"learner-restart-n1",d2=root/"learner-restart-n2",d3=root/"learner-restart-n3";
+    {
+        TestRaftRuntimeNode n1(d1,"n1",{"n2","n3"},
+            {{"n2",endpoint(p2)},{"n3",endpoint(p3)},{"n4",endpoint(p4)}},p1);
+        TestRaftRuntimeNode n2(d2,"n2",{"n1","n3"},
+            {{"n1",endpoint(p1)},{"n3",endpoint(p3)},{"n4",endpoint(p4)}},p2);
+        TestRaftRuntimeNode n3(d3,"n3",{"n1","n2"},
+            {{"n1",endpoint(p1)},{"n2",endpoint(p2)},{"n4",endpoint(p4)}},p3);
+        n1.runtime.start();n2.runtime.start();n3.runtime.start();
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+        while(std::chrono::steady_clock::now()<deadline&&
+              static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+              static_cast<int>(n3.runtime.is_leader())!=1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        require(static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+                static_cast<int>(n3.runtime.is_leader())==1,
+                "learner persistence cluster must elect one leader");
+        auto* leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
+        leader->runtime.register_learner({"n4",endpoint(p4)});
+        const auto applied_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(6);
+        while(std::chrono::steady_clock::now()<applied_deadline&&
+              (!n1.configurations.configuration().learners().contains("n4")||
+               !n2.configurations.configuration().learners().contains("n4")||
+               !n3.configurations.configuration().learners().contains("n4")))
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        for(auto* node:{&n1,&n2,&n3})
+            require(node->configurations.configuration().learners().contains("n4"),
+                    "learner registration must be applied by every voter before restart");
+        n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
+    }
+    {
+        TestRaftRuntimeNode n1(d1,"n1",{"n2","n3"},
+            {{"n2",endpoint(p2)},{"n3",endpoint(p3)}},p1);
+        TestRaftRuntimeNode n2(d2,"n2",{"n1","n3"},
+            {{"n1",endpoint(p1)},{"n3",endpoint(p3)}},p2);
+        TestRaftRuntimeNode n3(d3,"n3",{"n1","n2"},
+            {{"n1",endpoint(p1)},{"n2",endpoint(p2)}},p3);
+        for(auto* node:{&n1,&n2,&n3}) {
+            const auto& learners=node->configurations.configuration().learners();
+            const auto learner=learners.find("n4");
+            require(learner!=learners.end()&&learner->second.first=="127.0.0.1"&&
+                    learner->second.second==p4,
+                    "restarted replicas must recover the durable learner endpoint");
+        }
+        n1.runtime.start();n2.runtime.start();n3.runtime.start();
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+        while(std::chrono::steady_clock::now()<deadline&&
+              static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+              static_cast<int>(n3.runtime.is_leader())!=1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        require(static_cast<int>(n1.runtime.is_leader())+static_cast<int>(n2.runtime.is_leader())+
+                static_cast<int>(n3.runtime.is_leader())==1,
+                "restarted voter cluster must elect one leader");
+        auto* leader=n1.runtime.is_leader()?&n1:(n2.runtime.is_leader()?&n2:&n3);
+        require(leader->runtime.learner_match_index("n4")==0,
+                "new leader must recreate learner replication progress after restart");
+        require(!leader->progress.has_quorum({"n4"}),
+                "recovered learner must remain excluded from the voter quorum");
+        n1.runtime.stop();n2.runtime.stop();n3.runtime.stop();
+    }
+}
+
 void test_raft_joint_configuration() {
     using shardkv::replication::RaftConfiguration;
     RaftConfiguration config({"a", "b", "c"});
@@ -822,6 +888,7 @@ int main() {
         test_live_joint_membership_replacement_and_restart(root);
         test_joint_configuration_leader_failover_and_resume(root);
         test_live_non_voter_bootstrap_and_voter_addition(root);
+        test_raft_durable_learner_restart_recovery(root);
         test_raft_joint_election_quorum(root);
         test_non_voter_bootstrap_does_not_vote(root);
         test_raft_configuration_durability(root/"raft-config-test");

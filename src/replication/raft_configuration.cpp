@@ -66,12 +66,24 @@ void RaftConfiguration::begin_joint(std::vector<std::string> new_members) {
     phase_ = Phase::Joint;
 }
 
+void RaftConfiguration::add_learner(std::string id,std::string host,std::uint16_t port) {
+    if(id.empty()||id.size()>1024||host.empty()||host.size()>1024||port==0)
+        throw std::invalid_argument("invalid Raft learner identity or endpoint");
+    if(contains(id))throw std::invalid_argument("a voter cannot also be a learner");
+    if(learners_.size()>=1024)throw std::length_error("Raft learner registry exceeds 1024 entries");
+    if(!learners_.emplace(std::move(id),std::make_pair(std::move(host),port)).second)
+        throw std::invalid_argument("Raft learner is already registered");
+}
+void RaftConfiguration::remove_learner(const std::string& id) {
+    if(learners_.erase(id)==0)throw std::invalid_argument("unknown Raft learner");
+}
 void RaftConfiguration::finalize() {
     if (phase_ != Phase::Joint)
         throw std::logic_error("Raft configuration is not joint");
     old_ = std::move(next_);
     next_.clear();
     phase_ = Phase::Stable;
+    for(const auto& voter:old_) learners_.erase(voter);
 }
 
 } // namespace shardkv::replication
@@ -88,7 +100,8 @@ void RaftConfiguration::finalize() {
 
 namespace shardkv::replication {
 namespace {
-constexpr std::array<std::uint8_t,4> kConfigMagic{'S','K','C','1'};
+constexpr std::array<std::uint8_t,4> kConfigMagic{'S','K','C','2'};
+constexpr std::array<std::uint8_t,4> kLegacyConfigMagic{'S','K','C','1'};
 constexpr std::size_t kMaxConfigBytes=2U*1024U*1024U;
 
 void config_put32(std::vector<std::uint8_t>& out,std::uint32_t v) {
@@ -122,6 +135,15 @@ std::vector<std::uint8_t> encode_configuration(const RaftConfiguration& config) 
         }
     };
     append(config.old_members());append(config.new_members());
+    config_put32(bytes,static_cast<std::uint32_t>(config.learners().size()));
+    for(const auto& [id,endpoint]:config.learners()) {
+        config_put32(bytes,static_cast<std::uint32_t>(id.size()));
+        bytes.insert(bytes.end(),id.begin(),id.end());
+        config_put32(bytes,static_cast<std::uint32_t>(endpoint.first.size()));
+        bytes.insert(bytes.end(),endpoint.first.begin(),endpoint.first.end());
+        bytes.push_back(static_cast<std::uint8_t>(endpoint.second>>8U));
+        bytes.push_back(static_cast<std::uint8_t>(endpoint.second&0xffU));
+    }
     config_put32(bytes,config_crc32(bytes.data(),bytes.size()));
     if(bytes.size()>kMaxConfigBytes)throw std::length_error("Raft configuration exceeds storage limit");
     return bytes;
@@ -164,8 +186,9 @@ void RaftConfigurationStore::recover() {
     std::ifstream in(path_,std::ios::binary);
     if(!in)throw std::runtime_error("cannot read Raft configuration file");
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),{});
+    const bool legacy=bytes.size()>=4&&std::equal(kLegacyConfigMagic.begin(),kLegacyConfigMagic.end(),bytes.begin());
     if(bytes.size()<17||bytes.size()>kMaxConfigBytes||
-       !std::equal(kConfigMagic.begin(),kConfigMagic.end(),bytes.begin()))
+       (!legacy&&!std::equal(kConfigMagic.begin(),kConfigMagic.end(),bytes.begin())))
         throw std::runtime_error("invalid or truncated Raft configuration header");
     const auto stored=config_get32(bytes,bytes.size()-4);
     if(config_crc32(bytes.data(),bytes.size()-4)!=stored)
@@ -192,6 +215,26 @@ void RaftConfigurationStore::recover() {
     auto old_members=read_members(old_count);
     RaftConfiguration recovered(std::move(old_members));
     if(phase==1)recovered.begin_joint(read_members(new_count));
+    if(!legacy) {
+        if(offset+4>bytes.size()-4)throw std::runtime_error("truncated Raft learner count");
+        const auto learner_count=config_get32(bytes,offset);offset+=4;
+        if(learner_count>1024)throw std::runtime_error("too many persisted Raft learners");
+        for(std::uint32_t i=0;i<learner_count;++i) {
+            if(offset+4>bytes.size()-4)throw std::runtime_error("truncated Raft learner ID length");
+            const auto id_length=config_get32(bytes,offset);offset+=4;
+            if(id_length==0||id_length>1024||id_length>bytes.size()-4-offset)
+                throw std::runtime_error("invalid Raft learner ID length");
+            std::string id(reinterpret_cast<const char*>(bytes.data()+offset),id_length);offset+=id_length;
+            if(offset+4>bytes.size()-4)throw std::runtime_error("truncated Raft learner host length");
+            const auto host_length=config_get32(bytes,offset);offset+=4;
+            if(host_length==0||host_length>1024||host_length>bytes.size()-4-offset)
+                throw std::runtime_error("invalid Raft learner host length");
+            std::string host(reinterpret_cast<const char*>(bytes.data()+offset),host_length);offset+=host_length;
+            if(offset+2>bytes.size()-4)throw std::runtime_error("truncated Raft learner port");
+            const auto port=static_cast<std::uint16_t>((bytes[offset]<<8U)|bytes[offset+1]);offset+=2;
+            recovered.add_learner(std::move(id),std::move(host),port);
+        }
+    }
     if(offset!=bytes.size()-4)throw std::runtime_error("trailing bytes in Raft configuration");
     configuration_=std::move(recovered);
 }

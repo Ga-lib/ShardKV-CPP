@@ -113,7 +113,8 @@ std::uint64_t RaftStateMachine::apply_committed(const RaftLog& log,std::uint64_t
                 const auto current = configurations_->configuration();
                 const bool same = current.phase()==configuration->phase() &&
                     current.old_members()==configuration->old_members() &&
-                    current.new_members()==configuration->new_members();
+                    current.new_members()==configuration->new_members() &&
+                    current.learners()==configuration->learners();
                 bool valid_transition = same;
                 if (current.phase()==RaftConfiguration::Phase::Stable) {
                     if (configuration->phase()==RaftConfiguration::Phase::Joint)

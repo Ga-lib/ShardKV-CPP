@@ -67,13 +67,6 @@ std::string handle_admin_command(const std::string& line, const std::string& nod
     if (verb != "LEARNER_STATUS" && !runtime.is_leader())
         return "ERROR membership mutations must run on the current leader";
     if (!(input >> id) || (input >> extra)) return "ERROR expected exactly one node ID";
-    const auto found = std::find_if(registry.begin(), registry.end(),
-        [&](const auto& peer) { return peer.id == id; });
-    if (found == registry.end()) return "ERROR node ID is not in the startup endpoint registry";
-    if (verb == "ADD_LEARNER") {
-        runtime.register_learner(*found);
-        return "OK learner registered; monitor LEARNER_STATUS before promotion";
-    }
     if (verb == "LEARNER_STATUS") {
         return "OK learner_match_index=" + std::to_string(runtime.learner_match_index(id)) +
                " commit_index=" + std::to_string(runtime.commit_index());
@@ -81,6 +74,13 @@ std::string handle_admin_command(const std::string& line, const std::string& nod
     if (verb == "PROMOTE") {
         runtime.promote_learner(id);
         return "OK learner promoted through joint consensus";
+    }
+    const auto found = std::find_if(registry.begin(), registry.end(),
+        [&](const auto& peer) { return peer.id == id; });
+    if (verb == "ADD_LEARNER") {
+        if (found == registry.end()) return "ERROR node ID is not in the startup endpoint registry";
+        runtime.register_learner(*found);
+        return "OK learner registration committed to the replicated configuration";
     }
     if (verb == "REMOVE") {
         if (id == node_id) return "ERROR a node cannot remove itself through this command";
