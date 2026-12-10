@@ -112,7 +112,7 @@ ClientIdentity verify_client_identity(SSL* session) {
         const auto* uri=name->d.uniformResourceIdentifier;
         const auto* bytes=ASN1_STRING_get0_data(uri);
         const int len=ASN1_STRING_length(uri);
-        if(len<=0||std::memchr(bytes,'\\0',static_cast<std::size_t>(len)))
+        if(len<=0||std::memchr(bytes,'\0',static_cast<std::size_t>(len)))
             throw std::runtime_error("client certificate contains malformed URI SAN");
         const std::string value(reinterpret_cast<const char*>(bytes),static_cast<std::size_t>(len));
         constexpr std::string_view prefix="spiffe://shardkv/client/";
