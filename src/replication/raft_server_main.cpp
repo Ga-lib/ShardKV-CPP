@@ -58,10 +58,18 @@ std::string handle_admin_command(const std::string& line, const std::string& nod
     if (verb == "STATUS") {
         if (input >> extra) return "ERROR too many arguments";
         const auto config = configurations.configuration();
+        const auto commit_index = runtime.commit_index();
+        const auto last_applied = runtime.last_applied();
+        const auto leader = runtime.leader_id();
+        const auto apply_lag = commit_index > last_applied ? commit_index - last_applied : 0;
         return std::string("OK node=") + node_id +
             " role=" + (runtime.is_leader() ? "leader" : "follower") +
+            " leader_id=" + leader.value_or("unknown") +
             " term=" + std::to_string(runtime.current_term()) +
-            " commit_index=" + std::to_string(runtime.commit_index()) +
+            " commit_index=" + std::to_string(commit_index) +
+            " last_applied=" + std::to_string(last_applied) +
+            " apply_lag=" + std::to_string(apply_lag) +
+            " peer_count=" + std::to_string(runtime.peer_count()) +
             " members=" + std::to_string(config.members().size());
     }
     if (verb != "LEARNER_STATUS" && !runtime.is_leader())

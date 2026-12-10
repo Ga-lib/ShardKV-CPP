@@ -2494,6 +2494,12 @@ void test_raft_independent_node_sigkill_and_catchup(const std::filesystem::path&
     const auto baseline_info=request(client_ports[leader],"INFO");
     const auto baseline_index=applied_index(baseline_info);
     require(baseline_index>0,"leader must report its applied baseline log index");
+    const auto admin_info=admin_status(leader);
+    require(admin_info.find("leader_id=")!=std::string::npos &&
+            admin_info.find("last_applied=")!=std::string::npos &&
+            admin_info.find("apply_lag=0")!=std::string::npos &&
+            admin_info.find("peer_count=")!=std::string::npos,
+            "Raft admin STATUS must expose leader identity and apply progress");
     wait_for([&] {
         for(std::size_t i=0;i<3;++i)
             if(applied_index(request(client_ports[i],"INFO"))<baseline_index) return false;
