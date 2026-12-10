@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <filesystem>
 #include <mutex>
+#include <map>
+#include <string>
 #include <string>
 #include <vector>
 
@@ -53,7 +55,9 @@ private:
     std::uint64_t base_index_{0};
     std::uint64_t base_term_{0};
     std::vector<RaftLogEntry> entries_;
-    std::array<unsigned char, 32> encryption_key_{};
+    std::map<std::string, std::array<unsigned char, 32>> storage_keys_;
+    std::string active_key_id_;
+    std::uint64_t storage_generation_{0};
     bool encryption_enabled_{false};
 };
 
