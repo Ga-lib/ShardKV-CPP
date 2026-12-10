@@ -40,7 +40,13 @@ std::vector<unsigned char> read_bytes(const fs::path&p){
  std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(in)),{});
  if(in.bad())throw std::runtime_error("read failed: "+p.string());return bytes;
 }
-struct Pkey { EVP_PKEY* value{}; ~Pkey(){EVP_PKEY_free(value);} };
+struct Pkey {
+ EVP_PKEY* value{};
+ Pkey()=default;Pkey(const Pkey&)=delete;Pkey&operator=(const Pkey&)=delete;
+ Pkey(Pkey&&other)noexcept:value(other.value){other.value=nullptr;}
+ Pkey&operator=(Pkey&&other)noexcept{if(this!=&other){EVP_PKEY_free(value);value=other.value;other.value=nullptr;}return *this;}
+ ~Pkey(){EVP_PKEY_free(value);}
+};
 Pkey load_key(const fs::path&p,bool private_key){
  BIO* bio=BIO_new_file(p.c_str(),"rb");if(!bio)throw std::runtime_error("cannot open key file: "+p.string());
  Pkey key;key.value=private_key?PEM_read_bio_PrivateKey(bio,nullptr,nullptr,nullptr):PEM_read_bio_PUBKEY(bio,nullptr,nullptr,nullptr);BIO_free(bio);
@@ -76,7 +82,7 @@ void verify_signature(const fs::path&root,const fs::path&public_key){
 }
 std::vector<Entry> read_manifest(const fs::path&root){
  std::ifstream in(root/"MANIFEST.sha256");std::string line;
- if(!std::getline(in,line)||line!="SHARDKV-BACKUP-1")throw std::runtime_error("invalid backup manifest");
+ if(!std::getline(in,line)||line!="SHARDKV-BACKUP-2")throw std::runtime_error("invalid backup manifest");
  std::vector<Entry>v;std::map<std::string,bool>seen;
  while(std::getline(in,line)){
   std::istringstream row(line);std::string h,n;std::uintmax_t z;
