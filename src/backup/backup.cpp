@@ -111,7 +111,7 @@ void restore(const fs::path&src,const fs::path&dst){
  std::ifstream manifest_input(src/"MANIFEST.sha256",std::ios::binary);
  if(!manifest_input)throw std::runtime_error("cannot read verified backup manifest");
  const std::string manifest_bytes((std::istreambuf_iterator<char>(manifest_input)),{});
- if(!manifest_input.eof())throw std::runtime_error("backup manifest read failed");
+ if(manifest_input.bad())throw std::runtime_error("backup manifest read failed");
  reject_overlap(fs::canonical(src),fs::weakly_canonical(dst));
  if(fs::exists(dst)||fs::is_symlink(fs::symlink_status(dst)))throw std::runtime_error("restore destination must not exist");
  auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);
