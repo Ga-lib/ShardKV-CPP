@@ -194,8 +194,8 @@ void RaftConfigurationStore::persist(const RaftConfiguration& config) {
         throw std::system_error(errno,std::generic_category(),"restrict Raft configuration file permissions");
     config_sync(temp);
     std::error_code ec;std::filesystem::rename(temp,path_,ec);
-    if(encryption_enabled_) ++storage_generation_;
     if(ec)throw std::filesystem::filesystem_error("publish Raft configuration failed",temp,path_,ec);
+    if(encryption_enabled_) ++storage_generation_;
     const auto parent=path_.parent_path().empty()?std::filesystem::path("."):path_.parent_path();
     config_sync(parent,true);
     configuration_=config;
