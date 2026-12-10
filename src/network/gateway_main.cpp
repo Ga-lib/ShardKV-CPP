@@ -11,7 +11,8 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
-#include <iostream>\n#include <memory>
+#include <iostream>
+#include <memory>\n#include <memory>
 #include <netdb.h>
 #include <poll.h>
 #include <sstream>
@@ -68,6 +69,9 @@ void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_
     std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
     shardkv::network::ClientRole role = shardkv::network::ClientRole::Admin;
     if (tls_context) {
+        timeval handshake_timeout{10,0};
+        (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&handshake_timeout,sizeof(handshake_timeout));
+        (void)::setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&handshake_timeout,sizeof(handshake_timeout));
         tls.reset(SSL_new(tls_context));
         if (!tls || SSL_set_fd(tls.get(), client) != 1 || SSL_accept(tls.get()) != 1) return;
         try { role = shardkv::network::verify_client_identity(tls.get()).role; }
@@ -75,28 +79,58 @@ void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_
     }
     timeval timeout{60,0};
     (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
-    std::string pending;char buffer[4096];
+    (void)::setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+    std::string pending; char buffer[4096];
     while(true) {
-        const auto n=tls ? SSL_read(tls.get(),buffer,static_cast<int>(sizeof(buffer)))
-                         : static_cast<int>(::recv(client,buffer,sizeof(buffer),0));
-        if(n<=0)break;
+        const int n=tls ? SSL_read(tls.get(),buffer,static_cast<int>(sizeof(buffer)))
+                        : static_cast<int>(::recv(client,buffer,sizeof(buffer),0));
+        if(n<=0) break;
         pending.append(buffer,static_cast<std::size_t>(n));
-        if(pending.size()>1024*1024){(void)send_all(client,"ERROR request too large\n");break;}
+        if(pending.size()>1024*1024) {
+            const std::string error="ERROR request too large\\n";
+            if(tls) (void)SSL_write(tls.get(),error.data(),static_cast<int>(error.size()));
+            else (void)send_all(client,error);
+            break;
+        }
         std::size_t pos;
-        while((pos=pending.find('\n'))!=std::string::npos) {
-            auto line=pending.substr(0,pos);pending.erase(0,pos+1);
-            if(!line.empty()&&line.back()=='\r')line.pop_back();
+        while((pos=pending.find('\\n'))!=std::string::npos) {
+            auto line=pending.substr(0,pos); pending.erase(0,pos+1);
+            if(!line.empty()&&line.back()=='\\r') line.pop_back();
             std::string response;
             try {
                 const auto command=shardkv::parse_command(line);
-                if(command.type==shardkv::Command::Type::Invalid) response="ERROR "+command.error;\n                else {\n                    const auto verb_end=line.find_first_of(" \\t");\n                    const auto verb=line.substr(0,verb_end);\n                    if(tls && !shardkv::network::authorize_client_command(role,verb)) response="ERROR permission denied";\n                } catch(const std::exception& error) {
+                if(command.type==shardkv::Command::Type::Invalid) response="ERROR "+command.error;
+                else {
+                    const auto verb_end=line.find_first_of(" \\t");
+                    const auto verb=line.substr(0,verb_end);
+                    if(tls && !shardkv::network::authorize_client_command(role,verb))
+                        response="ERROR permission denied";
+                    else if(command.type==shardkv::Command::Type::Ping) response="PONG";
+                    else {
+                        const Node* node=nullptr;
+                        if(command.type==shardkv::Command::Type::Set||
+                           command.type==shardkv::Command::Type::Get||
+                           command.type==shardkv::Command::Type::Delete)
+                            node=&router.owner(command.key);
+                        else node=&router.owner("shardkv-control");
+                        response=forward(*node,line);
+                    }
+                }
+            } catch(const std::exception& error) {
                 response=std::string("ERROR ")+error.what();
             }
-            response.push_back('\n');
-            if(tls) { std::size_t sent=0; while(sent<response.size()) { const int n=SSL_write(tls.get(),response.data()+sent,static_cast<int>(response.size()-sent)); if(n<=0)return; sent+=static_cast<std::size_t>(n); } }\n            else if(!send_all(client,response)){return;}
+            response.push_back('\\n');
+            if(tls) {
+                std::size_t sent=0;
+                while(sent<response.size()) {
+                    const int written=SSL_write(tls.get(),response.data()+sent,
+                                                static_cast<int>(response.size()-sent));
+                    if(written<=0) return;
+                    sent+=static_cast<std::size_t>(written);
+                }
+            } else if(!send_all(client,response)) return;
         }
     }
-    
 }
 
 std::vector<Node> read_nodes(const std::string& path) {
@@ -129,8 +163,8 @@ int main(int argc,char** argv) {
         const int listener=::socket(AF_INET,SOCK_STREAM,0);
         if(listener<0)throw std::runtime_error("gateway socket creation failed");
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
-        sockaddr_in address{};address.sin_family=AF_INET;// Gateway client traffic is plaintext and unauthenticated; keep it local.
-        address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+        sockaddr_in address{};address.sin_family=AF_INET;\n        // Plaintext development mode is loopback-only; mTLS mode may bind externally.
+        address.sin_addr.s_addr=htonl(client_tls ? INADDR_ANY : INADDR_LOOPBACK);
         address.sin_port=htons(static_cast<std::uint16_t>(port));
         if(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0||
            ::listen(listener,128)<0){::close(listener);throw std::runtime_error("gateway bind/listen failed");}
