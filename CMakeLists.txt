@@ -11,7 +11,7 @@ find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS SSL Crypto)
 add_library(shardkv
     src/backup/backup.cpp
     src/storage/engine.cpp
-    src/network/protocol.cpp
+    src/network/protocol.cpp\n    src/network/client_tls.cpp
     src/replication/replica_log.cpp
     src/replication/outbox.cpp
     src/replication/raft_metadata.cpp
