@@ -156,8 +156,8 @@ void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
         test_hooks::maybe_fail(test_hooks::FailurePoint::Rename, "injected Raft snapshot rename failure");
 #endif
         std::filesystem::rename(temp, path_, ec);
-        if(encryption_enabled_) ++storage_generation_;
         if (ec) throw std::filesystem::filesystem_error("publish Raft snapshot failed", temp, path_, ec);
+        if(encryption_enabled_) ++storage_generation_;
         snapshot_ = snapshot;
         const auto parent = path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path();
         sync_path(parent, true);
