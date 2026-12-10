@@ -30,7 +30,10 @@ void serve_client(int client, shardkv::Engine* engine,
         try { role = shardkv::network::verify_client_identity(tls.get()).role; }
         catch (...) { return; }
     }
-    timeval timeout{10,0};\n    (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));\n    (void)::setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));\n    timeout.tv_sec=60;
+    timeval timeout{10,0};
+    (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+    (void)::setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+    timeout.tv_sec=60;
     (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::string pending;
     char buffer[4096];
@@ -41,7 +44,8 @@ void serve_client(int client, shardkv::Engine* engine,
         pending.append(buffer, static_cast<std::size_t>(count));
         if (pending.size() > 1024 * 1024) {
             const std::string error = "ERROR request too large\n";
-            if (tls) (void)SSL_write(tls.get(), error.data(), static_cast<int>(error.size()));\n            else (void)::send(client, error.data(), error.size(), MSG_NOSIGNAL);
+            if (tls) (void)SSL_write(tls.get(), error.data(), static_cast<int>(error.size()));
+            else (void)::send(client, error.data(), error.size(), MSG_NOSIGNAL);
             break;
         }
         std::size_t newline;
