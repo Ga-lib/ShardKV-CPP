@@ -69,7 +69,8 @@ int main(){
             }catch(...){server_error=std::current_exception();}
             ::close(sockets[1]);
         });
-        {
+        std::exception_ptr client_error;
+        try {
             std::unique_ptr<SSL,decltype(&SSL_free)> ssl(SSL_new(client.get()),SSL_free);
             require(ssl&&SSL_set_fd(ssl.get(),sockets[0])==1,"client SSL session must initialize");
             require(SSL_set1_host(ssl.get(),"localhost")==1,"client hostname verification must configure");
@@ -78,10 +79,10 @@ int main(){
             char response[4]{};
             require(SSL_read(ssl.get(),response,4)==4&&std::string(response,4)=="PONG",
                     "client must receive encrypted response");
-        }
+        } catch(...) { client_error=std::current_exception(); }
         ::close(sockets[0]);
         peer.join();
-        if(server_error)std::rethrow_exception(server_error);
+        if(client_error)std::rethrow_exception(client_error);\n        if(server_error)std::rethrow_exception(server_error);
 
         using shardkv::network::ClientRole;
         require(shardkv::network::authorize_client_command(ClientRole::Reader,"GET"),"reader may GET");
