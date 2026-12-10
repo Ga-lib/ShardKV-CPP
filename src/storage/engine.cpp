@@ -506,13 +506,15 @@ void Engine::recover() {
             }
             std::uint64_t sequence=0;
             for(std::size_t i=0;i<8;++i) sequence=(sequence<<8U)|bytes[pos+4+i];
-            if(sequence!=wal_sequence_+1)
-                throw std::runtime_error("encrypted WAL frame sequence is repeated, missing, or reordered");
             const std::uint64_t frame_size=kWalFrameOverhead+length;
             if(remaining<frame_size) {
+                // An incomplete final frame is uncommitted. Its sequence field
+                // is not trusted or consumed; the complete prefix remains authoritative.
                 truncate_wal_tail(wal_path_,record_start);
                 break;
             }
+            if(sequence!=wal_sequence_+1)
+                throw std::runtime_error("encrypted WAL frame sequence is repeated, missing, or reordered");
             auto plain=decrypt_wal_record(wal_key_,bytes.data()+pos,static_cast<std::size_t>(frame_size),sequence);
             wal_sequence_=sequence;
             offset+=frame_size;
