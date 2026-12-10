@@ -253,8 +253,8 @@ std::vector<std::uint8_t> decrypt_wal_record(
 
 std::vector<std::uint8_t> encrypt_snapshot(
     const std::array<unsigned char,32>& key,const std::vector<std::uint8_t>& plain) {
-    if(plain.size()>static_cast<std::size_t>(std::numeric_limits<int>::max()))
-        throw std::length_error("snapshot exceeds AES-GCM single-buffer limit");
+    if(plain.size()<16||plain.size()>static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::length_error("snapshot size is outside the AES-GCM envelope limits");
     std::array<unsigned char,kSnapshotNonceSize> nonce{};
     if(RAND_bytes(nonce.data(),static_cast<int>(nonce.size()))!=1)
         throw std::runtime_error("secure snapshot nonce generation failed");
@@ -292,8 +292,8 @@ std::vector<std::uint8_t> decrypt_snapshot(
        !std::equal(kEncryptedSnapshotMagic.begin(),kEncryptedSnapshotMagic.end(),envelope.begin()))
         throw std::runtime_error("invalid encrypted snapshot envelope");
     const auto cipher_size=envelope.size()-overhead;
-    if(cipher_size>static_cast<std::size_t>(std::numeric_limits<int>::max()))
-        throw std::length_error("snapshot exceeds AES-GCM single-buffer limit");
+    if(cipher_size<16||cipher_size>static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::length_error("encrypted snapshot size is outside the AES-GCM envelope limits");
     const auto* nonce=envelope.data()+kEncryptedSnapshotMagic.size();
     const auto* cipher=nonce+kSnapshotNonceSize;
     const auto* tag=cipher+cipher_size;
