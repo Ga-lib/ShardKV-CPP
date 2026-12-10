@@ -31,10 +31,10 @@ def create_tls_material(root, node_ids):
              "-keyout", str(key), "-out", str(csr), "-subj", f"/CN={node_id}"],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         ext.write_text(
-            "basicConstraints=critical,CA:FALSE\\n"
-            "keyUsage=critical,digitalSignature,keyEncipherment\\n"
-            "extendedKeyUsage=clientAuth,serverAuth\\n"
-            f"subjectAltName=URI:spiffe://shardkv/raft/node/{node_id}\\n",
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=clientAuth,serverAuth\n"
+            f"subjectAltName=URI:spiffe://shardkv/raft/node/{node_id}\n",
             encoding="utf-8")
         subprocess.run(
             ["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca_cert),
