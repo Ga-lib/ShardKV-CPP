@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <openssl/hmac.h>
 #include <openssl/crypto.h>
 #include <sys/stat.h>
 #include <cstdlib>
@@ -31,11 +32,47 @@ constexpr std::array<unsigned char,8> kWalMagic{'S','K','V','W','A','L','2',0};
 constexpr std::size_t kWalNonceSize=16;
 constexpr std::size_t kWalTagSize=16;
 constexpr std::size_t kWalHeaderSize=8+16+16;
-constexpr std::size_t kWalFrameOverhead=4+8+kWalNonceSize+kWalTagSize;
+constexpr std::size_t kWalFrameHeaderSize=4+8+kWalNonceSize+16;
+constexpr std::size_t kWalFrameOverhead=kWalFrameHeaderSize+kWalTagSize;
 constexpr std::uint32_t kMaxWalRecord=2U*kMaxField+16U;
 void append_u64(std::vector<std::uint8_t>& out,std::uint64_t value);
 bool write_all(int fd,const std::uint8_t* data,std::size_t size);
 void sync_directory(const std::filesystem::path& directory);
+
+std::array<unsigned char,32> derive_wal_header_mac_key(
+    const std::array<unsigned char,32>& key) {
+    static constexpr char context[]="ShardKV WAL frame header authentication v1";
+    std::array<unsigned char,32> derived{};
+    unsigned int size=0;
+    if(!HMAC(EVP_sha256(),key.data(),static_cast<int>(key.size()),
+             reinterpret_cast<const unsigned char*>(context),sizeof(context)-1,
+             derived.data(),&size)||size!=derived.size())
+        throw std::runtime_error("WAL header MAC key derivation failed");
+    return derived;
+}
+std::array<unsigned char,16> wal_frame_header_mac(
+    const std::array<unsigned char,32>& key,const std::uint8_t* frame) {
+    std::array<unsigned char,36> material{};
+    std::copy(kWalMagic.begin(),kWalMagic.end(),material.begin());
+    std::copy(frame,frame+28,material.begin()+8);
+    auto mac_key=derive_wal_header_mac_key(key);
+    std::array<unsigned char,EVP_MAX_MD_SIZE> digest{};
+    unsigned int size=0;
+    const auto* result=HMAC(EVP_sha256(),mac_key.data(),static_cast<int>(mac_key.size()),
+                            material.data(),material.size(),digest.data(),&size);
+    OPENSSL_cleanse(mac_key.data(),mac_key.size());
+    if(!result||size<16) throw std::runtime_error("WAL frame header MAC calculation failed");
+    std::array<unsigned char,16> tag{};
+    std::copy(digest.begin(),digest.begin()+16,tag.begin());
+    OPENSSL_cleanse(digest.data(),digest.size());
+    return tag;
+}
+void verify_wal_frame_header(const std::array<unsigned char,32>& key,const std::uint8_t* frame) {
+    const auto expected=wal_frame_header_mac(key,frame);
+    if(CRYPTO_memcmp(expected.data(),frame+28,expected.size())!=0)
+        throw std::runtime_error("encrypted WAL frame header authentication failed");
+}
+
 
 std::array<unsigned char,32> load_wal_key() {
     const char* configured=std::getenv("SHARDKV_WAL_KEY_FILE");
@@ -126,6 +163,8 @@ std::vector<std::uint8_t> encrypt_wal_record(
     frame.insert(frame.end(),length_bytes.begin(),length_bytes.end());
     append_u64(frame,sequence);
     frame.insert(frame.end(),nonce.begin(),nonce.end());
+    const auto header_mac=wal_frame_header_mac(key,frame.data());
+    frame.insert(frame.end(),header_mac.begin(),header_mac.end());
     EVP_CIPHER_CTX* raw=EVP_CIPHER_CTX_new();
     if(!raw) throw std::runtime_error("WAL AES-GCM context allocation failed");
     struct Guard { EVP_CIPHER_CTX* p; ~Guard(){EVP_CIPHER_CTX_free(p);} } guard{raw};
@@ -134,9 +173,9 @@ std::vector<std::uint8_t> encrypt_wal_record(
        EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_IVLEN,static_cast<int>(nonce.size()),nullptr)!=1||
        EVP_EncryptInit_ex(raw,nullptr,nullptr,key.data(),nonce.data())!=1)
         throw std::runtime_error("WAL AES-GCM initialization failed");
-    std::array<unsigned char,20> aad{};
+    std::array<unsigned char,36> aad{};
     std::copy(kWalMagic.begin(),kWalMagic.end(),aad.begin());
-    std::copy(frame.begin(),frame.begin()+12,aad.begin()+8);
+    std::copy(frame.begin(),frame.begin()+28,aad.begin()+8);
     if(EVP_EncryptUpdate(raw,nullptr,&produced,aad.data(),static_cast<int>(aad.size()))!=1)
         throw std::runtime_error("WAL AES-GCM AAD setup failed");
     const auto cipher_offset=frame.size();
@@ -167,12 +206,13 @@ std::vector<std::uint8_t> decrypt_wal_record(
     for(std::size_t i=0;i<8;++i) encoded_sequence=(encoded_sequence<<8U)|frame[4+i];
     if(encoded_sequence!=sequence)
         throw std::runtime_error("encrypted WAL frame sequence mismatch");
+    verify_wal_frame_header(key,frame);
     const auto* nonce=frame+12;
-    const auto* cipher=frame+12+kWalNonceSize;
+    const auto* cipher=frame+kWalFrameHeaderSize;
     const auto* tag=cipher+length;
-    std::array<unsigned char,20> aad{};
+    std::array<unsigned char,36> aad{};
     std::copy(kWalMagic.begin(),kWalMagic.end(),aad.begin());
-    std::copy(frame,frame+12,aad.begin()+8);
+    std::copy(frame,frame+28,aad.begin()+8);
     EVP_CIPHER_CTX* raw=EVP_CIPHER_CTX_new();
     if(!raw) throw std::runtime_error("WAL AES-GCM context allocation failed");
     struct Guard { EVP_CIPHER_CTX* p; ~Guard(){EVP_CIPHER_CTX_free(p);} } guard{raw};
@@ -500,21 +540,26 @@ void Engine::recover() {
                 (static_cast<std::uint32_t>(bytes[pos+2])<<8U)|bytes[pos+3];
             if(length==0||length>kMaxWalRecord)
                 throw std::runtime_error("invalid encrypted WAL frame length");
-            if(remaining<12) {
+            if(remaining<28) {
                 truncate_wal_tail(wal_path_,record_start);
                 break;
             }
+            if(remaining<kWalFrameHeaderSize) {
+                truncate_wal_tail(wal_path_,record_start);
+                break;
+            }
+            verify_wal_frame_header(wal_key_,bytes.data()+pos);
             std::uint64_t sequence=0;
             for(std::size_t i=0;i<8;++i) sequence=(sequence<<8U)|bytes[pos+4+i];
+            if(sequence!=wal_sequence_+1)
+                throw std::runtime_error("encrypted WAL frame sequence is repeated, missing, or reordered");
             const std::uint64_t frame_size=kWalFrameOverhead+length;
             if(remaining<frame_size) {
-                // An incomplete final frame is uncommitted. Its sequence field
-                // is not trusted or consumed; the complete prefix remains authoritative.
+                // The authenticated header is complete, but the ciphertext/tag
+                // tail is incomplete; this record was never acknowledged.
                 truncate_wal_tail(wal_path_,record_start);
                 break;
             }
-            if(sequence!=wal_sequence_+1)
-                throw std::runtime_error("encrypted WAL frame sequence is repeated, missing, or reordered");
             auto plain=decrypt_wal_record(wal_key_,bytes.data()+pos,static_cast<std::size_t>(frame_size),sequence);
             wal_sequence_=sequence;
             offset+=frame_size;
