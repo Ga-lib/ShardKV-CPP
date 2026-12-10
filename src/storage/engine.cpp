@@ -407,8 +407,14 @@ void atomic_write(const std::filesystem::path& path,const std::vector<std::uint8
     const int write_error=errno;
     const int sync_result=written?::fsync(fd):-1;
     const int sync_error=errno;
-    const int close_result=::close(fd);
-    const int close_error=errno;
+    int close_result=::close(fd);
+    int close_error=errno;
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+    if(const char* fail=std::getenv("SHARDKV_TEST_ENGINE_ATOMIC_WRITE_CLOSE");fail&&*fail=='1') {
+        close_result=-1;
+        close_error=EIO;
+    }
+#endif
     if(!written||sync_result<0||close_result<0) {
         std::filesystem::remove(temp);
         const int error=!written?write_error:(sync_result<0?sync_error:close_error);
