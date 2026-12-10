@@ -8,6 +8,10 @@
 #include <cerrno>
 #include <fstream>
 #include <iomanip>
+#include <map>
+#include <cstdlib>
+#include <iterator>
+#include <sys/syscall.h>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -28,11 +32,91 @@ std::string sha256(const fs::path&p){std::ifstream in(p,std::ios::binary);if(!in
 using Entry=std::pair<std::string,std::uintmax_t>;
 std::vector<Entry> inventory(const fs::path&root){std::vector<Entry>v;for(fs::recursive_directory_iterator i(root),e;i!=e;++i){auto s=i->symlink_status();if(fs::is_symlink(s))throw std::runtime_error("symlinks forbidden in backup");if(fs::is_directory(s))continue;if(!fs::is_regular_file(s))throw std::runtime_error("unsupported backup file type");auto r=i->path().lexically_relative(root);if(!excluded(r))v.emplace_back(r.generic_string(),fs::file_size(i->path()));}std::sort(v.begin(),v.end());return v;}
 void manifest(const fs::path&root){auto v=inventory(root);auto p=root/"MANIFEST.sha256.tmp";std::ofstream o(p,std::ios::binary|std::ios::trunc);if(!o)throw std::runtime_error("cannot create manifest");o<<"SHARDKV-BACKUP-1\n";for(auto&[n,z]:v)o<<sha256(root/n)<<" "<<z<<" "<<std::quoted(n)<<"\n";o.flush();if(!o)throw std::runtime_error("manifest write failed");o.close();int fd=::open(p.c_str(),O_RDONLY);if(fd<0)throw std::system_error(errno,std::generic_category(),"open manifest");int r=::fsync(fd),e=errno;::close(fd);if(r<0)throw std::system_error(e,std::generic_category(),"fsync manifest");fs::rename(p,root/"MANIFEST.sha256");sync_dir(root);}
-std::vector<Entry> read_manifest(const fs::path&root){std::ifstream in(root/"MANIFEST.sha256");std::string line;if(!std::getline(in,line)||line!="SHARDKV-BACKUP-1")throw std::runtime_error("invalid backup manifest");std::vector<Entry>v;while(std::getline(in,line)){std::istringstream row(line);std::string h,n;std::uintmax_t z;if(!(row>>h>>z>>std::quoted(n))||h.size()!=64||n.empty())throw std::runtime_error("malformed manifest entry");fs::path p(n);if(p.is_absolute())throw std::runtime_error("absolute manifest path");for(auto&part:p)if(part==".."||part==".")throw std::runtime_error("unsafe manifest path");v.emplace_back(p.generic_string(),z);}if(!in.eof())throw std::runtime_error("manifest read failed");std::sort(v.begin(),v.end());return v;}
-void verify_impl(const fs::path&root){if(!fs::is_directory(root))throw std::runtime_error("backup directory missing");auto v=read_manifest(root);if(v!=inventory(root))throw std::runtime_error("backup inventory mismatch");for(auto&[n,z]:v){auto p=root/n;if(fs::file_size(p)!=z)throw std::runtime_error("backup size mismatch: "+n);}}
+std::vector<Entry> read_manifest(const fs::path&root){
+ std::ifstream in(root/"MANIFEST.sha256");std::string line;
+ if(!std::getline(in,line)||line!="SHARDKV-BACKUP-1")throw std::runtime_error("invalid backup manifest");
+ std::vector<Entry>v;std::map<std::string,bool>seen;
+ while(std::getline(in,line)){
+  std::istringstream row(line);std::string h,n;std::uintmax_t z;
+  if(!(row>>h>>z>>std::quoted(n))||h.size()!=64||n.empty())throw std::runtime_error("malformed manifest entry");
+  if(!std::all_of(h.begin(),h.end(),[](unsigned char ch){return (ch>='0'&&ch<='9')||(ch>='a'&&ch<='f');}))throw std::runtime_error("invalid SHA-256 encoding");
+  fs::path p(n);if(p.empty()||p.is_absolute()||p.has_root_name())throw std::runtime_error("absolute manifest path");
+  for(auto&part:p)if(part==".."||part=="."||part.empty())throw std::runtime_error("unsafe manifest path");
+  if(p.generic_string()!=n||n=="MANIFEST.sha256"||n=="MANIFEST.sha256.tmp"||!seen.emplace(n,true).second)throw std::runtime_error("duplicate or reserved manifest path");
+  v.emplace_back(n,z);
+ }
+ if(!in.eof())throw std::runtime_error("manifest read failed");
+ std::sort(v.begin(),v.end());return v;
+}
+std::map<std::string,std::string> read_hashes(const fs::path&root){
+ std::ifstream in(root/"MANIFEST.sha256");std::string line;
+ if(!std::getline(in,line)||line!="SHARDKV-BACKUP-1")throw std::runtime_error("invalid backup manifest");
+ std::map<std::string,std::string> hashes;
+ while(std::getline(in,line)){std::istringstream row(line);std::string h,n;std::uintmax_t z;
+  if(!(row>>h>>z>>std::quoted(n))||!hashes.emplace(n,h).second)throw std::runtime_error("malformed manifest entry");
+ }
+ if(!in.eof())throw std::runtime_error("manifest read failed");return hashes;
+}
+void verify_impl(const fs::path&root){
+ if(!fs::is_directory(root)||fs::is_symlink(fs::symlink_status(root)))throw std::runtime_error("backup directory missing or is a symlink");
+ auto v=read_manifest(root);if(v!=inventory(root))throw std::runtime_error("backup inventory mismatch");
+ const auto hashes=read_hashes(root);
+ for(auto&[n,z]:v){auto p=root/n;if(fs::file_size(p)!=z)throw std::runtime_error("backup size mismatch: "+n);
+  const auto expected=hashes.find(n);if(expected==hashes.end()||sha256(p)!=expected->second)throw std::runtime_error("SHA-256 mismatch: "+n);
+ }
+}
+bool within(const fs::path&parent,const fs::path&child){
+ auto a=parent.begin(),b=child.begin();for(;a!=parent.end()&&b!=child.end()&&*a==*b;++a,++b){}
+ return a==parent.end();
+}
+void reject_overlap(const fs::path&a,const fs::path&b){
+ const auto ca=fs::weakly_canonical(a),cb=fs::weakly_canonical(b);
+ if(within(ca,cb)||within(cb,ca))throw std::runtime_error("source and destination directories must not overlap");
+}
+fs::path make_stage(const fs::path&parent,const std::string&prefix){
+ auto pattern=(parent/(prefix+".XXXXXX")).string();std::vector<char> name(pattern.begin(),pattern.end());name.push_back('\0');
+ char* made=::mkdtemp(name.data());if(!made)throw std::system_error(errno,std::generic_category(),"create private staging directory");
+ return fs::path(made);
+}
+void publish_noreplace(const fs::path&stage,const fs::path&destination){
+#ifdef __linux__
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+ if(::syscall(SYS_renameat2,AT_FDCWD,stage.c_str(),AT_FDCWD,destination.c_str(),RENAME_NOREPLACE)<0)
+  throw std::system_error(errno,std::generic_category(),"publish directory without replacing destination");
+#else
+ if(fs::exists(destination)||fs::is_symlink(fs::symlink_status(destination)))throw std::runtime_error("destination already exists");
+ if(::rename(stage.c_str(),destination.c_str())<0)throw std::system_error(errno,std::generic_category(),"publish directory");
+#endif
+}
 void copy_tree(const fs::path&from,const fs::path&to){for(fs::recursive_directory_iterator i(from),e;i!=e;++i){auto rel=i->path().lexically_relative(from);if(excluded(rel)){if(i->is_directory())i.disable_recursion_pending();continue;}auto s=i->symlink_status();if(fs::is_symlink(s))throw std::runtime_error("symlinks forbidden in backup");auto dst=to/rel;if(fs::is_directory(s))fs::create_directories(dst);else if(fs::is_regular_file(s)){fs::create_directories(dst.parent_path());fs::copy_file(i->path(),dst);sync_file(dst);}else throw std::runtime_error("unsupported source file type");}}
 }
-void create(const fs::path&src,const fs::path&dst){if(!fs::is_directory(src)||!fs::is_directory(src/"engine"))throw std::runtime_error("node data directory or engine directory missing");if(fs::exists(dst))throw std::runtime_error("backup destination already exists");Lock lock(src/"engine"/".shardkv.lock");auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);auto stage=parent/(dst.filename().string()+".staging."+std::to_string(::getpid()));if(fs::exists(stage))fs::remove_all(stage);try{fs::create_directories(stage);copy_tree(src,stage);sync_tree_dirs(stage);manifest(stage);verify_impl(stage);fs::rename(stage,dst);sync_dir(parent);}catch(...){std::error_code e;fs::remove_all(stage,e);throw;}}
-void verify(const fs::path&p){verify_impl(p);for(auto&[n,z]:read_manifest(p)){(void)z;if(sha256(p/n).empty())throw std::runtime_error("empty digest");std::ifstream in(p/"MANIFEST.sha256");std::string line;std::getline(in,line);bool ok=false;while(std::getline(in,line)){std::istringstream row(line);std::string h,name;std::uintmax_t size;if(row>>h>>size>>std::quoted(name)&&name==n&&h==sha256(p/n)&&size==fs::file_size(p/n)){ok=true;break;}}if(!ok)throw std::runtime_error("SHA-256 mismatch: "+n);}}
-void restore(const fs::path&src,const fs::path&dst){verify(src);if(fs::exists(dst))throw std::runtime_error("restore destination must not exist");auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);auto stage=parent/(dst.filename().string()+".restore."+std::to_string(::getpid()));if(fs::exists(stage))fs::remove_all(stage);try{fs::create_directories(stage);for(auto&[n,z]:read_manifest(src)){(void)z;auto p=fs::path(n);auto to=stage/p;fs::create_directories(to.parent_path());fs::copy_file(src/p,to);sync_file(to);}sync_tree_dirs(stage);manifest(stage);verify(stage);fs::rename(stage,dst);sync_dir(parent);}catch(...){std::error_code e;fs::remove_all(stage,e);throw;}}
+void create(const fs::path&src,const fs::path&dst){
+ if(!fs::is_directory(src)||!fs::is_directory(src/"engine"))throw std::runtime_error("node data directory or engine directory missing");
+ auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);
+ const auto source=fs::canonical(src);const auto destination=fs::weakly_canonical(dst);
+ reject_overlap(source,destination);
+ if(fs::exists(dst)||fs::is_symlink(fs::symlink_status(dst)))throw std::runtime_error("backup destination already exists");
+ Lock lock(source/"engine"/".shardkv.lock");
+ auto stage=make_stage(parent,dst.filename().string()+".staging");
+ try{copy_tree(source,stage);sync_tree_dirs(stage);manifest(stage);verify_impl(stage);
+  publish_noreplace(stage,dst);sync_dir(parent);
+ }catch(...){std::error_code e;fs::remove_all(stage,e);throw;}
+}
+void verify(const fs::path&p){verify_impl(p);}
+void restore(const fs::path&src,const fs::path&dst){
+ verify(src);auto entries=read_manifest(src);
+ auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);
+ reject_overlap(fs::canonical(src),fs::weakly_canonical(dst));
+ if(fs::exists(dst)||fs::is_symlink(fs::symlink_status(dst)))throw std::runtime_error("restore destination must not exist");
+ auto stage=make_stage(parent,dst.filename().string()+".restore");
+ try{
+  for(auto&[n,z]:entries){(void)z;auto p=fs::path(n);auto to=stage/p;fs::create_directories(to.parent_path());fs::copy_file(src/p,to);sync_file(to);}
+  // Preserve the exact verified manifest. Never bless bytes that changed after source verification.
+  fs::copy_file(src/"MANIFEST.sha256",stage/"MANIFEST.sha256");sync_file(stage/"MANIFEST.sha256");
+  sync_tree_dirs(stage);verify_impl(stage);
+  publish_noreplace(stage,dst);sync_dir(parent);
+ }catch(...){std::error_code e;fs::remove_all(stage,e);throw;}
+}
 }
