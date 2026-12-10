@@ -3846,6 +3846,112 @@ int main() {
 
             if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
                 throw std::runtime_error("cannot restore plaintext WAL test mode");
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for Raft snapshot encryption tests");
+            const auto encrypted_snapshot_path=root/"encrypted-raft-snapshot"/"snapshot.bin";
+            const std::string raft_snapshot_secret="raft-snapshot-secret-not-on-disk";
+            shardkv::replication::RaftSnapshot snapshot{
+                7,3,std::vector<std::uint8_t>(raft_snapshot_secret.begin(),raft_snapshot_secret.end())};
+            {
+                shardkv::replication::RaftSnapshotStore store(encrypted_snapshot_path);
+                store.persist(snapshot);
+            }
+            std::vector<unsigned char> encrypted_snapshot_bytes;
+            {
+                std::ifstream in(encrypted_snapshot_path,std::ios::binary);
+                encrypted_snapshot_bytes.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> raft_snapshot_magic{'S','K','V','R','S','N','P','1'};
+            require(encrypted_snapshot_bytes.size()>92&&
+                    std::equal(raft_snapshot_magic.begin(),raft_snapshot_magic.end(),encrypted_snapshot_bytes.begin()),
+                    "Raft snapshot must use the versioned authenticated encryption envelope");
+            const std::string snapshot_disk(encrypted_snapshot_bytes.begin(),encrypted_snapshot_bytes.end());
+            require(snapshot_disk.find(raft_snapshot_secret)==std::string::npos,
+                    "Raft snapshot encryption must not expose state bytes in plaintext");
+            struct stat raft_snapshot_stat{};
+            require(::stat(encrypted_snapshot_path.c_str(),&raft_snapshot_stat)==0&&
+                    (raft_snapshot_stat.st_mode&0077)==0,
+                    "encrypted Raft snapshot must be restricted to owner-only permissions");
+            {
+                shardkv::replication::RaftSnapshotStore recovered(encrypted_snapshot_path);
+                const auto loaded=recovered.load();
+                require(loaded&&*loaded==snapshot,
+                        "encrypted Raft snapshot must preserve index, term, and state after restart");
+            }
+
+            const auto tampered_raft_snapshot=root/"encrypted-raft-snapshot-tampered.bin";
+            std::filesystem::copy_file(encrypted_snapshot_path,tampered_raft_snapshot);
+            {
+                std::fstream file(tampered_raft_snapshot,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt the encrypted Raft snapshot tag");
+            }
+            bool raft_snapshot_tamper_rejected=false;
+            try { shardkv::replication::RaftSnapshotStore invalid(tampered_raft_snapshot); }
+            catch(const std::runtime_error&) { raft_snapshot_tamper_rejected=true; }
+            require(raft_snapshot_tamper_rejected,
+                    "encrypted Raft snapshot authentication failure must stop recovery");
+
+            const auto snapshot_before_failure=encrypted_snapshot_bytes;
+            {
+                shardkv::replication::RaftSnapshotStore store(encrypted_snapshot_path);
+                shardkv::replication::test_hooks::fail_next(
+                    shardkv::replication::test_hooks::FailurePoint::ShortWrite);
+                bool short_write_rejected=false;
+                try {
+                    shardkv::replication::RaftSnapshot next{8,3,
+                        std::vector<std::uint8_t>{'n','e','w'}};
+                    store.persist(next);
+                } catch(const std::system_error&) { short_write_rejected=true; }
+                require(short_write_rejected,
+                        "injected short write must abort encrypted Raft snapshot publication");
+            }
+            {
+                std::ifstream in(encrypted_snapshot_path,std::ios::binary);
+                const std::vector<unsigned char> after(
+                    std::istreambuf_iterator<char>(in),{});
+                require(after==snapshot_before_failure,
+                        "failed encrypted Raft snapshot publication must preserve the previous durable file");
+                shardkv::replication::RaftSnapshotStore recovered(encrypted_snapshot_path);
+                require(recovered.load()&&*recovered.load()==snapshot,
+                        "restart after failed encrypted Raft snapshot publication must recover old state");
+            }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch Raft snapshot test key");
+            bool raft_snapshot_wrong_key_rejected=false;
+            try { shardkv::replication::RaftSnapshotStore invalid(encrypted_snapshot_path); }
+            catch(const std::runtime_error&) { raft_snapshot_wrong_key_rejected=true; }
+            require(raft_snapshot_wrong_key_rejected,"encrypted Raft snapshot must reject an incorrect key");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for missing-key Raft snapshot test");
+            bool raft_snapshot_missing_key_rejected=false;
+            try { shardkv::replication::RaftSnapshotStore invalid(encrypted_snapshot_path); }
+            catch(const std::runtime_error&) { raft_snapshot_missing_key_rejected=true; }
+            require(raft_snapshot_missing_key_rejected,
+                    "encrypted Raft snapshot must never fall back without its key");
+
+            const auto legacy_raft_snapshot_path=root/"legacy-raft-snapshot"/"snapshot.bin";
+            {
+                shardkv::replication::RaftSnapshotStore legacy(legacy_raft_snapshot_path);
+                legacy.persist({4,2,std::vector<std::uint8_t>{'l','e','g','a','c','y'}});
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for legacy Raft snapshot compatibility test");
+            bool legacy_raft_snapshot_rejected=false;
+            try { shardkv::replication::RaftSnapshotStore invalid(legacy_raft_snapshot_path); }
+            catch(const std::runtime_error&) { legacy_raft_snapshot_rejected=true; }
+            require(legacy_raft_snapshot_rejected,
+                    "encrypted mode must refuse plaintext Raft snapshots until explicit offline migration");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for legacy Raft snapshot compatibility test");
+            {
+                shardkv::replication::RaftSnapshotStore legacy(legacy_raft_snapshot_path);
+                require(legacy.load()&&legacy.load()->state==std::vector<std::uint8_t>({'l','e','g','a','c','y'}),
+                        "legacy plaintext Raft snapshots must remain readable when encryption is disabled");
+            }
         }
 
         {
