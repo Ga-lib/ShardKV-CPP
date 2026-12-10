@@ -213,3 +213,4 @@ void restore(const fs::path&src,const fs::path&dst,const fs::path&pub,const fs::
  }catch(...){std::error_code e;fs::remove_all(stage,e);throw;}
 }
 }
+}
