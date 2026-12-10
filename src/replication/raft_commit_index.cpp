@@ -1,5 +1,6 @@
 #include "shardkv/replication/raft_commit_index.hpp"
 #include "shardkv/replication/detail/unique_fd.hpp"
+#include "shardkv/replication/detail/encrypted_file.hpp"
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
 #include "shardkv/replication/raft_test_hooks.hpp"
 #endif
@@ -15,10 +16,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <utility>
+#include <openssl/crypto.h>
 
 namespace shardkv::replication {
 namespace {
 constexpr std::array<std::uint8_t, 4> kMagic{'S', 'K', 'C', '1'};
+constexpr std::array<std::uint8_t,8> kEncryptedMagic{'S','K','V','R','I','D','X','1'};
 constexpr std::size_t kSize = 16;
 
 void put_u64(std::uint8_t* out, std::uint64_t value) {
@@ -59,8 +62,12 @@ void sync_path(const std::filesystem::path& path, bool directory = false) {
 } // namespace
 
 RaftCommitIndexStore::RaftCommitIndexStore(std::filesystem::path path) : path_(std::move(path)) {
+    encryption_enabled_=detail::load_storage_key(encryption_key_);
     if (!path_.parent_path().empty()) std::filesystem::create_directories(path_.parent_path());
     recover();
+}
+RaftCommitIndexStore::~RaftCommitIndexStore() {
+    OPENSSL_cleanse(encryption_key_.data(),encryption_key_.size());
 }
 
 std::uint64_t RaftCommitIndexStore::value() const {
@@ -83,22 +90,27 @@ void RaftCommitIndexStore::persist(std::uint64_t commit_index) {
     bytes[14] = static_cast<std::uint8_t>(checksum >> 8U);
     bytes[15] = static_cast<std::uint8_t>(checksum);
 
+    const std::vector<std::uint8_t> plain(bytes.begin(),bytes.end());
+    const auto stored=encryption_enabled_
+        ? detail::encrypt_storage_file(encryption_key_,kEncryptedMagic,
+            "ShardKV Raft commit index file encryption v1",plain)
+        : plain;
     const auto temp = path_.string() + ".tmp." + std::to_string(::getpid());
     detail::UniqueFd fd(::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600));
     if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft commit index");
     try {
         std::size_t offset = 0;
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
-        if (bytes.size() > 1) {
-            const auto prefix = std::max<std::size_t>(1, bytes.size() / 2);
-            const auto count = ::write(fd.get(), bytes.data(), prefix);
+        if (stored.size() > 1) {
+            const auto prefix = std::max<std::size_t>(1, stored.size() / 2);
+            const auto count = ::write(fd.get(), stored.data(), prefix);
             if (count < 0) throw std::system_error(errno, std::generic_category(), "write temporary Raft commit index");
             offset = static_cast<std::size_t>(count);
             test_hooks::maybe_fail(test_hooks::FailurePoint::ShortWrite, "injected short Raft commit-index write");
         }
 #endif
-        while (offset < bytes.size()) {
-            const auto count = ::write(fd.get(), bytes.data() + offset, bytes.size() - offset);
+        while (offset < stored.size()) {
+            const auto count = ::write(fd.get(), stored.data() + offset, stored.size() - offset);
             if (count < 0) { if (errno == EINTR) continue; throw std::system_error(errno, std::generic_category(), "write temporary Raft commit index"); }
             if (count == 0) throw std::runtime_error("short write while publishing Raft commit index");
             offset += static_cast<std::size_t>(count);
@@ -138,6 +150,16 @@ void RaftCommitIndexStore::recover() {
     std::ifstream in(path_, std::ios::binary);
     if (!in) throw std::runtime_error("cannot read Raft commit index");
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
+    const bool encrypted=bytes.size()>=kEncryptedMagic.size()&&
+        std::equal(kEncryptedMagic.begin(),kEncryptedMagic.end(),bytes.begin());
+    if(encrypted) {
+        if(!encryption_enabled_)
+            throw std::runtime_error("encrypted Raft commit index requires SHARDKV_WAL_KEY_FILE");
+        bytes=detail::decrypt_storage_file(encryption_key_,kEncryptedMagic,
+            "ShardKV Raft commit index file encryption v1",bytes,kSize);
+    } else if(encryption_enabled_) {
+        throw std::runtime_error("plaintext Raft commit index detected while encryption is enabled; perform an explicit offline migration");
+    }
     if (bytes.size() != kSize || !std::equal(kMagic.begin(), kMagic.end(), bytes.begin()))
         throw std::runtime_error("invalid or truncated Raft commit index");
     const auto stored = (std::uint32_t(bytes[12]) << 24U) |
