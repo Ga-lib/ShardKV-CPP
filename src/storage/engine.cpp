@@ -162,6 +162,10 @@ std::vector<std::uint8_t> decrypt_wal_record(
         (static_cast<std::uint32_t>(frame[2])<<8U)|frame[3];
     if(length==0||length>kMaxWalRecord||frame_size!=kWalFrameOverhead+length)
         throw std::runtime_error("invalid encrypted WAL frame length");
+    std::uint64_t encoded_sequence=0;
+    for(std::size_t i=0;i<8;++i) encoded_sequence=(encoded_sequence<<8U)|frame[4+i];
+    if(encoded_sequence!=sequence)
+        throw std::runtime_error("encrypted WAL frame sequence mismatch");
     const auto* nonce=frame+12;
     const auto* cipher=frame+12+kWalNonceSize;
     const auto* tag=cipher+length;
