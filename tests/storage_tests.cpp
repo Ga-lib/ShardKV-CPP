@@ -79,6 +79,28 @@ void generate_backup_keypair(const std::filesystem::path& private_path,
     if(::chmod(private_path.c_str(),S_IRUSR|S_IWUSR)<0)
         throw std::runtime_error("cannot restrict test private key permissions");
 }
+
+void resign_test_manifest(const std::filesystem::path& directory,
+                          const std::filesystem::path& private_path) {
+    BIO* bio=BIO_new_file(private_path.c_str(),"rb");
+    if(!bio)throw std::runtime_error("cannot open test signing key");
+    EVP_PKEY* key=PEM_read_bio_PrivateKey(bio,nullptr,nullptr,nullptr);BIO_free(bio);
+    if(!key)throw std::runtime_error("cannot parse test signing key");
+    std::ifstream input(directory/"MANIFEST.sha256",std::ios::binary);
+    std::vector<unsigned char> message((std::istreambuf_iterator<char>(input)),{});
+    EVP_MD_CTX* context=EVP_MD_CTX_new();
+    if(!context){EVP_PKEY_free(key);throw std::runtime_error("test signing context allocation failed");}
+    std::size_t size=0;
+    const bool initialized=EVP_DigestSignInit(context,nullptr,nullptr,nullptr,key)==1;
+    const bool sized=initialized&&EVP_DigestSign(context,nullptr,&size,message.data(),message.size())==1;
+    std::vector<unsigned char> signature(size);
+    const bool signed_ok=sized&&EVP_DigestSign(context,signature.data(),&size,message.data(),message.size())==1;
+    EVP_MD_CTX_free(context);EVP_PKEY_free(key);
+    if(!signed_ok)throw std::runtime_error("test manifest signing failed");
+    std::ofstream output(directory/"MANIFEST.sig",std::ios::binary|std::ios::trunc);
+    output.write(reinterpret_cast<const char*>(signature.data()),static_cast<std::streamsize>(size));
+    if(!output)throw std::runtime_error("cannot write test manifest signature");
+}
 std::string request(std::uint16_t port,const std::string& command) {
     const int fd=::socket(AF_INET,SOCK_STREAM,0);
     if(fd<0) throw std::runtime_error("client test socket failed");
@@ -2626,6 +2648,7 @@ int main() {
             std::filesystem::copy(backup,hostile,std::filesystem::copy_options::recursive);
             { std::ofstream m(hostile/"MANIFEST.sha256",std::ios::trunc);
               m<<"SHARDKV-BACKUP-2\n"<<std::string(64,'0')<<" 1 "<<std::quoted("../escape")<<"\n"; }
+            resign_test_manifest(hostile,key_a_priv);
             bool traversal=false;
             try { shardkv::backup::verify(hostile,key_a_pub); } catch(const std::runtime_error&) { traversal=true; }
             require(traversal,"backup verification must reject forged manifest path traversal");
