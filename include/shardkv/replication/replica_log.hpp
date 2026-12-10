@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <array>
 
 namespace shardkv::replication {
 
@@ -22,6 +23,7 @@ public:
 
     ReplicaLog(const ReplicaLog&) = delete;
     ReplicaLog& operator=(const ReplicaLog&) = delete;
+    ~ReplicaLog();
 
     [[nodiscard]] ApplyResult apply(std::uint64_t sequence, Operation operation,
                                     std::string_view key, std::string_view value = {});
@@ -33,6 +35,10 @@ private:
     void recover();
 
     std::filesystem::path path_;
+    int log_fd_{-1};
+    int lock_fd_{-1};
+    bool encryption_enabled_{false};
+    std::array<unsigned char, 32> storage_key_{};
     Engine& engine_;
     mutable std::mutex mutex_;
     std::uint64_t last_sequence_{0};

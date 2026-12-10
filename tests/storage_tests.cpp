@@ -4412,6 +4412,43 @@ int main() {
                     "conflicting duplicate must remain detectable after follower restart");
         }
 
+
+        {
+            const auto replica_key_path=root/"replica-log.key";
+            {
+                std::array<unsigned char,32> key{};
+                for(std::size_t i=0;i<key.size();++i)key[i]=static_cast<unsigned char>(0x91+i);
+                std::ofstream out(replica_key_path,std::ios::binary|std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(key.data()),static_cast<std::streamsize>(key.size()));out.close();
+                if(!out||::chmod(replica_key_path.c_str(),S_IRUSR|S_IWUSR)<0)throw std::runtime_error("cannot create private ReplicaLog encryption key");
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",replica_key_path.c_str(),1)<0)throw std::runtime_error("cannot enable ReplicaLog encryption");
+            const auto encrypted_log=root/"encrypted-replica"/"replica.wal";
+            const auto encrypted_engine=root/"encrypted-replica"/"engine";
+            {
+                shardkv::Engine engine(encrypted_engine);shardkv::replication::ReplicaLog log(encrypted_log,engine);
+                if(::setenv("SHARDKV_TEST_REPLICA_LOG_FAIL_AFTER_FSYNC","1",1)<0)throw std::runtime_error("enable ReplicaLog crash-window injection");
+                bool interrupted=false;
+                try{(void)log.apply(1,shardkv::replication::Operation::Put,"replica-encrypted-secret","replica-value-must-not-be-plaintext");}
+                catch(const std::runtime_error&){interrupted=true;}
+                if(::unsetenv("SHARDKV_TEST_REPLICA_LOG_FAIL_AFTER_FSYNC")<0)throw std::runtime_error("disable ReplicaLog crash-window injection");
+                require(interrupted&&!engine.get("replica-encrypted-secret"),"fault injection should stop after durable log append and before Engine mutation");
+            }
+            std::vector<char> bytes;{std::ifstream in(encrypted_log,std::ios::binary);bytes.assign(std::istreambuf_iterator<char>(in),{});}
+            const std::string disk(bytes.begin(),bytes.end());
+            require(disk.find("replica-encrypted-secret")==std::string::npos&&disk.find("replica-value-must-not-be-plaintext")==std::string::npos,"encrypted ReplicaLog must not expose keys or values");
+            require(bytes.size()>8&&disk.substr(0,4)=="SKR2","encrypted ReplicaLog must use authenticated SKR2 frames");
+            {std::ofstream tail(encrypted_log,std::ios::binary|std::ios::app);tail.write("SKR",3);require(static_cast<bool>(tail),"append incomplete encrypted frame prefix");}
+            {
+                shardkv::Engine engine(encrypted_engine);shardkv::replication::ReplicaLog recovered(encrypted_log,engine);
+                require(recovered.last_sequence()==1&&engine.get("replica-encrypted-secret")=="replica-value-must-not-be-plaintext","encrypted ReplicaLog should truncate a torn tail and replay after restart");
+            }
+            const auto tampered=root/"encrypted-replica-tampered.wal";std::filesystem::copy_file(encrypted_log,tampered,std::filesystem::copy_options::overwrite_existing);
+            {std::fstream f(tampered,std::ios::binary|std::ios::in|std::ios::out);f.seekg(-1,std::ios::end);char b{};f.get(b);f.seekp(-1,std::ios::end);f.put(static_cast<char>(b^1));require(static_cast<bool>(f),"tamper encrypted ReplicaLog tag");}
+            bool rejected=false;try{shardkv::Engine engine(root/"tampered-replica-engine");shardkv::replication::ReplicaLog invalid(tampered,engine);}catch(const std::runtime_error&){rejected=true;}
+            require(rejected,"complete encrypted ReplicaLog records with invalid GCM tags must fail closed");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)throw std::runtime_error("cannot disable ReplicaLog encryption test key");
+        }
         {
             using shardkv::routing::Node;
             shardkv::routing::Partitioner old_ring({
