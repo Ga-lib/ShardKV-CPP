@@ -66,7 +66,9 @@ private:
     std::filesystem::path path_;
     mutable std::mutex mutex_;
     std::optional<RaftConfiguration> configuration_;
-    std::array<unsigned char, 32> encryption_key_{};
+    std::map<std::string, std::array<unsigned char, 32>> storage_keys_;
+    std::string active_key_id_;
+    std::uint64_t storage_generation_{0};
     bool encryption_enabled_{false};
 };
 
