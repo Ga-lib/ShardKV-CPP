@@ -25,10 +25,6 @@ constexpr std::size_t kChecksumSize = 4;
 constexpr std::uint64_t kMaxSnapshotBytes = 256ULL * 1024ULL * 1024ULL;
 std::atomic<std::uint64_t> temp_sequence{0};
 
-void put_u64(std::vector<std::uint8_t>& out, std::uint64_t value) {
-    for (int shift = 56; shift >= 0; shift -= 8)
-        out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xffU));
-}
 std::uint64_t get_u64(const std::uint8_t* in) {
     std::uint64_t value = 0;
     for (int i = 0; i < 8; ++i) value = (value << 8U) | in[i];
@@ -172,7 +168,7 @@ void RaftSnapshotStore::recover() {
     if (!std::filesystem::exists(path_)) return;
     const auto size = std::filesystem::file_size(path_);
     if (size < kHeaderSize + kChecksumSize ||
-        size > kHeaderSize + kMaxSnapshotBytes + kChecksumSize+kEncryptedHeaderSize+kTagSize)
+        size > kHeaderSize + kMaxSnapshotBytes + kChecksumSize + detail::kEncryptedFileHeaderSize + detail::kEncryptedFileTagSize)
         throw std::runtime_error("invalid or truncated Raft snapshot size");
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
     detail::UniqueFd fd(::open(path_.c_str(), O_RDONLY));
