@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <array>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -43,6 +44,8 @@ private:
     std::map<std::string, std::string, std::less<>> values_;
     std::uint64_t snapshot_wal_boundary_{0};
     bool recovery_required_{false};
+    bool wal_encryption_enabled_{false};
+    std::array<unsigned char,32> wal_key_{};
 };
 
 } // namespace shardkv
