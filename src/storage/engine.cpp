@@ -10,6 +10,7 @@
 #include <sys/file.h>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -494,6 +495,10 @@ void Engine::recover() {
                 (static_cast<std::uint32_t>(bytes[pos+2])<<8U)|bytes[pos+3];
             if(length==0||length>kMaxWalRecord)
                 throw std::runtime_error("invalid encrypted WAL frame length");
+            if(remaining<12) {
+                truncate_wal_tail(wal_path_,record_start);
+                break;
+            }
             std::uint64_t sequence=0;
             for(std::size_t i=0;i<8;++i) sequence=(sequence<<8U)|bytes[pos+4+i];
             if(sequence!=wal_sequence_+1)
