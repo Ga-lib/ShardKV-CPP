@@ -608,6 +608,10 @@ void Engine::replace_all(std::vector<std::pair<std::string,std::string>> values)
     try {
         write_snapshot(boundary);
         truncate_file(wal_path_);
+        if(wal_encryption_enabled_) {
+            initialize_encrypted_wal(wal_path_,wal_key_);
+            wal_sequence_=0;
+        }
         sync_directory(directory_);
         write_snapshot(0);
         recovery_required_ = false;
