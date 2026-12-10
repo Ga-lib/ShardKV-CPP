@@ -3517,6 +3517,110 @@ int main() {
         }
 
         {
+            const auto key_path=root/"encrypted-wal.key";
+            const auto write_key=[](const std::filesystem::path& path,unsigned char seed) {
+                std::array<unsigned char,32> key{};
+                for(std::size_t i=0;i<key.size();++i) key[i]=static_cast<unsigned char>(seed+i);
+                std::ofstream out(path,std::ios::binary|std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(key.data()),static_cast<std::streamsize>(key.size()));
+                out.close();
+                if(!out||::chmod(path.c_str(),S_IRUSR|S_IWUSR)<0)
+                    throw std::runtime_error("cannot create private WAL test key");
+            };
+            write_key(key_path,0x31);
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable encrypted WAL test mode");
+            const auto encrypted_dir=root/"encrypted-wal-recovery";
+            std::uintmax_t durable_size=0;
+            {
+                shardkv::Engine encrypted(encrypted_dir);
+                encrypted.put("encrypted-secret","must-not-appear-in-plaintext");
+                encrypted.put("second-record","durable");
+            }
+            const auto wal_path=encrypted_dir/"wal.log";
+            std::vector<unsigned char> original;
+            {
+                std::ifstream in(wal_path,std::ios::binary);
+                original.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> magic{'S','K','V','W','A','L','2',0};
+            require(original.size()>36&&std::equal(magic.begin(),magic.end(),original.begin()),
+                    "encrypted WAL must publish its versioned authenticated header");
+            const std::string disk_bytes(original.begin(),original.end());
+            require(disk_bytes.find("must-not-appear-in-plaintext")==std::string::npos,
+                    "encrypted WAL must not expose stored values as plaintext");
+            durable_size=original.size();
+            {
+                // Simulate process death during a frame append: the length and
+                // part of its nonce reached disk, but ciphertext/tag did not.
+                std::ofstream tail(wal_path,std::ios::binary|std::ios::app);
+                tail.write(reinterpret_cast<const char*>(original.data()+36),12);
+                require(static_cast<bool>(tail),"fault injection must append a partial encrypted frame");
+            }
+            {
+                shardkv::Engine recovered(encrypted_dir);
+                require(recovered.get("encrypted-secret")=="must-not-appear-in-plaintext"&&
+                        recovered.get("second-record")=="durable",
+                        "encrypted WAL recovery must preserve every complete authenticated record");
+                require(std::filesystem::file_size(wal_path)==durable_size,
+                        "recovery must truncate only the incomplete final encrypted frame");
+                recovered.put("after-crash","new-frame");
+            }
+            {
+                shardkv::Engine recovered(encrypted_dir);
+                require(recovered.get("after-crash")=="new-frame",
+                        "new encrypted appends after torn-tail repair must survive another restart");
+            }
+
+            const auto tampered_dir=root/"encrypted-wal-tampered";
+            std::filesystem::copy(encrypted_dir,tampered_dir,
+                                  std::filesystem::copy_options::recursive);
+            {
+                auto path=tampered_dir/"wal.log";
+                std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt the final GCM tag");
+            }
+            bool tamper_rejected=false;
+            try { shardkv::Engine invalid(tampered_dir); }
+            catch(const std::runtime_error&) { tamper_rejected=true; }
+            require(tamper_rejected,
+                    "a complete encrypted WAL frame with an invalid tag must fail closed");
+
+            const auto wrong_key=root/"encrypted-wal-wrong.key";
+            write_key(wrong_key,0x71);
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch WAL test key");
+            bool wrong_key_rejected=false;
+            try { shardkv::Engine invalid(encrypted_dir); }
+            catch(const std::runtime_error&) { wrong_key_rejected=true; }
+            require(wrong_key_rejected,"encrypted WAL header must reject an incorrect key");
+
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable encrypted WAL test mode");
+            bool missing_key_rejected=false;
+            try { shardkv::Engine invalid(encrypted_dir); }
+            catch(const std::runtime_error&) { missing_key_rejected=true; }
+            require(missing_key_rejected,"encrypted WAL must never fall back to plaintext without its key");
+
+            const auto legacy_dir=root/"legacy-wal-with-encryption-enabled";
+            {
+                shardkv::Engine legacy(legacy_dir);
+                legacy.put("legacy","plaintext");
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot re-enable encrypted WAL test mode");
+            bool legacy_migration_required=false;
+            try { shardkv::Engine invalid(legacy_dir); }
+            catch(const std::runtime_error&) { legacy_migration_required=true; }
+            require(legacy_migration_required,
+                    "encrypted mode must refuse legacy plaintext WAL instead of silently downgrading");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot restore plaintext WAL test mode");
+        }
+
+        {
             const auto exclusive_dir = root / "exclusive-storage";
             {
                 shardkv::Engine owner(exclusive_dir);
