@@ -6,6 +6,9 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <exception>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -64,6 +67,39 @@ int main() {
         shardkv::replication::RaftTlsContext server(config, shardkv::replication::RaftTlsRole::Server);
         require(client.native_handle() != nullptr && server.native_handle() != nullptr,
                 "client and server TLS contexts should be created");
+
+        int sockets[2]{-1,-1};
+        require(::socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0,
+                "TLS integration test socketpair should be created");
+        std::exception_ptr server_error;
+        std::thread tls_server([&] {
+            try {
+                shardkv::replication::RaftTlsSession session(server.native_handle(),sockets[1]);
+                session.handshake(true);
+                std::unique_ptr<X509,decltype(&X509_free)> peer(session.peer_certificate(),X509_free);
+                shardkv::replication::verify_raft_certificate_chain(peer.get(),ca_cert);
+                shardkv::replication::verify_raft_certificate_identity(peer.get(),"n1");
+                char request[4]{};
+                require(session.read(request,4)==4 && std::string(request,4)=="ping",
+                        "mTLS server should receive the authenticated client payload");
+                require(session.write("pong",4)==4,
+                        "mTLS server should return the encrypted response");
+            } catch(...) { server_error=std::current_exception(); }
+        });
+        {
+            shardkv::replication::RaftTlsSession session(client.native_handle(),sockets[0]);
+            session.handshake(false);
+            std::unique_ptr<X509,decltype(&X509_free)> peer(session.peer_certificate(),X509_free);
+            shardkv::replication::verify_raft_certificate_chain(peer.get(),ca_cert);
+            shardkv::replication::verify_raft_certificate_identity(peer.get(),"n1");
+            require(session.write("ping",4)==4,
+                    "mTLS client should send an encrypted request");
+            char response[4]{};
+            require(session.read(response,4)==4 && std::string(response,4)=="pong",
+                    "mTLS client should receive the encrypted server response");
+        }
+        tls_server.join();
+        if(server_error) std::rethrow_exception(server_error);
 
         run("openssl req -newkey rsa:2048 -nodes -keyout " + wrong_key.string() +
             " -out " + wrong_csr.string() + " -subj /CN=n2 >/dev/null 2>&1");
