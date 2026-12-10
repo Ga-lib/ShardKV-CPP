@@ -185,7 +185,7 @@ int main() {
             require(begun.success&&begun.durable_offset==0,
                     "BeginSnapshot should complete over authenticated mTLS");
             const auto chunk=send_snapshot_chunk(endpoint,4,"n2","mtls-transfer",0,
-                staged_state,&client_tls);
+                std::span<const std::uint8_t>(staged_state.data(),staged_state.size()),&client_tls);
             require(chunk.success&&chunk.durable_offset==staged_state.size(),
                     "SnapshotChunk should complete over authenticated mTLS");
             const auto finished=send_finish_snapshot(endpoint,4,"n2","mtls-transfer",&client_tls);
