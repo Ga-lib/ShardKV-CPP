@@ -83,13 +83,6 @@ std::array<std::uint8_t, kHeaderSize> make_header(const RaftSnapshot& snapshot) 
     }
     return header;
 }
-std::uint32_t crc32_update(std::uint32_t crc, const std::uint8_t* data, std::size_t size) {
-    for (std::size_t i=0;i<size;++i) {
-        crc ^= data[i];
-        for (int bit=0;bit<8;++bit) crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));
-    }
-    return crc;
-}
 
 bool load_raft_snapshot_key(std::array<unsigned char,32>& key) {
     const char* configured=std::getenv("SHARDKV_WAL_KEY_FILE");
