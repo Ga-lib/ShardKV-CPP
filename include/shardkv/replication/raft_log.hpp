@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstddef>
 #include <filesystem>
@@ -20,6 +21,7 @@ struct RaftLogEntry {
 class RaftLog {
 public:
     explicit RaftLog(std::filesystem::path path);
+    ~RaftLog();
     RaftLog(const RaftLog&) = delete;
     RaftLog& operator=(const RaftLog&) = delete;
 
@@ -51,6 +53,8 @@ private:
     std::uint64_t base_index_{0};
     std::uint64_t base_term_{0};
     std::vector<RaftLogEntry> entries_;
+    std::array<unsigned char, 32> encryption_key_{};
+    bool encryption_enabled_{false};
 };
 
 } // namespace shardkv::replication
