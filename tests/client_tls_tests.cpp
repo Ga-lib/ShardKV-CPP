@@ -85,6 +85,39 @@ int main(){
         if(client_error)std::rethrow_exception(client_error);
         if(server_error)std::rethrow_exception(server_error);
 
+        // The mTLS listener must reject certificate-free TLS and raw plaintext.
+        {
+            SSL_CTX* raw=SSL_CTX_new(TLS_client_method());
+            require(raw!=nullptr,"anonymous TLS client context must allocate");
+            std::unique_ptr<SSL_CTX,decltype(&SSL_CTX_free)> anonymous(raw,SSL_CTX_free);
+            SSL_CTX_set_verify(anonymous.get(),SSL_VERIFY_NONE,nullptr);
+            auto rejected=[&](bool plaintext) {
+                int pair[2]{-1,-1};
+                require(::socketpair(AF_UNIX,SOCK_STREAM,0,pair)==0,"negative TLS socketpair must create");
+                timeval timeout{3,0};
+                (void)::setsockopt(pair[0],SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+                (void)::setsockopt(pair[1],SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+                bool accepted=false;
+                std::thread server_thread([&] {
+                    std::unique_ptr<SSL,decltype(&SSL_free)> session(SSL_new(server.native_handle()),SSL_free);
+                    if(session&&SSL_set_fd(session.get(),pair[1])==1) accepted=SSL_accept(session.get())==1;
+                    ::close(pair[1]);
+                });
+                if(plaintext) {
+                    (void)::send(pair[0],"PING\n",5,MSG_NOSIGNAL);
+                    (void)::shutdown(pair[0],SHUT_WR);
+                } else {
+                    std::unique_ptr<SSL,decltype(&SSL_free)> session(SSL_new(anonymous.get()),SSL_free);
+                    if(session&&SSL_set_fd(session.get(),pair[0])==1) (void)SSL_connect(session.get());
+                }
+                ::close(pair[0]);
+                server_thread.join();
+                require(!accepted,plaintext?"TLS listener must reject plaintext":"TLS listener must reject missing client certificate");
+            };
+            rejected(false);
+            rejected(true);
+        }
+
         using shardkv::network::ClientRole;
         require(shardkv::network::authorize_client_command(ClientRole::Reader,"GET"),"reader may GET");
         require(shardkv::network::authorize_client_command(ClientRole::Reader,"INFO"),"reader may INFO");

@@ -1,5 +1,8 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/network/server_runtime.hpp"
+#include "shardkv/network/client_tls.hpp"
+#include <openssl/ssl.h>
+#include <memory>
 #include "shardkv/replication/raft_runtime.hpp"
 #include "shardkv/replication/raft_metadata.hpp"
 #include "shardkv/replication/raft_log.hpp"
@@ -181,21 +184,58 @@ private:
     int fd_{-1};
 };
 
-void serve_client(int fd,shardkv::Engine& engine,shardkv::replication::RaftClusterRuntime& runtime) {
-    timeval timeout{60,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+void serve_client(int fd,shardkv::Engine& engine,
+                  shardkv::replication::RaftClusterRuntime& runtime, SSL_CTX* tls_context) {
+    std::unique_ptr<SSL,decltype(&SSL_free)> tls(nullptr,SSL_free);
+    shardkv::network::ClientRole role=shardkv::network::ClientRole::Admin;
+    if(tls_context) {
+        timeval handshake_timeout{10,0};
+        (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&handshake_timeout,sizeof(handshake_timeout));
+        (void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&handshake_timeout,sizeof(handshake_timeout));
+        tls.reset(SSL_new(tls_context));
+        if(!tls||SSL_set_fd(tls.get(),fd)!=1||SSL_accept(tls.get())!=1) return;
+        try { role=shardkv::network::verify_client_identity(tls.get()).role; }
+        catch(...) { return; }
+    }
+    timeval timeout{60,0};
+    (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+    (void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
     std::string pending;char buffer[4096];
-    while(true){
-        const auto count=::recv(fd,buffer,sizeof(buffer),0);if(count<=0)break;
+    while(true) {
+        const int count=tls?SSL_read(tls.get(),buffer,static_cast<int>(sizeof(buffer)))
+                           :static_cast<int>(::recv(fd,buffer,sizeof(buffer),0));
+        if(count<=0) break;
         pending.append(buffer,static_cast<std::size_t>(count));
-        if(pending.size()>1024*1024){const std::string error="ERROR request too large\n";(void)::send(fd,error.data(),error.size(),MSG_NOSIGNAL);break;}
+        if(pending.size()>1024*1024) {
+            const std::string error="ERROR request too large\n";
+            if(tls) (void)SSL_write(tls.get(),error.data(),static_cast<int>(error.size()));
+            else (void)::send(fd,error.data(),error.size(),MSG_NOSIGNAL);
+            break;
+        }
         std::size_t newline;
-        while((newline=pending.find('\n'))!=std::string::npos){
-            auto line=pending.substr(0,newline);if(!line.empty()&&line.back()=='\r')line.pop_back();
-            pending.erase(0,newline+1);std::string response;
-            try{response=shardkv::execute_command(runtime,engine,shardkv::parse_command(line));}
-            catch(const std::exception&e){response=std::string("ERROR ")+e.what();}
-            response.push_back('\n');std::size_t sent=0;
-            while(sent<response.size()){const auto n=::send(fd,response.data()+sent,response.size()-sent,MSG_NOSIGNAL);if(n<=0)return;sent+=static_cast<std::size_t>(n);}
+        while((newline=pending.find('\n'))!=std::string::npos) {
+            auto line=pending.substr(0,newline);
+            if(!line.empty()&&line.back()=='\r') line.pop_back();
+            pending.erase(0,newline+1);
+            std::string response;
+            try {
+                const auto command=shardkv::parse_command(line);
+                const auto verb_end=line.find_first_of(" \t");
+                const auto verb=line.substr(0,verb_end);
+                if(tls&&!shardkv::network::authorize_client_command(role,verb))
+                    response="ERROR permission denied";
+                else response=shardkv::execute_command(runtime,engine,command);
+            } catch(const std::exception& error) {
+                response=std::string("ERROR ")+error.what();
+            }
+            response.push_back('\n');
+            std::size_t sent=0;
+            while(sent<response.size()) {
+                const int n=tls?SSL_write(tls.get(),response.data()+sent,static_cast<int>(response.size()-sent))
+                    :static_cast<int>(::send(fd,response.data()+sent,response.size()-sent,MSG_NOSIGNAL));
+                if(n<=0) return;
+                sent+=static_cast<std::size_t>(n);
+            }
         }
     }
 }
@@ -208,6 +248,9 @@ int main(int argc,char**argv){
         std::vector<shardkv::replication::RaftPeerConfig> peers;std::vector<std::string> peer_ids;
         for(int i=5;i<argc;++i){auto peer=parse_peer(argv[i]);peer_ids.push_back(peer.id);peers.push_back(std::move(peer));}
         std::filesystem::create_directories(directory);
+        std::unique_ptr<shardkv::network::ClientTlsContext> client_tls;
+        if(const auto config=shardkv::network::ClientTlsConfig::from_environment())
+            client_tls=std::make_unique<shardkv::network::ClientTlsContext>(*config);
         shardkv::Engine engine(directory/"engine");
         shardkv::replication::RaftMetadataStore metadata(directory/"raft-metadata.bin");
         shardkv::replication::RaftLog log(directory/"raft.log");
@@ -260,10 +303,13 @@ int main(int argc,char**argv){
         LocalAdminSocket admin_socket(directory/"raft-admin.sock");
         const int listener=::socket(AF_INET,SOCK_STREAM,0);if(listener<0)throw std::runtime_error("client socket creation failed");
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
-        sockaddr_in address{};address.sin_family=AF_INET;address.sin_addr.s_addr=htonl(INADDR_ANY);address.sin_port=htons(client_port);
+        sockaddr_in address{};address.sin_family=AF_INET;// Plaintext development mode is loopback-only; configured mTLS may bind externally.
+        address.sin_addr.s_addr=htonl(client_tls?INADDR_ANY:INADDR_LOOPBACK);address.sin_port=htons(client_port);
         if(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0||::listen(listener,128)<0){auto error=errno;::close(listener);throw std::runtime_error(std::string("client bind/listen failed: ")+std::strerror(error));}
         std::cout<<"ShardKV Raft node "<<node_id<<" client="<<client_port<<" raft="<<runtime.listen_port()<<" admin="<<(directory/"raft-admin.sock")<<std::endl;
-        shardkv::network::TcpWorkerPool workers(16,256,[&](int fd){serve_client(fd,engine,runtime);});
+        shardkv::network::TcpWorkerPool workers(16,256,[&](int fd){
+            serve_client(fd,engine,runtime,client_tls?client_tls->native_handle():nullptr);
+        });
         while(!shardkv::network::shutdown_requested){
             pollfd ready[2]{{listener,POLLIN,0},{admin_socket.fd(),POLLIN,0}};
             const int rc=::poll(ready,2,200);
@@ -277,7 +323,10 @@ int main(int argc,char**argv){
             }
             const int client=::accept(listener,nullptr,nullptr);
             if(client<0){if(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK)continue;auto error=errno;::close(listener);throw std::runtime_error(std::string("client accept failed: ")+std::strerror(error));}
-            if(!workers.submit(client)){const std::string busy="ERROR server busy\n";(void)::send(client,busy.data(),busy.size(),MSG_NOSIGNAL);::close(client);}
+            if(!workers.submit(client)){
+                if(!client_tls){const std::string busy="ERROR server busy\n";(void)::send(client,busy.data(),busy.size(),MSG_NOSIGNAL);}
+                ::close(client);
+            }
         }
         ::close(listener);workers.stop();runtime.stop();
     }catch(const std::exception&e){std::cerr<<"fatal: "<<e.what()<<'\n';return 1;}

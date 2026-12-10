@@ -266,3 +266,20 @@ python3 benchmarks/raft_cluster_benchmark.py --binary ./build/shardkv-raft-node 
 ```
 
 This is a correctness-oriented local-cluster benchmark, not a production capacity claim. Results depend on the host and loopback environment; the CI job deliberately does not enforce timing thresholds.
+
+
+### Raft client listener mTLS
+
+The Raft node's client-facing TCP listener supports mutual TLS and the
+existing ShardKV client certificate roles. Configure
+`SHARDKV_CLIENT_TLS_CA`, `SHARDKV_CLIENT_TLS_CERT`, and
+`SHARDKV_CLIENT_TLS_KEY` on each node. Set `SHARDKV_CLIENT_REQUIRE_MTLS=1`
+to make missing credentials a startup error. Client certificates must contain
+one supported URI SAN: `spiffe://shardkv/client/reader/<client-id>`,
+`spiffe://shardkv/client/writer/<client-id>`, or
+`spiffe://shardkv/client/admin/<client-id>`. Readers may issue GET, INFO,
+and PING; writers additionally may issue SET and DELETE; admins additionally
+may issue FLUSH. Unknown commands and roles are denied. Without TLS
+credentials, the Raft client listener binds only to loopback. With TLS
+configured, it may bind externally. Failed TLS handshakes never fall back
+to plaintext.
