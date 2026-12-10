@@ -2662,6 +2662,24 @@ int main() {
             const auto rotated=root/"backup-image-rotated";
             shardkv::backup::create(src,rotated,key_b_priv,encryption_b);
             shardkv::backup::verify(rotated,key_b_pub,encryption_b);
+            // Rotation is forward-only: old archives remain recoverable with their original key pair.
+            const auto old_after_rotation=root/"backup-old-after-rotation";
+            shardkv::backup::verify(backup,key_a_pub,encryption_a);
+            shardkv::backup::restore(backup,old_after_rotation,key_a_pub,encryption_a);
+            { shardkv::Engine e(old_after_rotation/"engine");
+              require(e.get("backup-key")==std::optional<std::string>("durable-value"),
+                      "pre-rotation backup must remain restorable with its retained old key"); }
+            bool new_backup_rejects_old_encryption_key=false;
+            try { shardkv::backup::verify(rotated,key_b_pub,encryption_a); }
+            catch(const std::runtime_error&) { new_backup_rejects_old_encryption_key=true; }
+            require(new_backup_rejects_old_encryption_key,
+                    "post-rotation backup must not silently accept the retired encryption key");
+            const auto unavailable_key=root/"backup-encryption-key-lost.key";
+            bool lost_key_fails_closed=false;
+            try { shardkv::backup::restore(backup,root/"lost-key-restore",key_a_pub,unavailable_key); }
+            catch(const std::exception&) { lost_key_fails_closed=true; }
+            require(lost_key_fails_closed&&!std::filesystem::exists(root/"lost-key-restore"),
+                    "missing encryption key must fail closed without publishing partial restored data");
             bool retired_key=false;
             try { shardkv::backup::verify(rotated,key_a_pub,encryption_b); } catch(const std::runtime_error&) { retired_key=true; }
             require(retired_key,"backup signed after key rotation must reject the retired public key");
