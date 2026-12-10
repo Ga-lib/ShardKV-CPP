@@ -151,8 +151,8 @@ void RaftMetadataStore::persist(std::uint64_t term, std::optional<std::string> v
         test_hooks::maybe_fail(test_hooks::FailurePoint::Rename, "injected Raft metadata rename failure");
     #endif
         std::filesystem::rename(temp, path_, ec);
-        if(encryption_enabled_) ++storage_generation_;
         if (ec) throw std::filesystem::filesystem_error("publish Raft metadata failed", temp, path_, ec);
+        if(encryption_enabled_) ++storage_generation_;
         // rename() has published the new file. Keep memory aligned with that visible
         // state even if the following directory fsync reports uncertain durability.
         state_ = State{term, std::move(voted_for)};
