@@ -526,6 +526,17 @@ void Engine::load_snapshot() {
     std::ifstream in(snapshot_path_,std::ios::binary);
     if(!in)return;
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),{});
+    const bool encrypted_snapshot=bytes.size()>=kEncryptedSnapshotMagic.size()&&
+        std::equal(kEncryptedSnapshotMagic.begin(),kEncryptedSnapshotMagic.end(),bytes.begin());
+    if(encrypted_snapshot) {
+        if(!wal_encryption_enabled_)
+            throw std::runtime_error("encrypted snapshot requires SHARDKV_WAL_KEY_FILE");
+        bytes=decrypt_snapshot(wal_key_,bytes);
+    } else if(wal_encryption_enabled_) {
+        // A valid legacy snapshot can be migrated atomically after parsing. Its
+        // WAL boundary is preserved, so recovery never skips or replays data.
+    }
+
     if(bytes.size()>=4&&std::equal(kSnapshotMagic.begin(),kSnapshotMagic.end(),bytes.begin())) {
         if(bytes.size()<16) throw std::runtime_error("truncated snapshot header");
         const std::size_t payload_end=bytes.size()-4;
@@ -543,6 +554,8 @@ void Engine::load_snapshot() {
             values_[std::move(key)]=std::move(value);
         }
         if(offset!=payload_end) throw std::runtime_error("snapshot has trailing bytes");
+        if(wal_encryption_enabled_&&!encrypted_snapshot)
+            write_snapshot(snapshot_wal_boundary_);
         return;
     }
 
@@ -556,6 +569,8 @@ void Engine::load_snapshot() {
         values_[std::move(key)]=std::move(value);
     }
     snapshot_wal_boundary_=0;
+    if(wal_encryption_enabled_&&!encrypted_snapshot)
+        write_snapshot(snapshot_wal_boundary_);
 }
 
 void Engine::write_snapshot(std::uint64_t wal_boundary) {
@@ -566,7 +581,12 @@ void Engine::write_snapshot(std::uint64_t wal_boundary) {
         append_field(bytes,value);
     }
     append_u32(bytes,crc32(bytes.data(),bytes.size()));
-    atomic_write(snapshot_path_,bytes);
+    if(wal_encryption_enabled_) {
+        auto encrypted=encrypt_snapshot(wal_key_,bytes);
+        atomic_write(snapshot_path_,encrypted,S_IRUSR|S_IWUSR);
+    } else {
+        atomic_write(snapshot_path_,bytes);
+    }
     snapshot_wal_boundary_=wal_boundary;
 }
 
