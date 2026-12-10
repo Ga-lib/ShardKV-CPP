@@ -87,22 +87,24 @@ If all three TLS variables are unset, the node falls back to plaintext Raft tran
 
 ## Offline Raft node backup and restore
 
-The `shardkv-backup` utility copies a **stopped node's complete data directory** into a new backup directory. Every backup has a SHA-256 inventory manifest (`MANIFEST.sha256`) and a detached Ed25519 signature (`MANIFEST.sig`) over the exact manifest bytes. Backup creation requires a PEM Ed25519 private signing key; verification and restore require a separately configured trusted PEM Ed25519 public key. Restore verifies the signature before reading the manifest entries or copying payload files, then verifies the staged restore against the same pinned manifest and signature before atomic publication. Unsigned legacy backup images are intentionally rejected.
+The \`shardkv-backup\` utility copies a **stopped node's complete data directory** into a new backup directory. Every regular payload file is encrypted independently with **AES-256-GCM** using a fresh cryptographically random 96-bit nonce and the relative file path as authenticated additional data. The encrypted envelope stores a version marker, nonce, ciphertext, and 128-bit authentication tag. A SHA-256 inventory manifest (\`MANIFEST.sha256\`, format \`SHARDKV-BACKUP-3\`) covers the encrypted bytes and is detached-signed with Ed25519 (\`MANIFEST.sig\`). Verification checks the Ed25519 signature, inventory hashes, and every GCM authentication tag before restore can publish data.
 
-Stop the Raft process on each node before backing it up. To capture a cluster-wide consistent point, stop writes and stop **all** nodes first, back up each node data directory, then restart the cluster. Store the backups off-host and protect them as sensitive data. Restore each node into a fresh data directory; do not restore over a running or existing node directory. This is an offline per-node image workflow, not an online distributed snapshot coordinator. The Ed25519 signature authenticates the manifest and therefore the inventory hashes; it does not encrypt backup contents or protect against compromise of the signing private key or trusted public-key distribution. Keep the private key offline or in a tightly restricted signing environment, and distribute trusted public keys through an authenticated configuration channel. Rotate keys by deploying the replacement public key to every restore/verification host before signing new backups with the replacement private key. Retain old public keys only where policy requires restoring older backups; otherwise a key replacement deliberately makes backups signed by the retired key fail verification. The signature does not expire automatically and there is no embedded key ID or multi-key trust store: the public-key path supplied to the CLI is the trust decision. Keep backup directories access-controlled and encrypted at rest. The utility rejects symlinks and unsafe manifest paths, stages restore privately, verifies staged bytes against the pinned signed manifest, and publishes without replacing an existing destination on Linux.
+The 32-byte encryption key is a separate raw key file. It must be a regular file owned by the effective process user, have no group/other permissions (normally mode 0600), contain exactly 32 bytes, and have one hard link. The utility opens it without following symlinks and rejects insecure key files. Keep this key separate from both the backup directory and the Ed25519 signing key. Do not place either secret in source control, logs, or the backup itself. Use a secret manager or tightly restricted host file in deployments. Back up the encryption key securely: losing it makes encrypted backups unrecoverable. Rotate encryption keys by creating new backups with the replacement key; old backups require their original key. The key is supplied explicitly on every create, verify, and restore invocation.
 
-```bash
-# Generate an Ed25519 backup signing key and its trusted public key.
-# Keep the private key outside the backup directory and restrict its permissions.
+Stop the Raft process on each node before backing it up. To capture a cluster-wide consistent point, stop writes and stop **all** nodes first, back up each node data directory, then restart the cluster. Store backups off-host. Restore each node into a fresh data directory; do not restore over a running or existing node directory. This is an offline per-node image workflow, not an online distributed snapshot coordinator. Ed25519 authenticates the manifest and inventory; AES-GCM provides payload confidentiality and tamper detection. Neither protects against compromise of the host, encryption key, signing private key, or trusted public-key distribution. Unsigned/plaintext legacy backup images are intentionally rejected by this format.
+
+\`\`\`bash
 openssl genpkey -algorithm ED25519 -out ./backup-signing-key.pem
 openssl pkey -in ./backup-signing-key.pem -pubout -out ./backup-trusted-public.pem
 chmod 600 ./backup-signing-key.pem
+umask 077
+openssl rand 32 > ./backup-encryption.key
+chmod 600 ./backup-encryption.key
 
-# Build includes shardkv-backup. Signing and trust keys are explicit.
-./build/shardkv-backup create ./raft-n1 ./backups/raft-n1 --signing-key ./backup-signing-key.pem
-./build/shardkv-backup verify ./backups/raft-n1 --trusted-key ./backup-trusted-public.pem
-./build/shardkv-backup restore ./backups/raft-n1 ./raft-n1-restored --trusted-key ./backup-trusted-public.pem
-```
+./build/shardkv-backup create ./raft-n1 ./backups/raft-n1 --signing-key ./backup-signing-key.pem --encryption-key ./backup-encryption.key
+./build/shardkv-backup verify ./backups/raft-n1 --trusted-key ./backup-trusted-public.pem --encryption-key ./backup-encryption.key
+./build/shardkv-backup restore ./backups/raft-n1 ./raft-n1-restored --trusted-key ./backup-trusted-public.pem --encryption-key ./backup-encryption.key
+\`\`\`
 
 ## Raft cluster (experimental)
 
