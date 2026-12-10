@@ -444,22 +444,27 @@ void Engine::recover() {
     wal_size=std::filesystem::file_size(wal_path_);
     std::ifstream in(wal_path_,std::ios::binary);
     if(!in) throw std::runtime_error("cannot open WAL for recovery");
-    std::array<unsigned char,8> magic{};
-    if(wal_size>=magic.size()) in.read(reinterpret_cast<char*>(magic.data()),magic.size());
-    const bool encrypted=wal_size>=magic.size()&&magic==kWalMagic;
-    if(encrypted&&!wal_encryption_enabled_)
+    std::array<unsigned char,kWalHeaderSize> header{};
+    const auto header_bytes=static_cast<std::size_t>(std::min<std::uint64_t>(wal_size,kWalHeaderSize));
+    if(header_bytes) in.read(reinterpret_cast<char*>(header.data()),static_cast<std::streamsize>(header_bytes));
+    const bool has_magic=header_bytes>=kWalMagic.size()&&
+        std::equal(kWalMagic.begin(),kWalMagic.end(),header.begin());
+    const bool encrypted=has_magic&&header_bytes==kWalHeaderSize;
+    if(has_magic&&!wal_encryption_enabled_)
         throw std::runtime_error("encrypted WAL requires SHARDKV_WAL_KEY_FILE");
     if(wal_encryption_enabled_&&!encrypted) {
-        if(wal_size==0) {
+        if(wal_size<kWalHeaderSize) {
             in.close();
-            initialize_encrypted_wal(wal_path_);
+            if(!std::equal(header.begin(),header.begin()+static_cast<std::ptrdiff_t>(header_bytes),kWalMagic.begin()))
+                throw std::runtime_error("unrecognized partial WAL header; refusing destructive repair");
+            initialize_encrypted_wal(wal_path_,wal_key_);
             return;
         }
         throw std::runtime_error("plaintext WAL detected while encryption is enabled; perform an explicit offline WAL migration");
     }
     if(encrypted) {
         if(wal_size<kWalHeaderSize) throw std::runtime_error("truncated encrypted WAL header");
-        verify_encrypted_wal_header(wal_key_,magic.data());
+        verify_encrypted_wal_header(wal_key_,header.data());
         if(snapshot_wal_boundary_!=0&&snapshot_wal_boundary_<kWalHeaderSize)
             throw std::runtime_error("snapshot WAL boundary points inside encrypted WAL header");
         std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),{});
@@ -548,7 +553,7 @@ void Engine::flush() {
     write_snapshot(boundary);
     try {
         truncate_file(wal_path_);
-        if(wal_encryption_enabled_) initialize_encrypted_wal(wal_path_);
+        if(wal_encryption_enabled_) initialize_encrypted_wal(wal_path_,wal_key_);
         sync_directory(directory_);
         write_snapshot(0);
         recovery_required_=false;
