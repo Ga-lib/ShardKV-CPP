@@ -62,6 +62,7 @@ void require(bool condition, const char* message) {
 
 void generate_backup_keypair(const std::filesystem::path& private_path,
                              const std::filesystem::path& public_path) {
+    std::filesystem::create_directories(private_path.parent_path());
     EVP_PKEY_CTX* context=EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519,nullptr);
     if(!context) throw std::runtime_error("Ed25519 test key context failed");
     EVP_PKEY* key=nullptr;
