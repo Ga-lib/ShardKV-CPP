@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -66,8 +67,9 @@ StorePtr load_store(const std::filesystem::path& ca_file) {
 }
 
 void verify_validity(const X509* certificate) {
-    if (!certificate || X509_cmp_current_time(X509_get0_notBefore(certificate)) > 0 ||
-        X509_cmp_current_time(X509_get0_notAfter(certificate)) < 0) {
+    const int not_before = certificate ? X509_cmp_current_time(X509_get0_notBefore(certificate)) : 0;
+    const int not_after = certificate ? X509_cmp_current_time(X509_get0_notAfter(certificate)) : 0;
+    if (!certificate || not_before >= 0 || not_after <= 0) {
         throw std::runtime_error("Raft TLS certificate is not currently valid");
     }
 }
@@ -78,7 +80,7 @@ void verify_purpose(const X509* certificate, int purpose) {
 }
 } // namespace
 
-void RaftTlsConfig::ContextDeleter::operator()(SSL_CTX* context) const noexcept {
+void RaftTlsContext::ContextDeleter::operator()(SSL_CTX* context) const noexcept {
     if (context) SSL_CTX_free(context);
 }
 
@@ -247,7 +249,7 @@ int RaftTlsSession::write(const void* buffer, int length) {
 }
 X509* RaftTlsSession::peer_certificate() const {
     if (!session_) throw std::logic_error("Raft TLS session is not initialized");
-    X509* certificate = SSL_get1_peer_certificate(session_.get());
+    X509* certificate = SSL_get_peer_certificate(session_.get());
     if (!certificate) throw std::runtime_error("Raft TLS peer did not provide a certificate");
     return certificate;
 }
