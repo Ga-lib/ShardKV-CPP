@@ -4535,8 +4535,7 @@ int main() {
                         "new generation must recover with only the active key after historical key retirement");
             }
             // Simulate a process stop after the temporary generation is durable but before rename.
-            const auto before_path=root/"replica-compact-before"/"replica.wal";
-            std::filesystem::create_directories(before_path.parent_path());
+            std::filesystem::create_directories((root/"replica-compact-before").parent_path());
             const auto mixed_path=root/"replica-compact-before-mixed.wal";
             std::filesystem::copy_file(id_tampered,mixed_path,std::filesystem::copy_options::overwrite_existing);
             {std::fstream f(mixed_path,std::ios::binary|std::ios::in|std::ios::out);f.seekp(static_cast<std::streamoff>(key_id_offset));f.write("key-new",7);require(static_cast<bool>(f),"restore active key ID in interrupted-rotation fixture");}
