@@ -246,7 +246,6 @@ int main(int argc,char**argv){
         shardkv::replication::RaftNode node(node_id,peer_ids,metadata,log,append,configurations);
         shardkv::replication::RaftReplicationProgress progress(node_id,peer_ids,log,commit);
         auto raft_tls=shardkv::replication::RaftTlsConfig::from_environment(node_id);
-        if(!raft_tls) throw std::invalid_argument("Raft mTLS is mandatory: set SHARDKV_RAFT_TLS_CA, SHARDKV_RAFT_TLS_CERT, and SHARDKV_RAFT_TLS_KEY");
         shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots,
             std::chrono::milliseconds(1000),std::chrono::milliseconds(2000),std::chrono::milliseconds(100),4096,&transfers,&configurations,std::move(raft_tls));
         shardkv::network::install_shutdown_handlers();runtime.start();
