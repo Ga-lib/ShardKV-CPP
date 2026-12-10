@@ -4008,7 +4008,7 @@ int main() {
                 std::ifstream in(encrypted_metadata_path,std::ios::binary);
                 encrypted_metadata_bytes.assign(std::istreambuf_iterator<char>(in),{});
             }
-            const std::array<unsigned char,8> metadata_magic{'S','K','V','R','M','E','T','1'};
+            const std::array<unsigned char,8> metadata_magic{'S','K','V','R','M','E','T','2'};
             require(encrypted_metadata_bytes.size()>60&&
                     std::equal(metadata_magic.begin(),metadata_magic.end(),encrypted_metadata_bytes.begin()),
                     "Raft term/vote metadata must use the authenticated encryption envelope");
