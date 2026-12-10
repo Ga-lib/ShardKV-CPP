@@ -3536,7 +3536,8 @@ int main() {
                 shardkv::Engine encrypted(encrypted_dir);
                 encrypted.put("encrypted-secret","must-not-appear-in-plaintext");
                 encrypted.put("second-record","durable");
-                encrypted.put("third-record","tail-source");
+                encrypted.put("third-record","third");
+                encrypted.put("fourth-record","fourth-tail-source");
             }
             const auto wal_path=encrypted_dir/"wal.log";
             std::vector<unsigned char> original;
@@ -3550,7 +3551,6 @@ int main() {
             const std::string disk_bytes(original.begin(),original.end());
             require(disk_bytes.find("must-not-appear-in-plaintext")==std::string::npos,
                     "encrypted WAL must not expose stored values as plaintext");
-            durable_size=original.size();
             {
                 const auto read_u32_at=[&](std::size_t offset) {
                     return (static_cast<std::uint32_t>(original[offset])<<24U)|
@@ -3562,8 +3562,10 @@ int main() {
                 const auto second_start=40+first_size;
                 const auto second_size=static_cast<std::size_t>(60U+read_u32_at(second_start));
                 const auto third_start=second_start+second_size;
-                require(third_start<original.size(),
-                        "encrypted WAL fixture must contain two complete frames");
+                const auto third_size=static_cast<std::size_t>(60U+read_u32_at(third_start));
+                durable_size=third_start+third_size;
+                require(durable_size<original.size(),
+                        "encrypted WAL fixture must contain four complete frames");
                 const auto reordered_dir=root/"encrypted-wal-reordered";
                 std::filesystem::create_directories(reordered_dir);
                 std::vector<unsigned char> reordered(original.begin(),original.begin()+40);
@@ -3584,15 +3586,17 @@ int main() {
             {
                 // Simulate process death after the authenticated frame header
                 // reached disk, but before its ciphertext and GCM tag did.
+                std::filesystem::resize_file(wal_path,durable_size);
                 std::ofstream tail(wal_path,std::ios::binary|std::ios::app);
-                tail.write(reinterpret_cast<const char*>(original.data()+third_start),44);
+                tail.write(reinterpret_cast<const char*>(original.data()+durable_size),44);
                 require(static_cast<bool>(tail),"fault injection must append a partial encrypted frame");
             }
             {
                 shardkv::Engine recovered(encrypted_dir);
                 require(recovered.get("encrypted-secret")=="must-not-appear-in-plaintext"&&
                         recovered.get("second-record")=="durable"&&
-                        recovered.get("third-record")=="tail-source",
+                        recovered.get("third-record")=="third"&&
+                        !recovered.get("fourth-record"),
                         "encrypted WAL recovery must preserve every complete authenticated record");
                 require(std::filesystem::file_size(wal_path)==durable_size,
                         "recovery must truncate only the incomplete final encrypted frame");
