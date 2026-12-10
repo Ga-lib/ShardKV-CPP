@@ -4557,7 +4557,9 @@ int main() {
                         !std::filesystem::exists(mixed_path.string()+".compact.tmp"),
                         "restart must recover the old generation and clean the orphan temporary generation");
             }
-            // Simulate a process stop immediately after atomic rename but before directory fsync.
+            // Simulate interruption after rename but before the directory entry is fsynced.
+            // At this boundary either name may survive a power loss, so historical keys
+            // must remain available until a later compaction has completed and restarted.
             const auto after_path=root/"replica-compact-after"/"replica.wal";
             std::filesystem::create_directories(after_path.parent_path());
             std::filesystem::copy_file(mixed_path,after_path,std::filesystem::copy_options::overwrite_existing);
@@ -4569,13 +4571,30 @@ int main() {
                 bool interrupted=false;try{(void)log.compact();}catch(const std::runtime_error&){interrupted=true;}
                 if(::unsetenv("SHARDKV_TEST_REPLICA_COMPACT_FAIL_AFTER_RENAME")<0)throw std::runtime_error("disable post-publication compaction fault");
                 require(interrupted,"fault injection must interrupt after generation publication");
+                bool writes_blocked=false;
+                try{(void)log.apply(4,shardkv::replication::Operation::Put,"must-not-append","stale-fd");}
+                catch(const std::runtime_error&){writes_blocked=true;}
+                require(writes_blocked,"writes must be blocked after an interrupted generation publication");
             }
+            // Keep both keys: a crash before directory fsync may recover either generation.
+            write_ring("key-new",true);
+            {
+                shardkv::Engine engine(root/"replica-compact-after"/"engine");
+                shardkv::replication::ReplicaLog recovered(after_path,engine);
+                require((recovered.generation()==0||recovered.generation()==1)&&recovered.last_sequence()==3,
+                        "restart at the rename/fsync boundary must recover a complete old or new generation");
+                if(recovered.generation()==0)
+                    require(recovered.compact()==3&&recovered.generation()==1,
+                            "recovery of the old generation must permit a fresh durable compaction");
+            }
+            // Retirement is permitted only after a successful publication and restart
+            // with the active key alone, not merely after rename returned.
             write_new_only_ring();
             {
                 shardkv::Engine engine(root/"replica-compact-after"/"engine");
                 shardkv::replication::ReplicaLog recovered(after_path,engine);
                 require(recovered.generation()==1&&recovered.last_sequence()==3,
-                        "restart after post-publication interruption must recover the new generation using only its active key");
+                        "historical key retirement must succeed only after a durable active-key generation is recovered");
             }
             if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0)throw std::runtime_error("unset ReplicaLog keyring");
             if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)throw std::runtime_error("unset legacy Engine encryption key");
