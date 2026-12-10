@@ -65,6 +65,22 @@ def wait_for_leader(nodes, timeout):
         time.sleep(0.1)
     raise RuntimeError("timed out waiting for exactly one Raft leader")
 
+def request_current_leader(nodes, current, command, timeout=8.0):
+    """Follow Raft's NOT_LEADER redirect if leadership changes mid-workload."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = request(current["client"], command, timeout=min(8.0, max(0.5, deadline-time.monotonic())))
+        prefix = "NOT_LEADER leader_id="
+        if not response.startswith(prefix):
+            return response, current
+        leader_id = response[len(prefix):].strip()
+        redirected = next((node for node in nodes if node["id"] == leader_id), None)
+        if redirected is None:
+            current = wait_for_leader(nodes, max(0.5, deadline-time.monotonic()))
+        else:
+            current = redirected
+    raise RuntimeError("timed out following Raft leader redirects")
+
 
 def percentile(values, p):
     ordered = sorted(values)
@@ -123,7 +139,7 @@ def main():
                     expected = f"VALUE value:{key_index}"
                     reads += 1
                 start = time.perf_counter_ns()
-                response = request(current["client"], command, timeout=8.0)
+                response, current = request_current_leader(nodes, current, command, timeout=8.0)
                 elapsed = (time.perf_counter_ns() - start) / 1000.0
                 if response != expected:
                     raise RuntimeError(
@@ -144,14 +160,14 @@ def main():
                 old_leader["process"].wait(timeout=5)
                 remaining = [node for node in nodes if node is not old_leader]
                 replacement = wait_for_leader(remaining, args.startup_timeout)
-                response = request(replacement["client"], "SET after-failover durable", timeout=8.0)
+                response, replacement = request_current_leader(remaining, replacement, "SET after-failover durable", timeout=8.0)
                 if response != "OK":
                     raise RuntimeError("replacement leader failed to commit after failover: " + response)
                 for index in range(0, args.operations, 2):
-                    response = request(replacement["client"], f"GET bench:{index}", timeout=8.0)
+                    response, replacement = request_current_leader(remaining, replacement, f"GET bench:{index}", timeout=8.0)
                     if response != f"VALUE value:{index}":
                         raise RuntimeError(f"committed key bench:{index} missing after failover")
-                if request(replacement["client"], "GET after-failover", timeout=8.0) != "VALUE durable":
+                response, replacement = request_current_leader(remaining, replacement, "GET after-failover", timeout=8.0)\n                if response != "VALUE durable":
                     raise RuntimeError("post-failover write was not readable")
                 print("failover=passed committed_data=verified replacement_leader=verified")
         finally:
