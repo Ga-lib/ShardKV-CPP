@@ -2625,7 +2625,7 @@ int main() {
             const auto hostile=root/"backup-hostile";
             std::filesystem::copy(backup,hostile,std::filesystem::copy_options::recursive);
             { std::ofstream m(hostile/"MANIFEST.sha256",std::ios::trunc);
-              m<<"SHARDKV-BACKUP-1\n"<<std::string(64,'0')<<" 1 "<<std::quoted("../escape")<<"\n"; }
+              m<<"SHARDKV-BACKUP-2\n"<<std::string(64,'0')<<" 1 "<<std::quoted("../escape")<<"\n"; }
             bool traversal=false;
             try { shardkv::backup::verify(hostile,key_a_pub); } catch(const std::runtime_error&) { traversal=true; }
             require(traversal,"backup verification must reject forged manifest path traversal");
