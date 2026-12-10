@@ -22,6 +22,7 @@ namespace shardkv::replication {
 namespace {
 constexpr std::array<std::uint8_t, 4> kMagic{'S', 'K', 'C', '1'};
 constexpr std::array<std::uint8_t,8> kEncryptedMagic{'S','K','V','R','I','D','X','1'};
+constexpr std::array<std::uint8_t,8> kEncryptedMagicV2{'S','K','V','R','I','D','X','2'};
 constexpr std::size_t kSize = 16;
 
 void put_u64(std::uint8_t* out, std::uint64_t value) {
@@ -62,12 +63,15 @@ void sync_path(const std::filesystem::path& path, bool directory = false) {
 } // namespace
 
 RaftCommitIndexStore::RaftCommitIndexStore(std::filesystem::path path) : path_(std::move(path)) {
-    encryption_enabled_=detail::load_storage_key(encryption_key_);
+    auto keyring=detail::load_storage_keyring();
+    encryption_enabled_=keyring.enabled;
+    active_key_id_=std::move(keyring.active_id);
+    storage_keys_=std::move(keyring.keys);
     if (!path_.parent_path().empty()) std::filesystem::create_directories(path_.parent_path());
     recover();
 }
 RaftCommitIndexStore::~RaftCommitIndexStore() {
-    OPENSSL_cleanse(encryption_key_.data(),encryption_key_.size());
+    for(auto& entry:storage_keys_) OPENSSL_cleanse(entry.second.data(),entry.second.size());
 }
 
 std::uint64_t RaftCommitIndexStore::value() const {
@@ -91,9 +95,9 @@ void RaftCommitIndexStore::persist(std::uint64_t commit_index) {
     bytes[15] = static_cast<std::uint8_t>(checksum);
 
     const std::vector<std::uint8_t> plain(bytes.begin(),bytes.end());
-    const auto stored=encryption_enabled_
-        ? detail::encrypt_storage_file(encryption_key_,kEncryptedMagic,
-            "ShardKV Raft commit index file encryption v1",plain)
+    const auto bytes = encryption_enabled_
+        ? detail::encrypt_storage_file_keyed(storage_keys_.at(active_key_id_),active_key_id_,
+            storage_generation_+1,kEncryptedMagicV2,"ShardKV Raft commit index file encryption v1",plain)
         : plain;
     const auto temp = path_.string() + ".tmp." + std::to_string(::getpid());
     detail::UniqueFd fd(::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600));
@@ -132,6 +136,7 @@ void RaftCommitIndexStore::persist(std::uint64_t commit_index) {
         test_hooks::maybe_fail(test_hooks::FailurePoint::Rename, "injected Raft commit-index rename failure");
     #endif
         std::filesystem::rename(temp, path_, ec);
+        if(encryption_enabled_) ++storage_generation_;
         if (ec) throw std::filesystem::filesystem_error("publish Raft commit index failed", temp, path_, ec);
         // The rename is already visible. Publish the matching in-memory value before
         // directory fsync so a reported durability error cannot split memory from disk.
@@ -150,15 +155,19 @@ void RaftCommitIndexStore::recover() {
     std::ifstream in(path_, std::ios::binary);
     if (!in) throw std::runtime_error("cannot read Raft commit index");
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
-    const bool encrypted=bytes.size()>=kEncryptedMagic.size()&&
+    const bool encrypted_v1=bytes.size()>=kEncryptedMagic.size()&&
         std::equal(kEncryptedMagic.begin(),kEncryptedMagic.end(),bytes.begin());
-    if(encrypted) {
+    const bool encrypted_v2=bytes.size()>=kEncryptedMagicV2.size()&&
+        std::equal(kEncryptedMagicV2.begin(),kEncryptedMagicV2.end(),bytes.begin());
+    if(encrypted_v1||encrypted_v2) {
         if(!encryption_enabled_)
-            throw std::runtime_error("encrypted Raft commit index requires SHARDKV_WAL_KEY_FILE");
-        bytes=detail::decrypt_storage_file(encryption_key_,kEncryptedMagic,
-            "ShardKV Raft commit index file encryption v1",bytes,kSize);
+            throw std::runtime_error("encrypted Raft storage requires SHARDKV_WAL_KEY_FILE or SHARDKV_WAL_KEYRING_FILE");
+        auto opened=detail::decrypt_and_rotate_storage_file(path_,detail::StorageKeyring{storage_keys_,active_key_id_,encryption_enabled_},
+            kEncryptedMagic,kEncryptedMagicV2,"ShardKV Raft commit index file encryption v1",bytes,kSize);
+        bytes=std::move(opened.plaintext);
+        storage_generation_=opened.generation;
     } else if(encryption_enabled_) {
-        throw std::runtime_error("plaintext Raft commit index detected while encryption is enabled; perform an explicit offline migration");
+        throw std::runtime_error("plaintext Raft storage detected while encryption is enabled; perform an explicit offline migration");
     }
     if (bytes.size() != kSize || !std::equal(kMagic.begin(), kMagic.end(), bytes.begin()))
         throw std::runtime_error("invalid or truncated Raft commit index");
