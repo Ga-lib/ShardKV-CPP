@@ -2562,6 +2562,31 @@ int main() {
             { std::ofstream f(src/"raft.log",std::ios::binary); f<<"raft-log-bytes"; }
             shardkv::backup::create(src,backup);
             shardkv::backup::verify(backup);
+            bool nested_create=false;
+            try { shardkv::backup::create(src,src/"nested-backup"); }
+            catch(const std::runtime_error&) { nested_create=true; }
+            require(nested_create&&!std::filesystem::exists(src/"nested-backup"),
+                    "backup must reject a destination nested inside its source before creating it");
+            bool nested_restore=false;
+            try { shardkv::backup::restore(backup,backup/"nested-restore"); }
+            catch(const std::runtime_error&) { nested_restore=true; }
+            require(nested_restore&&!std::filesystem::exists(backup/"nested-restore"),
+                    "restore must reject a destination nested inside its backup before creating it");
+            const auto hostile=root/"backup-hostile";
+            std::filesystem::copy(backup,hostile,std::filesystem::copy_options::recursive);
+            { std::ofstream m(hostile/"MANIFEST.sha256",std::ios::trunc);
+              m<<"SHARDKV-BACKUP-1\\n"<<std::string(64,'0')<<" 1 "<<std::quoted("../escape")<<"\\n"; }
+            bool traversal=false;
+            try { shardkv::backup::verify(hostile); } catch(const std::runtime_error&) { traversal=true; }
+            require(traversal,"backup verification must reject manifest path traversal");
+            std::filesystem::remove_all(hostile);
+            const auto linked=root/"backup-symlink";
+            std::filesystem::copy(backup,linked,std::filesystem::copy_options::recursive);
+            std::filesystem::create_symlink(linked/"raft.log",linked/"external-link");
+            bool symlink_rejected=false;
+            try { shardkv::backup::verify(linked); } catch(const std::runtime_error&) { symlink_rejected=true; }
+            require(symlink_rejected,"backup verification must reject symlink entries");
+            std::filesystem::remove_all(linked);
             shardkv::backup::restore(backup,restored);
             { shardkv::Engine e(restored/"engine");
               require(e.get("backup-key")==std::optional<std::string>("durable-value"),
