@@ -107,15 +107,24 @@ void create(const fs::path&src,const fs::path&dst){
 }
 void verify(const fs::path&p){verify_impl(p);}
 void restore(const fs::path&src,const fs::path&dst){
- verify(src);auto entries=read_manifest(src);
+ verify(src);
+ std::ifstream manifest_input(src/"MANIFEST.sha256",std::ios::binary);
+ if(!manifest_input)throw std::runtime_error("cannot read verified backup manifest");
+ const std::string manifest_bytes((std::istreambuf_iterator<char>(manifest_input)),{});
+ if(!manifest_input.eof())throw std::runtime_error("backup manifest read failed");
  reject_overlap(fs::canonical(src),fs::weakly_canonical(dst));
  if(fs::exists(dst)||fs::is_symlink(fs::symlink_status(dst)))throw std::runtime_error("restore destination must not exist");
  auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);
  auto stage=make_stage(parent,dst.filename().string()+".restore");
  try{
+  // Pin the manifest bytes verified above before copying any payload files.
+  {std::ofstream out(stage/"MANIFEST.sha256",std::ios::binary|std::ios::trunc);
+   out.write(manifest_bytes.data(),static_cast<std::streamsize>(manifest_bytes.size()));out.flush();
+   if(!out)throw std::runtime_error("cannot stage verified backup manifest");}
+  sync_file(stage/"MANIFEST.sha256");
+  const auto entries=read_manifest(stage);
   for(auto&[n,z]:entries){(void)z;auto p=fs::path(n);auto to=stage/p;fs::create_directories(to.parent_path());fs::copy_file(src/p,to);sync_file(to);}
-  // Preserve the exact verified manifest. Never bless bytes that changed after source verification.
-  fs::copy_file(src/"MANIFEST.sha256",stage/"MANIFEST.sha256");sync_file(stage/"MANIFEST.sha256");
+  // Verify copied bytes against the exact manifest captured before copying.
   sync_tree_dirs(stage);verify_impl(stage);
   publish_noreplace(stage,dst);sync_dir(parent);
  }catch(...){std::error_code e;fs::remove_all(stage,e);throw;}
