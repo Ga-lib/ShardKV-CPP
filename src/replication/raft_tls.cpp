@@ -90,7 +90,7 @@ std::optional<RaftTlsConfig> RaftTlsConfig::from_environment(const std::string& 
     const char* key = std::getenv("SHARDKV_RAFT_TLS_KEY");
     const char* required = std::getenv("SHARDKV_RAFT_REQUIRE_TLS");
     const bool tls_required = required != nullptr && std::string(required) == "1";
-    if (required != nullptr && *required != '\\0' &&
+    if (required != nullptr && *required != '\0' &&
         std::string(required) != "0" && std::string(required) != "1") {
         throw std::invalid_argument("SHARDKV_RAFT_REQUIRE_TLS must be 0 or 1");
     }
