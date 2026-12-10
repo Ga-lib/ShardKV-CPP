@@ -96,7 +96,8 @@ int main(int argc, char** argv) {
         (void)::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
         sockaddr_in address{};
         address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_ANY);
+        // Client traffic has no TLS/authentication yet: expose only on loopback.
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         address.sin_port = htons(static_cast<std::uint16_t>(port));
         if (::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
             ::listen(listener, 128) < 0) {
