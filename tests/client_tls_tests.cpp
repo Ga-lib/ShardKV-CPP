@@ -2,6 +2,7 @@
 
 #include <openssl/ssl.h>
 #include <cstdlib>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,6 +20,9 @@ void require(bool value,const char* message){if(!value)throw std::runtime_error(
 void run(const std::string& command){if(std::system(command.c_str())!=0)throw std::runtime_error("OpenSSL test certificate generation failed");}
 }
 int main(){
+    // TLS peers may send a fatal alert after the opposite socket has closed.
+    // Treat that expected test teardown condition as an OpenSSL I/O error.
+    (void)::signal(SIGPIPE,SIG_IGN);
     const auto root=std::filesystem::temp_directory_path()/("shardkv-client-tls-"+std::to_string(::getpid()));
     try {
         std::filesystem::create_directories(root);
