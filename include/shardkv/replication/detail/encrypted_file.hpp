@@ -424,6 +424,10 @@ inline void atomic_replace_storage_file(const std::filesystem::path& path,
         if(close_result<0)throw std::system_error(close_error,std::generic_category(),"close storage rotation generation");
         if(::rename(temp.c_str(),path.c_str())<0)throw std::system_error(errno,std::generic_category(),"publish storage rotation generation");
         published=true;
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+        if(const char* fail=std::getenv("SHARDKV_TEST_STORAGE_ROTATION_FAIL_AFTER_RENAME");fail&&*fail=='1')
+            throw std::runtime_error("injected interruption after storage generation rename");
+#endif
         const int dir=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
         if(dir<0)throw std::system_error(errno,std::generic_category(),"open storage directory after rotation");
         const int sync=::fsync(dir);const int saved=errno;const int close=::close(dir);
