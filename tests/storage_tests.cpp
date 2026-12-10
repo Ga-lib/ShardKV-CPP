@@ -5016,6 +5016,65 @@ int main() {
                     "leader deletes should reach the follower");
         }
 
+        {
+            const auto outbox_key_path=root/"outbox-encryption.key";
+            std::array<unsigned char,32> outbox_key{};
+            for(std::size_t i=0;i<outbox_key.size();++i)outbox_key[i]=static_cast<unsigned char>(i*7U+3U);
+            {std::ofstream key(outbox_key_path,std::ios::binary|std::ios::trunc);
+             key.write(reinterpret_cast<const char*>(outbox_key.data()),static_cast<std::streamsize>(outbox_key.size()));}
+            if(::chmod(outbox_key_path.c_str(),S_IRUSR|S_IWUSR)<0||
+               ::setenv("SHARDKV_WAL_KEY_FILE",outbox_key_path.c_str(),1)<0)
+                throw std::runtime_error("configure encrypted outbox test key");
+            const auto encrypted_port=unused_port();
+            const auto encrypted_follower=root/"encrypted-outbox-follower";
+            const pid_t encrypted_server=::fork();
+            if(encrypted_server<0)throw std::runtime_error("fork encrypted outbox follower");
+            if(encrypted_server==0){try{shardkv::replication::run_replica_server(encrypted_port,encrypted_follower.string());}catch(...){} _exit(0);}
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            const auto encrypted_outbox_path=root/"encrypted-leader-outbox.wal";
+            {
+                shardkv::replication::LeaderOutbox outbox(encrypted_outbox_path);
+                require(outbox.append(shardkv::replication::Operation::Put,"outbox-private-key","outbox-private-value")==1,
+                    "encrypted outbox should append first record");
+                require(outbox.replicate_pending({"127.0.0.1",encrypted_port},3)==1,
+                    "encrypted outbox should persist an authenticated acknowledgement");
+                require(outbox.append(shardkv::replication::Operation::Put,"second-private-key","second-private-value")==2,
+                    "encrypted outbox should append second record");
+                if(::setenv("SHARDKV_TEST_STORAGE_ROTATION_FAIL_AFTER_RENAME","1",1)<0)
+                    throw std::runtime_error("enable encrypted acknowledgement interruption");
+                bool ack_interrupted=false;
+                try{(void)outbox.replicate_pending({"127.0.0.1",encrypted_port},3);}
+                catch(const std::runtime_error&){ack_interrupted=true;}
+                if(::unsetenv("SHARDKV_TEST_STORAGE_ROTATION_FAIL_AFTER_RENAME")<0)
+                    throw std::runtime_error("disable encrypted acknowledgement interruption");
+                require(ack_interrupted,"acknowledgement fault injection must interrupt after atomic rename");
+            }
+            {
+                shardkv::replication::LeaderOutbox recovered(encrypted_outbox_path);
+                require(recovered.last_sequence()==2&&recovered.acknowledged_sequence()==2&&
+                        recovered.pending_count()==0,
+                    "restart must recover the encrypted outbox and acknowledgement after interrupted publication");
+            }
+            std::vector<std::uint8_t> encrypted_log_bytes,encrypted_ack_bytes;
+            {std::ifstream in(encrypted_outbox_path,std::ios::binary);encrypted_log_bytes.assign(std::istreambuf_iterator<char>(in),{});}
+            {std::ifstream in(encrypted_outbox_path.string()+".ack",std::ios::binary);encrypted_ack_bytes.assign(std::istreambuf_iterator<char>(in),{});}
+            const std::string log_disk(encrypted_log_bytes.begin(),encrypted_log_bytes.end());
+            const std::string ack_disk(encrypted_ack_bytes.begin(),encrypted_ack_bytes.end());
+            require(encrypted_log_bytes.size()>40&&std::string(encrypted_log_bytes.begin(),encrypted_log_bytes.begin()+8)=="SKVOUTB2"&&
+                    log_disk.find("outbox-private-value")==std::string::npos&&
+                    log_disk.find("second-private-value")==std::string::npos,
+                "leader outbox records must be encrypted and authenticated at rest");
+            require(encrypted_ack_bytes.size()>40&&std::string(encrypted_ack_bytes.begin(),encrypted_ack_bytes.begin()+8)=="SKVACK02"&&
+                    ack_disk.find("SKA1")==std::string::npos,
+                "acknowledgement checkpoint must be encrypted and authenticated at rest");
+            ::kill(encrypted_server,SIGTERM);
+            int encrypted_server_status=0;(void)::waitpid(encrypted_server,&encrypted_server_status,0);
+            require(WIFEXITED(encrypted_server_status)&&WEXITSTATUS(encrypted_server_status)==0,
+                "encrypted outbox follower should exit cleanly");
+            OPENSSL_cleanse(outbox_key.data(),outbox_key.size());
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("disable encrypted outbox test key");
+        }
         const auto node_a_port=unused_port();
         const auto node_b_port=unused_port();
         const auto gateway_port=unused_port();
