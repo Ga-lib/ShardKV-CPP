@@ -1,6 +1,8 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/routing/partitioner.hpp"
 #include "shardkv/network/server_runtime.hpp"
+#include "shardkv/network/client_tls.hpp"
+#include <openssl/ssl.h>
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -62,12 +64,21 @@ std::string forward(const Node& node,const std::string& command) {
     throw std::runtime_error("backend unavailable");
 }
 
-void serve(int client,const shardkv::routing::Partitioner& router) {
+void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_context) {
+    std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
+    shardkv::network::ClientRole role = shardkv::network::ClientRole::Admin;
+    if (tls_context) {
+        tls.reset(SSL_new(tls_context));
+        if (!tls || SSL_set_fd(tls.get(), client) != 1 || SSL_accept(tls.get()) != 1) return;
+        try { role = shardkv::network::verify_client_identity(tls.get()).role; }
+        catch (...) { return; }
+    }
     timeval timeout{60,0};
     (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::string pending;char buffer[4096];
     while(true) {
-        const auto n=::recv(client,buffer,sizeof(buffer),0);
+        const auto n=tls ? SSL_read(tls.get(),buffer,static_cast<int>(sizeof(buffer)))
+                         : static_cast<int>(::recv(client,buffer,sizeof(buffer),0));
         if(n<=0)break;
         pending.append(buffer,static_cast<std::size_t>(n));
         if(pending.size()>1024*1024){(void)send_all(client,"ERROR request too large\n");break;}
@@ -93,7 +104,7 @@ void serve(int client,const shardkv::routing::Partitioner& router) {
                 response=std::string("ERROR ")+error.what();
             }
             response.push_back('\n');
-            if(!send_all(client,response)){return;}
+            if(tls) { std::size_t sent=0; while(sent<response.size()) { const int n=SSL_write(tls.get(),response.data()+sent,static_cast<int>(response.size()-sent)); if(n<=0)return; sent+=static_cast<std::size_t>(n); } }\n            else if(!send_all(client,response)){return;}
         }
     }
     
@@ -125,7 +136,7 @@ int main(int argc,char** argv) {
     const int port=std::atoi(argv[2]);
     if(port<1||port>65535){std::cerr<<"listen port must be between 1 and 65535\n";return 2;}
     try {
-        const shardkv::routing::Partitioner router(read_nodes(argv[1]));
+        std::unique_ptr<shardkv::network::ClientTlsContext> client_tls;\n        if (const auto config = shardkv::network::ClientTlsConfig::from_environment())\n            client_tls = std::make_unique<shardkv::network::ClientTlsContext>(*config);\n        const shardkv::routing::Partitioner router(read_nodes(argv[1]));
         const int listener=::socket(AF_INET,SOCK_STREAM,0);
         if(listener<0)throw std::runtime_error("gateway socket creation failed");
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
@@ -137,7 +148,7 @@ int main(int argc,char** argv) {
         std::cout<<"ShardKV gateway listening on port "<<port<<std::endl;
         shardkv::network::install_shutdown_handlers();
         shardkv::network::TcpWorkerPool workers(16,240,[&router](int client) {
-            serve(client,router);
+            serve(client,router,client_tls ? client_tls->native_handle() : nullptr);
         });
         while(!shardkv::network::shutdown_requested) {
             pollfd ready{listener,POLLIN,0};
