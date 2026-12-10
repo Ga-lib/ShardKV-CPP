@@ -69,6 +69,21 @@ With the optional follower endpoint configured, SET/DELETE append to the leader 
 The outbox log and acknowledgement checkpoint are fsynced before their progress is reported. Compaction is explicit and only removes records already acknowledged by the follower. This path does not provide leader election, quorum acknowledgements, or consensus.
 
 
+### Raft peer transport security
+
+Raft peer RPCs support mutual TLS (mTLS). Configure all three variables on **every node** before starting the process:
+
+```bash
+export SHARDKV_RAFT_TLS_CA=/secure/path/cluster-ca.pem
+export SHARDKV_RAFT_TLS_CERT=/secure/path/node-n1-chain.pem
+export SHARDKV_RAFT_TLS_KEY=/secure/path/node-n1-key.pem
+chmod 600 "$SHARDKV_RAFT_TLS_KEY"
+```
+
+Use a distinct certificate and private key for each node. Each certificate must chain to the configured CA and contain exactly the node identity URI SAN `spiffe://shardkv/raft/node/<node-id>`; the node ID in the SAN must match the process ID. Certificates must be valid for both client and server authentication. Private keys must be owned by the process user and inaccessible to group/others. Set the corresponding node-specific certificate/key paths on each process, while using the same trusted CA.
+
+If all three variables are unset, the node currently falls back to plaintext Raft transport for development compatibility. A partial or empty configuration fails startup; it does not silently downgrade. **Do not use plaintext mode on an untrusted network.** mTLS protects Raft peer RPCs only. It does not encrypt or authenticate the client TCP listener, provide application-user authorization, encrypt data at rest, or secure the host. Keep client ports behind a trusted network boundary and protect data directories and private keys.
+
 ## Raft cluster (experimental)
 
 Build includes `shardkv-raft-node`, which combines a Raft RPC listener and a client TCP listener. Each node needs a unique ID, data directory, client port, Raft port, and a peer endpoint registry. Peer arguments use `peer-id@host:raft-port`. The registry may include prospective voters; active voters are recovered from the durable committed configuration.
@@ -81,7 +96,7 @@ Run each command in a separate terminal:
 ./build/shardkv-raft-node n3 ./raft-n3 7003 7103 n1@127.0.0.1:7101 n2@127.0.0.1:7102
 ```
 
-Connect clients to the elected leader's client port, for example `nc 127.0.0.1 7001`. `SET` and `DELETE` return success only after quorum commit and local application. Writes sent to followers return an error; clients must discover the current leader and reconnect. `GET` reads local state, so follower reads may lag and are not linearizable. `INFO` reports role, term, commit index, and last-applied index. Integration tests exercise three-node election, quorum writes, and replacement-leader writes after stopping the original leader.
+Connect clients to the elected leader's client port, for example `nc 127.0.0.1 7001`. `SET` and `DELETE` return success only after quorum commit and local application. Writes sent to followers return an error; clients must discover the current leader and reconnect. `GET` reads local state, so follower reads may lag and are not linearizable. `INFO` reports role, term, commit index, and last-applied index. Integration tests exercise three-node election, quorum writes, replacement-leader writes after stopping the original leader, joint-consensus membership changes, durable learner catch-up, snapshot transfer, and restart/fault-injection paths.
 
 Membership administration is available through a local Unix-domain socket at `<data-dir>/raft-admin.sock` (mode `0600`, same-effective-UID peer credential check; it is not exposed on the TCP client or Raft ports). Use `shardkv-raft-admin <data-dir> STATUS` or `shardkv-raft-admin <data-dir> ADD_LEARNER <peer-id>`, `LEARNER_STATUS <peer-id>`, `PROMOTE <peer-id>`, or `REMOVE <peer-id>` to issue one local command. The peer ID must already exist in that node's startup endpoint registry. Run mutations on the current leader. `ADD_LEARNER` commits the learner ID and endpoint through the Raft log; every replica durably applies the registry. `LEARNER_STATUS` works after restart without re-supplying the learner endpoint. Wait until `learner_match_index` reaches `commit_index`, then issue `PROMOTE`. `REMOVE` commits a joint-consensus removal. The socket is local administrative access, not remote authentication; protect the host and data directory. Learner registrations survive leadership changes, process restarts, and snapshot compaction. The endpoint is part of replicated configuration state. Register prospective voter endpoints on every participating node before starting a transition. The API commits a joint configuration, waits for its joint quorum, then commits the stable successor. If the process stops while joint consensus is active, retry the same target configuration on the current leader after restart. A removed node may miss the final configuration entry if it is unavailable during finalization; active voters reject its RequestVote and AppendEntries traffic, and it must catch up from the active log before it can rejoin. New nodes must be bootstrapped with the current committed configuration and the cluster's endpoint registry. Use `register_learner`, monitor `learner_match_index`, and call `promote_learner`; promotion is rejected until the learner has replicated the leader's commit index. Learners do not participate in election or commit quorums. This remains experimental. TCP is unencrypted and unauthenticated, and broader partition/power-loss testing remains outstanding. Snapshot state carries the committed voter configuration and is limited to 256 MiB.
 
@@ -134,17 +149,21 @@ Snapshots use a versioned checksummed format with a WAL byte boundary. A flush f
 
 ## Scope and limitations
 
-This is an educational system, not a production database. The experimental fixed-membership Raft runtime implements quorum-committed writes, while the legacy outbox path remains asynchronous. Learner replication and catch-up, match-index inspection, and promotion after reaching the leader's commit index are available through the C++ runtime API. Learner registration is committed and durably replicated with its endpoint; followers recover it from the log or snapshot, and a new leader resumes learner replication. Endpoint discovery remains operator-managed. TLS, peer authentication, distributed transactions, and production-grade operational verification are not implemented.
+This is an educational system, not a production database. The experimental Raft runtime implements quorum-committed writes, stable/joint voter configurations, durable learner registration and catch-up, snapshots, and optional mTLS peer authentication. The legacy outbox path remains asynchronous. mTLS is optional for backward-compatible local development; plaintext Raft traffic is unauthenticated and must not cross an untrusted network. The client TCP listener is also unauthenticated and unencrypted. The local Unix admin socket is restricted to mode 0600 and same-effective-UID peers, but is not a remote control plane. Endpoint discovery remains operator-managed. There is no distributed transaction support, online shard rebalancing, encryption at rest, remote authenticated administration, or production-grade operational verification.
 
 ## Remaining engineering work
 
-1. Complete a formal Raft safety review and expand model-based tests around joint-consensus recovery, removed-node rejoining, and snapshot installation races.
-2. Add durable learner registration, remote authenticated administration, TLS/peer authentication, and stronger authorization. The local admin socket is protected by filesystem permissions and same-UID peer credentials, but is not a remote security boundary.
-3. Add TLS, peer authentication, client authentication, authorization, and a defined threat model before exposing nodes to untrusted networks.
-4. Expand fault injection to multi-host packet loss, process termination at persistence boundaries, disk-full/fsync failures, and physical power-loss testing.
-5. Add online rebalancing with a safe dual-write or write-freeze handoff; the current migration utility requires every storage server to be stopped.
-6. Add multi-node benchmarks, operational metrics, and reproducible performance reports. The current benchmark covers one process and one local engine only.
+The following are the highest-value gaps; the project remains educational and experimental:
 
+1. **Harden deployment security:** make TLS mandatory in a production deployment profile; add authenticated/authorized client access and a remote administration design before exposing services outside a trusted network. Current mTLS is optional and protects Raft peer RPCs only.
+2. **Add recoverable backup/restore:** define a consistent cluster backup procedure covering snapshots, logs, metadata, committed configuration, and restore validation.
+3. **Add online shard rebalancing:** replace the current stop-the-world migration with a versioned handoff protocol, write freeze or dual-write fencing, and crash-safe ownership transfer.
+4. **Improve operations:** expose structured logs, readiness/liveness status, and metrics for term/role, commit/applied indexes, replication lag, snapshot progress, WAL growth, and request latency.
+5. **Expand distributed verification:** add multi-host packet-loss/partition tests and model-based Raft membership/snapshot checks. Existing fault-injection and loopback tests are valuable but are not a formal safety proof or power-loss certification.
+6. **Measure realistic performance:** benchmark multiple nodes under sustained mixed workloads, follower lag, snapshot transfer, and failure recovery. Do not treat loopback timings as production capacity.
+
+For a short delivery window, prioritize documentation/configuration hardening and repeatable CI. Do not attempt to label the system production-ready without the security, backup, and operational gaps above.
+ 
 ## Optional benchmark
 
 Build with `-DSHARDKV_BUILD_BENCHMARKS=ON`, then run:

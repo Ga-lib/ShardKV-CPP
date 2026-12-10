@@ -9,6 +9,7 @@
 - AppendEntries validates previous-log index/term, rejects stale leaders, reconciles conflicting uncommitted suffixes, protects committed entries, and can apply its durable committed prefix to the Engine.
 - RaftNode role transitions persist self-votes, require a majority before leader promotion, and step down on higher-term responses.
 - The TCP Raft runtime elects a leader, replicates and commits a client write on a majority, commits with one follower unreachable, catches that follower up after endpoint restoration, and elects a replacement after the current leader is stopped.
+- Raft mTLS tests validate CA trust, certificate validity and key matching, node identity URI SANs, mutual certificate presentation, and all six peer RPCs including snapshot transfer. A peer certificate whose identity does not match the RPC's claimed node ID is rejected.
 
 - Process restart and WAL replay.
 - Exclusive advisory lock prevents two Engine instances from opening the same data directory concurrently; the lock is released on clean close and automatically by the OS after process exit.
@@ -32,7 +33,7 @@
 - The TCP Raft runtime elects a leader, commits writes on a majority, transfers snapshots to a lagging follower, resumes AppendEntries after installation, and elects a replacement after leader failure. Tests cover three-node snapshot catch-up and automatic leader snapshots. They do not constitute a formal Raft proof or exhaustive multi-host partition/packet-loss testing.
 - Client requests sent to followers are rejected; there is no automatic leader redirect or discovery protocol. Leader GET requests first require a committed current-term no-op and then a fresh quorum confirmation before reading. The read fails closed without a majority.
 - The older `shardkv-server` plus `LeaderOutbox` mode remains asynchronous single-writer replication. It does not provide Raft quorum semantics.
-- Raft RPC uses bounded, checksummed TCP frames but has no TLS, peer authentication, client authentication, or authorization. Do not expose it to untrusted networks.
+- Raft RPC supports optional mutual TLS. When configured, peers must present CA-trusted certificates and their URI SAN identity must match the node ID claimed by the RPC. If all TLS environment variables are unset, Raft peer transport remains plaintext for development compatibility; partial configuration fails closed. The client TCP listener still has no TLS, client authentication, or authorization. Do not expose either listener to untrusted networks.
 - No distributed transactions, multi-key atomicity, cross-shard ordering, online rebalancing, or dual-write membership handoff.
 - No encryption at rest, production SLO, multi-host chaos test suite, or physical power-loss certification.
 
