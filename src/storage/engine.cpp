@@ -92,8 +92,9 @@ void verify_encrypted_wal_header(const std::array<unsigned char,32>& key,
 void initialize_encrypted_wal(const std::filesystem::path& path,
                               const std::array<unsigned char,32>& key) {
     const auto header=make_encrypted_wal_header(key);
-    const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0600);
+    const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
     if(fd<0) throw std::system_error(errno,std::generic_category(),"create encrypted WAL");
+    if(::fchmod(fd,S_IRUSR|S_IWUSR)<0) { const int saved=errno;::close(fd);throw std::system_error(saved,std::generic_category(),"restrict encrypted WAL permissions"); }
     const bool written=write_all(fd,header.data(),header.size());
     const int sync_result=written?::fsync(fd):-1;
     const int saved=errno;
