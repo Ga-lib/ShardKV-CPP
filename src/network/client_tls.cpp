@@ -97,7 +97,7 @@ ClientTlsContext::ClientTlsContext(const ClientTlsConfig& config) {
 ClientIdentity verify_client_identity(SSL* session) {
     if(!session||SSL_get_verify_result(session)!=X509_V_OK)
         throw std::runtime_error("client certificate chain validation failed");
-    std::unique_ptr<X509,decltype(&X509_free)> cert(SSL_get1_peer_certificate(session),X509_free);
+    std::unique_ptr<X509,decltype(&X509_free)> cert(SSL_get_peer_certificate(session),X509_free);
     if(!cert) throw std::runtime_error("client certificate is required");
     GENERAL_NAMES* raw=static_cast<GENERAL_NAMES*>(
         X509_get_ext_d2i(cert.get(),NID_subject_alt_name,nullptr,nullptr));
