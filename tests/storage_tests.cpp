@@ -4512,6 +4512,72 @@ int main() {
             try{shardkv::Engine engine(root/"replica-key-rotation-missing-key");shardkv::replication::ReplicaLog invalid(rotating_log,engine);}
             catch(const std::runtime_error&){missing_old_key_rejected=true;}
             require(missing_old_key_rejected,"recovery must fail closed when a historical key ID is unavailable");
+            auto write_new_only_ring=[&](){std::ofstream out(keyring,std::ios::trunc);out<<"active=key-new\nkey-new="<<hex(new_key_path)<<"\n";out.close();if(!out||::chmod(keyring.c_str(),S_IRUSR|S_IWUSR)<0)throw std::runtime_error("write active-only ReplicaLog keyring");};
+            // Re-encryption produces a new authenticated generation with no historical key references.
+            write_ring("key-new",true);
+            {
+                shardkv::Engine engine(root/"replica-key-rotation"/"engine");
+                shardkv::replication::ReplicaLog log(rotating_log,engine);
+                require(log.compact()==3&&log.generation()==1,"ReplicaLog compaction must rewrite all retained records into generation one");
+            }
+            std::vector<char> compacted_bytes;
+            {std::ifstream in(rotating_log,std::ios::binary);compacted_bytes.assign(std::istreambuf_iterator<char>(in),{});}
+            const std::string compacted_disk(compacted_bytes.begin(),compacted_bytes.end());
+            require(compacted_disk.substr(0,4)=="SKG1"&&compacted_disk.find("key-new")!=std::string::npos&&
+                    compacted_disk.find("key-old")==std::string::npos&&compacted_disk.find("legacy")==std::string::npos,
+                    "compacted generation must carry its generation header and remove historical key references");
+            write_new_only_ring();
+            {
+                shardkv::Engine engine(root/"replica-key-rotation"/"engine");
+                shardkv::replication::ReplicaLog recovered(rotating_log,engine);
+                require(recovered.generation()==1&&recovered.last_sequence()==3&&
+                        engine.get("legacy-key")=="legacy-value"&&engine.get("written-with-new-id")=="three",
+                        "new generation must recover with only the active key after historical key retirement");
+            }
+            // Simulate a process stop after the temporary generation is durable but before rename.
+            const auto before_path=root/"replica-compact-before"/"replica.wal";
+            std::filesystem::create_directories(before_path.parent_path());
+            const auto mixed_path=root/"replica-compact-before-mixed.wal";
+            std::filesystem::copy_file(id_tampered,mixed_path,std::filesystem::copy_options::overwrite_existing);
+            {std::fstream f(mixed_path,std::ios::binary|std::ios::in|std::ios::out);f.seekp(static_cast<std::streamoff>(key_id_offset));f.write("key-new",7);require(static_cast<bool>(f),"restore active key ID in interrupted-rotation fixture");}
+            ::chmod(mixed_path.c_str(),S_IRUSR|S_IWUSR);
+            write_ring("key-new",true);
+            {
+                shardkv::Engine engine(root/"replica-compact-before"/"engine");
+                shardkv::replication::ReplicaLog log(mixed_path,engine);
+                if(::setenv("SHARDKV_TEST_REPLICA_COMPACT_FAIL_AFTER_TEMP_FSYNC","1",1)<0)throw std::runtime_error("enable pre-publication compaction fault");
+                bool interrupted=false;try{(void)log.compact();}catch(const std::runtime_error&){interrupted=true;}
+                if(::unsetenv("SHARDKV_TEST_REPLICA_COMPACT_FAIL_AFTER_TEMP_FSYNC")<0)throw std::runtime_error("disable pre-publication compaction fault");
+                require(interrupted,"fault injection must interrupt before generation publication");
+            }
+            require(std::filesystem::exists(mixed_path.string()+".compact.tmp"),"pre-publication interruption must leave a recoverable orphan generation");
+            {
+                shardkv::Engine engine(root/"replica-compact-before"/"engine");
+                shardkv::replication::ReplicaLog recovered(mixed_path,engine);
+                require(recovered.generation()==0&&recovered.last_sequence()==3&&
+                        !std::filesystem::exists(mixed_path.string()+".compact.tmp"),
+                        "restart must recover the old generation and clean the orphan temporary generation");
+            }
+            // Simulate a process stop immediately after atomic rename but before directory fsync.
+            const auto after_path=root/"replica-compact-after"/"replica.wal";
+            std::filesystem::create_directories(after_path.parent_path());
+            std::filesystem::copy_file(mixed_path,after_path,std::filesystem::copy_options::overwrite_existing);
+            ::chmod(after_path.c_str(),S_IRUSR|S_IWUSR);
+            {
+                shardkv::Engine engine(root/"replica-compact-after"/"engine");
+                shardkv::replication::ReplicaLog log(after_path,engine);
+                if(::setenv("SHARDKV_TEST_REPLICA_COMPACT_FAIL_AFTER_RENAME","1",1)<0)throw std::runtime_error("enable post-publication compaction fault");
+                bool interrupted=false;try{(void)log.compact();}catch(const std::runtime_error&){interrupted=true;}
+                if(::unsetenv("SHARDKV_TEST_REPLICA_COMPACT_FAIL_AFTER_RENAME")<0)throw std::runtime_error("disable post-publication compaction fault");
+                require(interrupted,"fault injection must interrupt after generation publication");
+            }
+            write_new_only_ring();
+            {
+                shardkv::Engine engine(root/"replica-compact-after"/"engine");
+                shardkv::replication::ReplicaLog recovered(after_path,engine);
+                require(recovered.generation()==1&&recovered.last_sequence()==3,
+                        "restart after post-publication interruption must recover the new generation using only its active key");
+            }
             if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0)throw std::runtime_error("unset ReplicaLog keyring");
             if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)throw std::runtime_error("unset legacy Engine encryption key");
         }
