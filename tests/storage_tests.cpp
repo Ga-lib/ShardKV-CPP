@@ -3739,6 +3739,111 @@ int main() {
             catch(const std::runtime_error&) { legacy_migration_required=true; }
             require(legacy_migration_required,
                     "encrypted mode must refuse legacy plaintext WAL instead of silently downgrading");
+
+            // Raft log encryption uses a per-file HKDF subkey and fresh salt/nonce
+            // for each atomic replacement. The same external master key is shared
+            // with Engine storage, but cryptographic contexts remain separated.
+            const auto encrypted_raft_path=root/"encrypted-raft-log"/"raft.log";
+            const auto raft_secret=std::string("raft-log-secret-never-on-disk");
+            {
+                shardkv::replication::RaftLog log(encrypted_raft_path);
+                log.replace_suffix(1,{{1,"SET raft-secret "+raft_secret},{2,"DELETE obsolete"}});
+            }
+            std::vector<unsigned char> encrypted_raft_bytes;
+            {
+                std::ifstream in(encrypted_raft_path,std::ios::binary);
+                encrypted_raft_bytes.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> raft_magic{'S','K','V','R','L','O','G','1'};
+            require(encrypted_raft_bytes.size()>60&&
+                    std::equal(raft_magic.begin(),raft_magic.end(),encrypted_raft_bytes.begin()),
+                    "Raft log must use the versioned authenticated encryption envelope");
+            const std::string raft_disk(encrypted_raft_bytes.begin(),encrypted_raft_bytes.end());
+            require(raft_disk.find(raft_secret)==std::string::npos,
+                    "Raft log encryption must not expose commands or values in plaintext");
+            struct stat raft_stat{};
+            require(::stat(encrypted_raft_path.c_str(),&raft_stat)==0&&
+                    (raft_stat.st_mode&0077)==0,
+                    "encrypted Raft log must be restricted to owner-only permissions");
+            {
+                shardkv::replication::RaftLog recovered(encrypted_raft_path);
+                const auto entries=recovered.entries();
+                require(entries.size()==2&&entries[0].command=="SET raft-secret "+raft_secret&&
+                        entries[1].command=="DELETE obsolete",
+                        "encrypted Raft log must preserve exact terms and commands after restart");
+            }
+
+            const auto raft_tampered_path=root/"encrypted-raft-log-tampered.bin";
+            std::filesystem::copy_file(encrypted_raft_path,raft_tampered_path);
+            {
+                std::fstream file(raft_tampered_path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt the encrypted Raft log tag");
+            }
+            bool raft_tamper_rejected=false;
+            try { shardkv::replication::RaftLog invalid(raft_tampered_path); }
+            catch(const std::runtime_error&) { raft_tamper_rejected=true; }
+            require(raft_tamper_rejected,
+                    "encrypted Raft log authentication failure must stop recovery");
+
+            const auto raft_before_failure=encrypted_raft_bytes;
+            {
+                shardkv::replication::RaftLog log(encrypted_raft_path);
+                shardkv::replication::test_hooks::fail_next(
+                    shardkv::replication::test_hooks::FailurePoint::ShortWrite);
+                bool short_write_rejected=false;
+                try { log.replace_suffix(2,{{2,"SET must-not-publish partial"}}); }
+                catch(const std::system_error&) { short_write_rejected=true; }
+                require(short_write_rejected,
+                        "injected short write must abort encrypted Raft log publication");
+            }
+            {
+                std::ifstream in(encrypted_raft_path,std::ios::binary);
+                const std::vector<unsigned char> after(
+                    std::istreambuf_iterator<char>(in),{});
+                require(after==raft_before_failure,
+                        "failed encrypted Raft log publication must preserve the previous durable file");
+                shardkv::replication::RaftLog recovered(encrypted_raft_path);
+                require(recovered.entries().size()==2&&
+                        recovered.entries().back().command=="DELETE obsolete",
+                        "restart after failed encrypted Raft log publication must recover the old log");
+            }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch Raft log test key");
+            bool raft_wrong_key_rejected=false;
+            try { shardkv::replication::RaftLog invalid(encrypted_raft_path); }
+            catch(const std::runtime_error&) { raft_wrong_key_rejected=true; }
+            require(raft_wrong_key_rejected,"encrypted Raft log must reject an incorrect key");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for missing-key Raft log test");
+            bool raft_missing_key_rejected=false;
+            try { shardkv::replication::RaftLog invalid(encrypted_raft_path); }
+            catch(const std::runtime_error&) { raft_missing_key_rejected=true; }
+            require(raft_missing_key_rejected,"encrypted Raft log must never fall back without its key");
+
+            const auto legacy_raft_path=root/"legacy-raft-log"/"raft.log";
+            {
+                shardkv::replication::RaftLog legacy(legacy_raft_path);
+                legacy.replace_suffix(1,{{1,"SET legacy-raft preserved"}});
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for legacy Raft log migration");
+            {
+                shardkv::replication::RaftLog migrated(legacy_raft_path);
+                require(migrated.entries().size()==1&&
+                        migrated.entries().front().command=="SET legacy-raft preserved",
+                        "legacy Raft log migration must preserve every entry");
+            }
+            {
+                std::ifstream in(legacy_raft_path,std::ios::binary);
+                std::array<unsigned char,8> prefix{};
+                in.read(reinterpret_cast<char*>(prefix.data()),static_cast<std::streamsize>(prefix.size()));
+                require(in.gcount()==static_cast<std::streamsize>(prefix.size())&&prefix==raft_magic,
+                        "validated legacy Raft log must be atomically rewritten in encrypted format");
+            }
+
             if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
                 throw std::runtime_error("cannot restore plaintext WAL test mode");
         }
