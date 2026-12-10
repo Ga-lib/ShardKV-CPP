@@ -147,11 +147,12 @@ void create(const fs::path&src,const fs::path&dst,const fs::path&signing_private
  }catch(...){std::error_code e;fs::remove_all(stage,e);throw;}
 }
 void verify(const fs::path&p,const fs::path&trusted_public_key){verify_impl(p,trusted_public_key);}
-void restore(const fs::path&src,const fs::path&dst){
- verify(src);
+void restore(const fs::path&src,const fs::path&dst,const fs::path&trusted_public_key){
+ verify(src,trusted_public_key);
  std::ifstream manifest_input(src/"MANIFEST.sha256",std::ios::binary);
  if(!manifest_input)throw std::runtime_error("cannot read verified backup manifest");
- const std::string manifest_bytes((std::istreambuf_iterator<char>(manifest_input)),{});\n const auto signature_bytes=read_bytes(src/"MANIFEST.sig");
+ const std::string manifest_bytes((std::istreambuf_iterator<char>(manifest_input)),{});
+ const auto signature_bytes=read_bytes(src/"MANIFEST.sig");
  if(manifest_input.bad())throw std::runtime_error("backup manifest read failed");
  reject_overlap(fs::canonical(src),fs::weakly_canonical(dst));
  if(fs::exists(dst)||fs::is_symlink(fs::symlink_status(dst)))throw std::runtime_error("restore destination must not exist");
@@ -163,6 +164,7 @@ void restore(const fs::path&src,const fs::path&dst){
    out.write(manifest_bytes.data(),static_cast<std::streamsize>(manifest_bytes.size()));out.flush();
    if(!out)throw std::runtime_error("cannot stage verified backup manifest");}
   sync_file(stage/"MANIFEST.sha256");
+  write_bytes_synced(stage/"MANIFEST.sig",signature_bytes);
   const auto entries=read_manifest(stage);
   for(auto&[n,z]:entries){(void)z;auto p=fs::path(n);auto to=stage/p;fs::create_directories(to.parent_path());fs::copy_file(src/p,to);sync_file(to);}
   // Verify copied bytes against the exact manifest captured before copying.
