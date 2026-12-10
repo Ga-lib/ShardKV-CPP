@@ -11,7 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
-#include <iostream>
+#include <iostream>\n#include <memory>
 #include <netdb.h>
 #include <poll.h>
 #include <sstream>
@@ -89,18 +89,7 @@ void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_
             std::string response;
             try {
                 const auto command=shardkv::parse_command(line);
-                if(command.type==shardkv::Command::Type::Invalid) response="ERROR "+command.error;
-                else if(command.type==shardkv::Command::Type::Ping) response="PONG";
-                else {
-                    const Node* node=nullptr;
-                    if(command.type==shardkv::Command::Type::Set||
-                       command.type==shardkv::Command::Type::Get||
-                       command.type==shardkv::Command::Type::Delete)
-                        node=&router.owner(command.key);
-                    else node=&router.owner("shardkv-control");
-                    response=forward(*node,line);
-                }
-            } catch(const std::exception& error) {
+                if(command.type==shardkv::Command::Type::Invalid) response="ERROR "+command.error;\n                else {\n                    const auto verb_end=line.find_first_of(" \\t");\n                    const auto verb=line.substr(0,verb_end);\n                    if(tls && !shardkv::network::authorize_client_command(role,verb)) response="ERROR permission denied";\n                } catch(const std::exception& error) {
                 response=std::string("ERROR ")+error.what();
             }
             response.push_back('\n');
@@ -147,7 +136,7 @@ int main(int argc,char** argv) {
            ::listen(listener,128)<0){::close(listener);throw std::runtime_error("gateway bind/listen failed");}
         std::cout<<"ShardKV gateway listening on port "<<port<<std::endl;
         shardkv::network::install_shutdown_handlers();
-        shardkv::network::TcpWorkerPool workers(16,240,[&router](int client) {
+        shardkv::network::TcpWorkerPool workers(16,240,[&router,&client_tls](int client) {
             serve(client,router,client_tls ? client_tls->native_handle() : nullptr);
         });
         while(!shardkv::network::shutdown_requested) {
