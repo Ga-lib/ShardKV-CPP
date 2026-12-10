@@ -85,19 +85,20 @@ void RaftCommitIndexStore::persist(std::uint64_t commit_index) {
         throw std::invalid_argument("Raft commit index cannot move backwards");
     if (commit_index == value_) return;
 
-    std::array<std::uint8_t, kSize> bytes{};
-    std::copy(kMagic.begin(), kMagic.end(), bytes.begin());
-    put_u64(bytes.data() + 4, commit_index);
-    const auto checksum = crc32(bytes.data(), 12);
-    bytes[12] = static_cast<std::uint8_t>(checksum >> 24U);
-    bytes[13] = static_cast<std::uint8_t>(checksum >> 16U);
-    bytes[14] = static_cast<std::uint8_t>(checksum >> 8U);
-    bytes[15] = static_cast<std::uint8_t>(checksum);
+    std::array<std::uint8_t, kSize> plain_bytes{};
+    std::copy(kMagic.begin(), kMagic.end(), plain_bytes.begin());
+    put_u64(plain_bytes.data() + 4, commit_index);
+    const auto checksum = crc32(plain_bytes.data(), 12);
+    plain_bytes[12] = static_cast<std::uint8_t>(checksum >> 24U);
+    plain_bytes[13] = static_cast<std::uint8_t>(checksum >> 16U);
+    plain_bytes[14] = static_cast<std::uint8_t>(checksum >> 8U);
+    plain_bytes[15] = static_cast<std::uint8_t>(checksum);
 
-    const std::vector<std::uint8_t> plain(bytes.begin(),bytes.end());
-    const auto bytes = encryption_enabled_
-        ? detail::encrypt_storage_file_keyed(storage_keys_.at(active_key_id_),active_key_id_,
-            storage_generation_+1,kEncryptedMagicV2,"ShardKV Raft commit index file encryption v1",plain)
+    const std::vector<std::uint8_t> plain(plain_bytes.begin(), plain_bytes.end());
+    const auto stored = encryption_enabled_
+        ? detail::encrypt_storage_file_keyed(storage_keys_.at(active_key_id_), active_key_id_,
+            storage_generation_ + 1, kEncryptedMagicV2,
+            "ShardKV Raft commit index file encryption v1", plain)
         : plain;
     const auto temp = path_.string() + ".tmp." + std::to_string(::getpid());
     detail::UniqueFd fd(::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600));
