@@ -3576,6 +3576,13 @@ int main() {
                 recovered.put("after-flush","fresh-generation");
             }
 
+            {
+                shardkv::Engine recovered(encrypted_dir);
+                require(recovered.get("after-flush")=="fresh-generation"&&
+                        recovered.get("encrypted-secret")=="must-not-appear-in-plaintext",
+                        "encrypted WAL records must recover across an atomic flush generation reset");
+            }
+
             const auto tampered_dir=root/"encrypted-wal-tampered";
             std::filesystem::copy(encrypted_dir,tampered_dir,
                                   std::filesystem::copy_options::recursive);
