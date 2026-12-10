@@ -2639,6 +2639,19 @@ int main() {
             rewrite_test_manifest_entry(tampered,"raft.log",key_a_priv);
             bool ciphertext_tamper=false;try{shardkv::backup::verify(tampered,key_a_pub,encryption_a);}catch(const std::runtime_error&){ciphertext_tamper=true;}
             require(ciphertext_tamper,"modified GCM ciphertext/tag must fail authenticated decryption even with a re-signed inventory");std::filesystem::remove_all(tampered);
+            bool tampered_restore=false;
+            try { shardkv::backup::restore(tampered,root/"tampered-restore",key_a_pub,encryption_a); } catch(const std::runtime_error&) { tampered_restore=true; }
+            require(tampered_restore&&!std::filesystem::exists(root/"tampered-restore"),"restore must not publish data after authenticated-decryption failure");
+            std::filesystem::remove_all(tampered);
+            const auto symlink_manifest=root/"backup-symlink-manifest";
+            std::filesystem::copy(backup,symlink_manifest,std::filesystem::copy_options::recursive);
+            std::filesystem::remove(symlink_manifest/"MANIFEST.sha256");
+            std::filesystem::create_symlink(backup/"MANIFEST.sha256",symlink_manifest/"MANIFEST.sha256");
+            bool symlink_manifest_rejected=false;
+            try { shardkv::backup::verify(symlink_manifest,key_a_pub,encryption_a); } catch(const std::runtime_error&) { symlink_manifest_rejected=true; }
+            require(symlink_manifest_rejected,"backup verifier must reject symlinked signed metadata");
+            std::filesystem::remove_all(symlink_manifest);
+
             const auto insecure_key=root/"backup-insecure-encryption.key";std::filesystem::copy_file(encryption_a,insecure_key);::chmod(insecure_key.c_str(),S_IRUSR|S_IWUSR|S_IRGRP);
             bool insecure_key_rejected=false;try{shardkv::backup::verify(backup,key_a_pub,insecure_key);}catch(const std::runtime_error&){insecure_key_rejected=true;}
             require(insecure_key_rejected,"backup utility must reject group-readable encryption keys");
