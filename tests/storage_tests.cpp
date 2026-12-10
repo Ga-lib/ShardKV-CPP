@@ -2667,8 +2667,15 @@ int main() {
             std::filesystem::copy_file(encryption_a,keyring/(backup_test_key_id(encryption_a)+".key"));
             std::filesystem::copy_file(encryption_b,keyring/(backup_test_key_id(encryption_b)+".key"));
             shardkv::backup::verify_with_keyring(rotated,key_b_pub,keyring);
+            shardkv::backup::verify_with_keyring(backup,key_a_pub,keyring);
             const auto keyring_restore=root/"backup-keyring-restore";shardkv::backup::restore_with_keyring(rotated,keyring_restore,key_b_pub,keyring);
             { shardkv::Engine e(keyring_restore/"engine");require(e.get("backup-key")==std::optional<std::string>("durable-value"),"keyring must auto-select the signed encryption key"); }
+            const auto old_keyring_restore=root/"backup-old-keyring-restore";shardkv::backup::restore_with_keyring(backup,old_keyring_restore,key_a_pub,keyring);
+            { shardkv::Engine e(old_keyring_restore/"engine");require(e.get("backup-key")==std::optional<std::string>("durable-value"),"keyring must retain automatic access to backups encrypted before rotation"); }
+            const auto symlink_keyring=root/"backup-keyring-symlink";std::filesystem::create_directory(symlink_keyring);::chmod(symlink_keyring.c_str(),S_IRUSR|S_IWUSR|S_IXUSR);
+            std::filesystem::create_symlink(encryption_a,symlink_keyring/(backup_test_key_id(encryption_a)+".key"));
+            bool keyring_symlink_rejected=false;try{shardkv::backup::verify_with_keyring(backup,key_a_pub,symlink_keyring);}catch(const std::exception&){keyring_symlink_rejected=true;}
+            require(keyring_symlink_rejected,"keyring lookup must reject symlinked key files");
             const auto legacy_v3=root/"backup-legacy-v3";std::filesystem::copy(backup,legacy_v3,std::filesystem::copy_options::recursive);
             {std::ifstream in(legacy_v3/"MANIFEST.sha256",std::ios::binary);std::string data((std::istreambuf_iterator<char>(in)),{});auto nl=data.find('\n');data.replace(0,nl,"SHARDKV-BACKUP-3");std::ofstream out(legacy_v3/"MANIFEST.sha256",std::ios::binary|std::ios::trunc);out<<data;}
             resign_test_manifest(legacy_v3,key_a_priv);shardkv::backup::verify(legacy_v3,key_a_pub,encryption_a);
