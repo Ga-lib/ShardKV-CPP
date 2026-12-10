@@ -3658,23 +3658,64 @@ int main() {
                 throw std::runtime_error("cannot disable encryption for legacy snapshot fixture");
             {
                 shardkv::Engine legacy(legacy_snapshot_dir);
-                legacy.put("legacy-snapshot-value","migrate-without-data-loss");
+                legacy.put("legacy-snapshot-value","must-remain-unmigrated");
                 legacy.flush();
             }
             if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
                 throw std::runtime_error("cannot re-enable encrypted snapshot mode");
-            {
-                shardkv::Engine migrated(legacy_snapshot_dir);
-                require(migrated.get("legacy-snapshot-value")=="migrate-without-data-loss",
-                        "legacy plaintext snapshot must migrate without losing its values");
-            }
+            bool plaintext_snapshot_rejected=false;
+            try { shardkv::Engine invalid(legacy_snapshot_dir); }
+            catch(const std::runtime_error&) { plaintext_snapshot_rejected=true; }
+            require(plaintext_snapshot_rejected,
+                    "encrypted mode must reject legacy plaintext snapshots instead of silently migrating them");
             {
                 std::ifstream snapshot(legacy_snapshot_dir/"snapshot.sst",std::ios::binary);
-                std::array<unsigned char,8> prefix{};
+                std::array<unsigned char,4> prefix{};
                 snapshot.read(reinterpret_cast<char*>(prefix.data()),static_cast<std::streamsize>(prefix.size()));
-                const std::array<unsigned char,8> expected{'S','K','V','S','N','P','2',0};
+                const std::array<unsigned char,4> expected{'S','K','S','1'};
                 require(snapshot.gcount()==static_cast<std::streamsize>(prefix.size())&&prefix==expected,
-                        "legacy snapshot must be atomically rewritten in encrypted format");
+                        "rejected plaintext snapshot must remain unchanged for explicit offline migration");
+            }
+
+            const auto unreadable_snapshot_dir=root/"unreadable-snapshot";
+            std::filesystem::create_directories(unreadable_snapshot_dir/"snapshot.sst");
+            bool unreadable_snapshot_rejected=false;
+            try { shardkv::Engine invalid(unreadable_snapshot_dir); }
+            catch(const std::exception&) { unreadable_snapshot_rejected=true; }
+            require(unreadable_snapshot_rejected,
+                    "snapshot open/read failures other than ENOENT must fail recovery");
+
+            const auto oversized_snapshot_dir=root/"oversized-snapshot";
+            std::filesystem::create_directories(oversized_snapshot_dir);
+            const auto oversized_snapshot_path=oversized_snapshot_dir/"snapshot.sst";
+            {
+                const int fd=::open(oversized_snapshot_path.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);
+                require(fd>=0,"create oversized sparse snapshot fixture");
+                require(::ftruncate(fd,static_cast<off_t>(512ULL*1024ULL*1024ULL+1ULL))==0,
+                        "size oversized sparse snapshot fixture");
+                ::close(fd);
+            }
+            bool oversized_snapshot_rejected=false;
+            try { shardkv::Engine invalid(oversized_snapshot_dir); }
+            catch(const std::length_error&) { oversized_snapshot_rejected=true; }
+            require(oversized_snapshot_rejected,
+                    "Engine recovery must reject snapshots above the configured size limit");
+
+            const auto close_failure_dir=root/"snapshot-close-failure";
+            {
+                shardkv::Engine engine(close_failure_dir);
+                engine.put("close-failure","old-snapshot");
+                if(::setenv("SHARDKV_TEST_ENGINE_ATOMIC_WRITE_CLOSE","1",1)<0)
+                    throw std::runtime_error("enable Engine snapshot close failure injection");
+                bool close_failure_reported=false;
+                try { engine.flush(); }
+                catch(const std::system_error&) { close_failure_reported=true; }
+                if(::unsetenv("SHARDKV_TEST_ENGINE_ATOMIC_WRITE_CLOSE")<0)
+                    throw std::runtime_error("disable Engine snapshot close failure injection");
+                require(close_failure_reported,
+                        "snapshot publication must report a temporary-file close failure");
+                require(!std::filesystem::exists(close_failure_dir/"snapshot.sst"),
+                        "snapshot close failure must prevent publishing the temporary snapshot");
             }
 
             const auto header_tampered_dir=root/"encrypted-wal-header-tampered";
