@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -20,6 +21,7 @@ struct RaftSnapshot {
 class RaftSnapshotStore {
 public:
     explicit RaftSnapshotStore(std::filesystem::path path);
+    ~RaftSnapshotStore();
     RaftSnapshotStore(const RaftSnapshotStore&) = delete;
     RaftSnapshotStore& operator=(const RaftSnapshotStore&) = delete;
 
@@ -32,6 +34,8 @@ private:
     std::filesystem::path path_;
     mutable std::mutex mutex_;
     std::optional<RaftSnapshot> snapshot_;
+    std::array<unsigned char, 32> encryption_key_{};
+    bool encryption_enabled_{false};
 };
 
 } // namespace shardkv::replication
