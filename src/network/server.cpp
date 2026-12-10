@@ -1,6 +1,8 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/replication/leader_node.hpp"
 #include "shardkv/network/server_runtime.hpp"
+#include "shardkv/network/client_tls.hpp"
+#include <openssl/ssl.h>
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -19,13 +21,22 @@
 
 namespace {
 void serve_client(int client, shardkv::Engine* engine,
-                  shardkv::replication::LeaderNode* leader) {
+                  shardkv::replication::LeaderNode* leader, SSL_CTX* tls_context) {
+    std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
+    shardkv::network::ClientRole role = shardkv::network::ClientRole::Admin;
+    if (tls_context) {
+        tls.reset(SSL_new(tls_context));
+        if (!tls || SSL_set_fd(tls.get(), client) != 1 || SSL_accept(tls.get()) != 1) return;
+        try { role = shardkv::network::verify_client_identity(tls.get()).role; }
+        catch (...) { return; }
+    }
     timeval timeout{60,0};
     (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     std::string pending;
     char buffer[4096];
     while (true) {
-        const auto count = ::recv(client, buffer, sizeof(buffer), 0);
+        const auto count = tls ? SSL_read(tls.get(), buffer, static_cast<int>(sizeof(buffer)))
+                               : static_cast<int>(::recv(client, buffer, sizeof(buffer), 0));
         if (count <= 0) break;
         pending.append(buffer, static_cast<std::size_t>(count));
         if (pending.size() > 1024 * 1024) {
@@ -41,7 +52,11 @@ void serve_client(int client, shardkv::Engine* engine,
             std::string response;
             try {
                 const auto command = shardkv::parse_command(line);
-                response = leader
+                const auto verb_end = line.find_first_of(" \\t");
+                const auto verb = line.substr(0, verb_end);
+                if (tls && !shardkv::network::authorize_client_command(role, verb))
+                    response = "ERROR permission denied";
+                else response = leader
                     ? shardkv::execute_command(*leader, command)
                     : shardkv::execute_command(*engine, command);
             } catch (const std::exception& ex) {
@@ -50,7 +65,10 @@ void serve_client(int client, shardkv::Engine* engine,
             response.push_back('\n');
             std::size_t sent = 0;
             while (sent < response.size()) {
-                const auto n = ::send(client, response.data() + sent, response.size() - sent, MSG_NOSIGNAL);
+                const auto n = tls ? SSL_write(tls.get(), response.data() + sent,
+                                                static_cast<int>(response.size() - sent))
+                                    : static_cast<int>(::send(client, response.data() + sent,
+                                                response.size() - sent, MSG_NOSIGNAL));
                 if (n <= 0) {  return; }
                 sent += static_cast<std::size_t>(n);
             }
@@ -81,6 +99,9 @@ int main(int argc, char** argv) {
     }
 
     try {
+        std::unique_ptr<shardkv::network::ClientTlsContext> client_tls;
+        if (const auto config = shardkv::network::ClientTlsConfig::from_environment())
+            client_tls = std::make_unique<shardkv::network::ClientTlsContext>(*config);
         std::unique_ptr<shardkv::Engine> engine;
         std::unique_ptr<shardkv::replication::LeaderNode> leader;
         if (argc == 5) {
@@ -109,7 +130,7 @@ int main(int argc, char** argv) {
         std::cout << std::endl;
         shardkv::network::install_shutdown_handlers();
         shardkv::network::TcpWorkerPool workers(16,240,[&](int client) {
-            serve_client(client,engine.get(),leader.get());
+            serve_client(client,engine.get(),leader.get(), client_tls ? client_tls->native_handle() : nullptr);
         });
         while(!shardkv::network::shutdown_requested) {
             pollfd ready{listener,POLLIN,0};
