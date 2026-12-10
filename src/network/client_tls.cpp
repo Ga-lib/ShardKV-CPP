@@ -8,6 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -25,7 +26,7 @@ void readable_file(const std::filesystem::path& p,const char* label) {
     if(p.empty()||::stat(p.c_str(),&st)!=0||!S_ISREG(st.st_mode)||::access(p.c_str(),R_OK)!=0)
         throw std::invalid_argument(std::string("client TLS ")+label+" must be a readable regular file");
 }
-void private_key_file(const std::filesystem::path& p) {
+void check_private_key_file(const std::filesystem::path& p) {
     struct stat st{};
     if(::stat(p.c_str(),&st)!=0||!S_ISREG(st.st_mode)||st.st_uid!=::geteuid()||
        (st.st_mode&0077)!=0||st.st_nlink!=1||::access(p.c_str(),R_OK)!=0)
@@ -56,7 +57,7 @@ std::optional<ClientTlsConfig> ClientTlsConfig::from_environment() {
 void ClientTlsConfig::validate() const {
     readable_file(ca_file,"CA file");
     readable_file(certificate_file,"server certificate");
-    private_key_file(private_key_file);
+    check_private_key_file(private_key_file);
     std::unique_ptr<BIO,decltype(&BIO_free)> bio(BIO_new_file(private_key_file.c_str(),"r"),BIO_free);
     if(!bio) throw std::runtime_error(ssl_error("cannot open client TLS private key"));
     std::unique_ptr<EVP_PKEY,decltype(&EVP_PKEY_free)> key(
