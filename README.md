@@ -38,6 +38,10 @@ nc 127.0.0.1 7000
 
 Commands: `PING`, `SET key value`, `GET key`, `DELETE key`, `FLUSH`, `INFO`. INFO reports the replication sequence and pending count when a follower is configured.
 
+## Client API security boundary
+
+The current client protocol is **not** protected by TLS, client authentication, or command-level authorization. The ordinary server and gateway therefore bind to IPv4 loopback only. This is a containment measure, not a substitute for client mTLS or application authorization. Do not expose either listener through a public interface, container port mapping, or untrusted reverse proxy. Remote access requires a separately secured TLS/authentication proxy with restrictive authorization until native client security is implemented. The replica transport is a separate internal protocol and must also remain on a trusted, isolated network; it is not covered by client API protections.
+
 ## Start a replica node
 
 ```bash
