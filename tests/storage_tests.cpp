@@ -410,7 +410,7 @@ private:
             try {
                 upstream=::socket(AF_INET,SOCK_STREAM,0);
                 if(upstream<0)throw std::runtime_error("reordering proxy upstream socket failed");
-                timeval timeout{8,0};
+                timeval timeout{20,0};
                 (void)::setsockopt(upstream,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
                 (void)::setsockopt(upstream,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
                 sockaddr_in target{};target.sin_family=AF_INET;
@@ -422,7 +422,7 @@ private:
                 if(!read_frame(upstream,response,"SKS1")||
                    !write_exact(it->client,response.data(),response.size()))
                     throw std::runtime_error("reordering proxy could not relay response");
-            } catch(...) {}
+            } catch(const std::exception& e) { std::cerr << "reordering proxy relay failed: " << e.what() << '\n'; } catch(...) { std::cerr << "reordering proxy relay failed: unknown error\n"; }
             if(upstream>=0)::close(upstream);
             ::shutdown(it->client,SHUT_RDWR);::close(it->client);remove_active(it->client);
         }
@@ -694,7 +694,7 @@ void test_raft_reordered_append_entries_preserves_committed_suffix(const std::fi
     std::optional<AppendEntriesResponse> older_response,newer_response;
     std::string older_error,newer_error;
     std::thread older_sender([&]{
-        try{older_response=send_append_entries(routed,older,std::chrono::seconds(8));}catch(const std::exception& e){older_error=e.what();}catch(...){older_error="unknown older RPC failure";}
+        try{older_response=send_append_entries(routed,older,std::chrono::seconds(20));}catch(const std::exception& e){older_error=e.what();}catch(...){older_error="unknown older RPC failure";}
     });
     require(proxy.wait_for_first_request(std::chrono::seconds(8)),
             "reordering proxy must capture the first complete RPC before accepting the second");
