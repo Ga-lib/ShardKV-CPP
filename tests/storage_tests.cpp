@@ -3551,6 +3551,33 @@ int main() {
                     "encrypted WAL must not expose stored values as plaintext");
             durable_size=original.size();
             {
+                const auto read_u32_at=[&](std::size_t offset) {
+                    return (static_cast<std::uint32_t>(original[offset])<<24U)|
+                           (static_cast<std::uint32_t>(original[offset+1])<<16U)|
+                           (static_cast<std::uint32_t>(original[offset+2])<<8U)|
+                           static_cast<std::uint32_t>(original[offset+3]);
+                };
+                const auto first_size=static_cast<std::size_t>(44U+read_u32_at(40));
+                require(40+first_size<original.size(),
+                        "encrypted WAL fixture must contain two complete frames");
+                const auto reordered_dir=root/"encrypted-wal-reordered";
+                std::filesystem::create_directories(reordered_dir);
+                std::vector<unsigned char> reordered(original.begin(),original.begin()+40);
+                reordered.insert(reordered.end(),original.begin()+static_cast<std::ptrdiff_t>(40+first_size),original.end());
+                reordered.insert(reordered.end(),original.begin()+40,
+                                 original.begin()+static_cast<std::ptrdiff_t>(40+first_size));
+                std::ofstream out(reordered_dir/"wal.log",std::ios::binary|std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(reordered.data()),
+                          static_cast<std::streamsize>(reordered.size()));
+                out.close();
+                require(static_cast<bool>(out),"fault injection must publish reordered encrypted frames");
+                bool reorder_rejected=false;
+                try { shardkv::Engine invalid(reordered_dir); }
+                catch(const std::runtime_error&) { reorder_rejected=true; }
+                require(reorder_rejected,
+                        "authenticated WAL sequence numbers must reject reordered frames");
+            }
+            {
                 // Simulate process death during a frame append: the length and
                 // part of its nonce reached disk, but ciphertext/tag did not.
                 std::ofstream tail(wal_path,std::ios::binary|std::ios::app);
