@@ -100,7 +100,7 @@ export SHARDKV_WAL_KEYRING_FILE=/etc/shardkv/replica-keyring
 
 An optional `SHARDKV_WAL_ACTIVE_KEY_ID` overrides the `active=` line and must name an entry in the keyring. The active key encrypts new records; recovery selects historical keys by the authenticated ID in each `SKR3` record. For old `SKR2` records, recovery attempts the configured keys until GCM authentication succeeds. Keep every historical key until all records encrypted with it have been migrated or retired. Removing a still-needed key causes recovery to fail closed. The keyring supports up to 32 keys and key IDs containing 1–64 ASCII letters, digits, dots, underscores, or hyphens.
 
-When using the legacy single-key file, ReplicaLog assigns the stable ID `legacy` (or the value explicitly set in `SHARDKV_WAL_ACTIVE_KEY_ID`). This preserves compatibility with prior `SKR2` files while new appends move to `SKR3`. The keyring is specific to ReplicaLog; other storage components that use `SHARDKV_WAL_KEY_FILE` continue to read that single-key setting independently. Back up the keyring securely and test restoration before retiring any key.
+When using the legacy single-key file, ReplicaLog assigns the stable ID `legacy`. This preserves compatibility with prior `SKR2` files while new appends move to `SKR3`. The keyring is specific to ReplicaLog; other storage components that use `SHARDKV_WAL_KEY_FILE` continue to read that single-key setting independently. Back up the keyring securely and test restoration before retiring any key.
 
 ## Durable leader outbox
 

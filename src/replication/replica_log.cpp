@@ -81,9 +81,7 @@ bool load_replica_keyring(std::map<std::string,std::array<unsigned char,32>>& ke
  }
  std::array<unsigned char,32> legacy{};
  if(!detail::load_storage_key(legacy))return false;
- const char* override_id=std::getenv("SHARDKV_WAL_ACTIVE_KEY_ID");
- active=(override_id&&*override_id)?override_id:"legacy";
- if(!valid_key_id(active))throw std::runtime_error("invalid SHARDKV_WAL_ACTIVE_KEY_ID");
+ active="legacy";
  keys.emplace(active,legacy);OPENSSL_cleanse(legacy.data(),legacy.size());return true;
 }
 std::string record_context(std::string_view key_id){return "ShardKV ReplicaLog record v3 key="+std::string(key_id);}
