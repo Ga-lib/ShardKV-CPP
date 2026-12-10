@@ -1,4 +1,11 @@
 #include "shardkv/replication/raft_tls.hpp"
+#include "shardkv/replication/raft_rpc.hpp"
+#include "shardkv/replication/raft_metadata.hpp"
+#include "shardkv/replication/raft_log.hpp"
+#include "shardkv/replication/raft_commit_index.hpp"
+#include "shardkv/replication/raft_state_machine.hpp"
+#include "shardkv/replication/append_entries.hpp"
+#include "shardkv/storage/engine.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -9,6 +16,7 @@
 #include <thread>
 #include <exception>
 #include <sys/socket.h>
+#include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -110,6 +118,86 @@ int main() {
             " -CAkey " + ca_key.string() + " -CAcreateserial -out " + wrong_cert.string() +
             " -days 2 -sha256 -extfile " + wrong_extensions.string() + " >/dev/null 2>&1");
         run("chmod 600 " + wrong_key.string());
+        {
+            using namespace shardkv::replication;
+            RaftTlsConfig peer_config{"n2",ca_cert,wrong_cert,wrong_key};
+            RaftTlsContext peer_client(peer_config,RaftTlsRole::Client);
+            RaftRpcTlsServerConfig server_tls{server.native_handle(),ca_cert};
+            RaftRpcTlsClientConfig client_tls{peer_client.native_handle(),ca_cert,"n1"};
+
+            const auto rpc_root=root/"rpc-mtls";
+            std::filesystem::create_directories(rpc_root);
+            shardkv::Engine engine(rpc_root/"engine");
+            RaftMetadataStore metadata(rpc_root/"metadata.bin");
+            RaftLog log(rpc_root/"raft.log");
+            RaftCommitIndexStore commit(rpc_root/"commit.bin");
+            RaftCommitIndexStore applied(rpc_root/"applied.bin");
+            RaftSnapshotStore snapshots(rpc_root/"snapshot.bin");
+            RaftSnapshotTransferStore transfers(rpc_root/"snapshot.bin");
+            RaftStateMachine machine(engine,applied,snapshots);
+            AppendEntriesHandler append(metadata,log,commit,machine);
+            RaftNode follower("n1",{"n2"},metadata,log,append);
+            RaftRpcServer rpc_server(0,follower,snapshots,&transfers,2,16,&server_tls);
+            rpc_server.start();
+            const RaftEndpoint endpoint{"127.0.0.1",rpc_server.port()};
+
+            const auto vote=send_request_vote(endpoint,{1,"n2",0,0},&client_tls);
+            require(vote.vote_granted&&vote.term==1,
+                    "RequestVote should complete over authenticated mTLS");
+            AppendEntriesRequest append_request;
+            append_request.term=2;append_request.leader_id="n2";
+            append_request.entries.push_back({2,"SET beta two"});
+            const auto appended=send_append_entries(endpoint,append_request,
+                std::chrono::milliseconds(1000),&client_tls);
+            require(appended.success&&appended.term==2,
+                    "AppendEntries should complete over authenticated mTLS");
+
+            const auto encode_state=[](const std::string& key,const std::string& value) {
+                std::vector<std::uint8_t> bytes;
+                const auto put32=[&](std::uint32_t n) {
+                    for(int shift=24;shift>=0;shift-=8)
+                        bytes.push_back(static_cast<std::uint8_t>((n>>shift)&0xffU));
+                };
+                put32(static_cast<std::uint32_t>(key.size()));
+                bytes.insert(bytes.end(),key.begin(),key.end());
+                put32(static_cast<std::uint32_t>(value.size()));
+                bytes.insert(bytes.end(),value.begin(),value.end());
+                return bytes;
+            };
+            RaftSnapshot direct;
+            direct.last_included_index=1;direct.last_included_term=2;
+            direct.state=encode_state("alpha","one");
+            const auto installed=send_install_snapshot(endpoint,{3,"n2",direct},&client_tls);
+            require(installed.success&&installed.term==3&&installed.last_included_index==1,
+                    "InstallSnapshot should complete over authenticated mTLS");
+
+            const auto staged_state=encode_state("gamma","three");
+            std::uint32_t checksum=0xffffffffU;
+            for(const auto byte:staged_state) {
+                checksum^=byte;
+                for(int bit=0;bit<8;++bit)
+                    checksum=(checksum>>1U)^(0xedb88320U&(0U-(checksum&1U)));
+            }
+            checksum=~checksum;
+            SnapshotTransferStatus descriptor{"mtls-transfer",2,2,
+                static_cast<std::uint64_t>(staged_state.size()),0,checksum};
+            const auto begun=send_begin_snapshot(endpoint,4,"n2",descriptor,&client_tls);
+            require(begun.success&&begun.durable_offset==0,
+                    "BeginSnapshot should complete over authenticated mTLS");
+            const auto chunk=send_snapshot_chunk(endpoint,4,"n2","mtls-transfer",0,
+                staged_state,&client_tls);
+            require(chunk.success&&chunk.durable_offset==staged_state.size(),
+                    "SnapshotChunk should complete over authenticated mTLS");
+            const auto finished=send_finish_snapshot(endpoint,4,"n2","mtls-transfer",&client_tls);
+            require(finished.success&&finished.last_included_index==2,
+                    "FinishSnapshot should complete over authenticated mTLS");
+
+            expect_rejected([&] {
+                (void)send_request_vote(endpoint,{5,"spoof",0,0},&client_tls);
+            },"peer certificate SAN must match the node ID claimed by RequestVote");
+            rpc_server.stop();
+        }
+
         auto mismatched = config;
         mismatched.certificate_file = wrong_cert;
         expect_rejected([&] { mismatched.validate(); },
