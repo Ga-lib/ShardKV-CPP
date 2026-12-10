@@ -4471,7 +4471,7 @@ int main() {
             std::filesystem::create_directories(rotating_log.parent_path());
             if(::unsetenv("SHARDKV_WAL_ACTIVE_KEY_ID")<0)throw std::runtime_error("clear ReplicaLog active key override");
             if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0)throw std::runtime_error("clear inherited ReplicaLog keyring");
-            {std::ofstream out(rotating_log,std::ios::binary|std::ios::trunc);out.write(reinterpret_cast<const char*>(legacy_frame.data()),static_cast<std::streamsize>(legacy_frame.size()));require(static_cast<bool>(out),"write legacy SKR2 fixture");}
+            {std::ofstream out(rotating_log,std::ios::binary|std::ios::trunc);out.write(reinterpret_cast<const char*>(legacy_frame.data()),static_cast<std::streamsize>(legacy_frame.size()));out.close();require(static_cast<bool>(out)&&::chmod(rotating_log.c_str(),S_IRUSR|S_IWUSR)==0,"write private legacy SKR2 fixture");}
             if(::setenv("SHARDKV_WAL_KEY_FILE",old_key_path.c_str(),1)<0)throw std::runtime_error("set legacy ReplicaLog key");
             {
                 shardkv::Engine engine(root/"replica-key-rotation"/"engine");
