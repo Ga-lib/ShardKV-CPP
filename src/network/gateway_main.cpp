@@ -129,7 +129,8 @@ int main(int argc,char** argv) {
         const int listener=::socket(AF_INET,SOCK_STREAM,0);
         if(listener<0)throw std::runtime_error("gateway socket creation failed");
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
-        sockaddr_in address{};address.sin_family=AF_INET;address.sin_addr.s_addr=htonl(INADDR_ANY);
+        sockaddr_in address{};address.sin_family=AF_INET;// Gateway client traffic is plaintext and unauthenticated; keep it local.
+        address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
         address.sin_port=htons(static_cast<std::uint16_t>(port));
         if(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0||
            ::listen(listener,128)<0){::close(listener);throw std::runtime_error("gateway bind/listen failed");}
