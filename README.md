@@ -53,6 +53,24 @@ Each replica node stores its engine data and replication log under the supplied 
 ./build/shardkv-replicate 127.0.0.1 7101 2 DELETE customer:42 -
 ```
 
+## Encrypted engine WAL
+
+The local Engine WAL can be encrypted with AES-256-GCM. Set `SHARDKV_WAL_KEY_FILE` to a separate key file before starting each process that opens the engine:
+
+```bash
+umask 077
+# Create exactly 32 random bytes using a cryptographically secure generator.
+openssl rand 32 > ./wal-encryption.key
+chmod 600 ./wal-encryption.key
+export SHARDKV_WAL_KEY_FILE="$PWD/wal-encryption.key"
+```
+
+The key must be a regular 32-byte file owned by the process user, with no group/other permissions and exactly one hard link. ShardKV opens it without following symlinks. Keep it outside the data directory and back it up separately. Losing the key makes the encrypted WAL unreadable.
+
+Encrypted WAL files use a versioned header authenticated with AES-256-GCM and independently authenticated frames. Each frame uses a fresh 128-bit nonce from the operating system CSPRNG; the frame length and format marker are authenticated as additional data. Every append is fsynced before the Engine publishes the update in memory. Recovery truncates only an incomplete final frame and fsyncs that repair. A complete frame with a bad tag, invalid length, or invalid record is rejected without truncating the log. An encrypted WAL never falls back to plaintext when its key is missing or incorrect.
+
+When encryption is not configured, the legacy plaintext WAL reader remains available. Enabling encryption against a non-empty legacy plaintext WAL fails closed and requires an explicit offline migration; no implicit in-place conversion is attempted. This feature encrypts the Engine WAL only. It does not yet encrypt snapshots, Raft logs, metadata, or other live storage files.
+
 ## Durable leader outbox
 
 The `LeaderOutbox` assigns contiguous sequence numbers and appends records to a local log before attempting delivery. Call `replicate_pending(endpoint)` to deliver unacknowledged records in order. If a follower applied a record but its response was lost, retrying the same sequence is safe: the follower returns `DUPLICATE`. Reusing a sequence with different contents is rejected as a conflict. A `GAP` response pauses delivery without advancing the acknowledgement checkpoint. Outbox records and acknowledgement checkpoints are fsynced before progress is reported. Call `LeaderOutbox::compact()` to discard the acknowledged prefix. Compaction writes a versioned log with a sequence base to a temporary file, fsyncs it, atomically replaces the log, and fsyncs the containing directory. Recovery supports both the original un-compacted log and the compacted format. A compacted log is rejected if its acknowledgement checkpoint is missing, stale, or ahead of the retained records.
