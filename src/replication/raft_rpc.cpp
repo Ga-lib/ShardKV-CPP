@@ -172,15 +172,15 @@ void serve_one(int fd,RaftNode&node,RaftSnapshotStore&snapshots,RaftSnapshotTran
  auto frame=envelope("SKS1",response);(void)write_all(*stream,frame.data(),frame.size());
 }
 }
-RequestVoteResponse send_request_vote(const RaftEndpoint&e,const RequestVoteRequest&q){
- auto b=call(e,encode_vote(q),0.25,100);Reader r{b};if(r.byte()!=0x81)throw std::runtime_error("unexpected Raft vote response");RequestVoteResponse x; x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid vote response boolean");x.vote_granted=v!=0;r.finish();return x;
+RequestVoteResponse send_request_vote(const RaftEndpoint&e,const RequestVoteRequest&q,const RaftRpcTlsClientConfig* tls){
+ auto b=call(e,encode_vote(q),0.25,100,tls);Reader r{b};if(r.byte()!=0x81)throw std::runtime_error("unexpected Raft vote response");RequestVoteResponse x; x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid vote response boolean");x.vote_granted=v!=0;r.finish();return x;
 }
 AppendEntriesResponse send_append_entries(const RaftEndpoint&e,const AppendEntriesRequest&q,std::chrono::milliseconds timeout,const RaftRpcTlsClientConfig* tls){
  if(timeout<=std::chrono::milliseconds::zero())throw std::invalid_argument("Raft AppendEntries timeout must be positive");
  auto b=call(e,encode_append(q),std::chrono::duration<double>(timeout).count(),100,tls);Reader r{b};if(r.byte()!=0x82)throw std::runtime_error("unexpected Raft append response");AppendEntriesResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid append response boolean");x.success=v!=0;x.match_index=r.u64();r.finish();return x;
 }
-InstallSnapshotResponse send_install_snapshot(const RaftEndpoint&e,const InstallSnapshotRequest&q){
- auto b=call(e,encode_install_snapshot(q),60.0);Reader r{b};if(r.byte()!=0x83)throw std::runtime_error("unexpected InstallSnapshot response");
+InstallSnapshotResponse send_install_snapshot(const RaftEndpoint&e,const InstallSnapshotRequest&q,const RaftRpcTlsClientConfig* tls){
+ auto b=call(e,encode_install_snapshot(q),60.0,750,tls);Reader r{b};if(r.byte()!=0x83)throw std::runtime_error("unexpected InstallSnapshot response");
  InstallSnapshotResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid InstallSnapshot response boolean");
  x.success=v!=0;x.last_included_index=r.u64();r.finish();return x;
 }
