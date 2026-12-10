@@ -88,10 +88,21 @@ std::optional<RaftTlsConfig> RaftTlsConfig::from_environment(const std::string& 
     const char* ca = std::getenv("SHARDKV_RAFT_TLS_CA");
     const char* cert = std::getenv("SHARDKV_RAFT_TLS_CERT");
     const char* key = std::getenv("SHARDKV_RAFT_TLS_KEY");
+    const char* required = std::getenv("SHARDKV_RAFT_REQUIRE_TLS");
+    const bool tls_required = required != nullptr && std::string(required) == "1";
+    if (required != nullptr && *required != '\\0' &&
+        std::string(required) != "0" && std::string(required) != "1") {
+        throw std::invalid_argument("SHARDKV_RAFT_REQUIRE_TLS must be 0 or 1");
+    }
     const bool has_ca = ca != nullptr;
     const bool has_cert = cert != nullptr;
     const bool has_key = key != nullptr;
-    if (!has_ca && !has_cert && !has_key) return std::nullopt;
+    if (!has_ca && !has_cert && !has_key) {
+        if (tls_required)
+            throw std::invalid_argument(
+                "Raft peer TLS is required; configure SHARDKV_RAFT_TLS_CA, SHARDKV_RAFT_TLS_CERT, and SHARDKV_RAFT_TLS_KEY");
+        return std::nullopt;
+    }
     if (!(has_ca && has_cert && has_key && *ca && *cert && *key))
         throw std::invalid_argument(
             "Raft TLS requires SHARDKV_RAFT_TLS_CA, SHARDKV_RAFT_TLS_CERT, and SHARDKV_RAFT_TLS_KEY together");

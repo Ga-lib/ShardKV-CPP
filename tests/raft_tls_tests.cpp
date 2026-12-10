@@ -62,6 +62,54 @@ int main() {
             " -days 2 -sha256 -extfile " + extensions.string() + " >/dev/null 2>&1");
         run("chmod 600 " + key.string());
 
+        // Verify opt-in fail-closed deployment mode and all-or-none TLS settings.
+        const auto previous_ca = std::getenv("SHARDKV_RAFT_TLS_CA")
+            ? std::optional<std::string>(std::getenv("SHARDKV_RAFT_TLS_CA")) : std::nullopt;
+        const auto previous_cert = std::getenv("SHARDKV_RAFT_TLS_CERT")
+            ? std::optional<std::string>(std::getenv("SHARDKV_RAFT_TLS_CERT")) : std::nullopt;
+        const auto previous_key = std::getenv("SHARDKV_RAFT_TLS_KEY")
+            ? std::optional<std::string>(std::getenv("SHARDKV_RAFT_TLS_KEY")) : std::nullopt;
+        const auto previous_required = std::getenv("SHARDKV_RAFT_REQUIRE_TLS")
+            ? std::optional<std::string>(std::getenv("SHARDKV_RAFT_REQUIRE_TLS")) : std::nullopt;
+        const auto restore_env = [&] {
+            const auto restore = [](const char* name, const std::optional<std::string>& value) {
+                if (value) (void)::setenv(name, value->c_str(), 1);
+                else (void)::unsetenv(name);
+            };
+            restore("SHARDKV_RAFT_TLS_CA", previous_ca);
+            restore("SHARDKV_RAFT_TLS_CERT", previous_cert);
+            restore("SHARDKV_RAFT_TLS_KEY", previous_key);
+            restore("SHARDKV_RAFT_REQUIRE_TLS", previous_required);
+        };
+        try {
+            (void)::unsetenv("SHARDKV_RAFT_TLS_CA");
+            (void)::unsetenv("SHARDKV_RAFT_TLS_CERT");
+            (void)::unsetenv("SHARDKV_RAFT_TLS_KEY");
+            (void)::unsetenv("SHARDKV_RAFT_REQUIRE_TLS");
+            require(!shardkv::replication::RaftTlsConfig::from_environment("n1"),
+                    "TLS should remain optional for local development by default");
+            (void)::setenv("SHARDKV_RAFT_REQUIRE_TLS", "1", 1);
+            expect_rejected([&] {
+                (void)shardkv::replication::RaftTlsConfig::from_environment("n1");
+            }, "required TLS mode must reject missing TLS credentials");
+            (void)::unsetenv("SHARDKV_RAFT_REQUIRE_TLS");
+            (void)::setenv("SHARDKV_RAFT_TLS_CA", ca_cert.c_str(), 1);
+            (void)::setenv("SHARDKV_RAFT_TLS_CERT", cert.c_str(), 1);
+            (void)::setenv("SHARDKV_RAFT_TLS_KEY", key.c_str(), 1);
+            const auto environment_config =
+                shardkv::replication::RaftTlsConfig::from_environment("n1");
+            require(environment_config.has_value(),
+                    "complete TLS environment must produce a TLS configuration");
+            (void)::unsetenv("SHARDKV_RAFT_TLS_CERT");
+            expect_rejected([&] {
+                (void)shardkv::replication::RaftTlsConfig::from_environment("n1");
+            }, "partial TLS environment must be rejected");
+        } catch (...) {
+            restore_env();
+            throw;
+        }
+        restore_env();
+
         shardkv::replication::RaftTlsConfig config{"n1", ca_cert, cert, key};
         config.validate();
         auto certificate = std::unique_ptr<X509, decltype(&X509_free)>(

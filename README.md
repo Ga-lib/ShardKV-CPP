@@ -77,12 +77,13 @@ Raft peer RPCs support mutual TLS (mTLS). Configure all three variables on **eve
 export SHARDKV_RAFT_TLS_CA=/secure/path/cluster-ca.pem
 export SHARDKV_RAFT_TLS_CERT=/secure/path/node-n1-chain.pem
 export SHARDKV_RAFT_TLS_KEY=/secure/path/node-n1-key.pem
+export SHARDKV_RAFT_REQUIRE_TLS=1
 chmod 600 "$SHARDKV_RAFT_TLS_KEY"
 ```
 
 Use a distinct certificate and private key for each node. Each certificate must chain to the configured CA and contain exactly the node identity URI SAN `spiffe://shardkv/raft/node/<node-id>`; the node ID in the SAN must match the process ID. Certificates must be valid for both client and server authentication. Private keys must be owned by the process user and inaccessible to group/others. Set the corresponding node-specific certificate/key paths on each process, while using the same trusted CA.
 
-If all three variables are unset, the node currently falls back to plaintext Raft transport for development compatibility. A partial or empty configuration fails startup; it does not silently downgrade. **Do not use plaintext mode on an untrusted network.** mTLS protects Raft peer RPCs only. It does not encrypt or authenticate the client TCP listener, provide application-user authorization, encrypt data at rest, or secure the host. Keep client ports behind a trusted network boundary and protect data directories and private keys.
+If all three TLS variables are unset, the node falls back to plaintext Raft transport for development compatibility unless `SHARDKV_RAFT_REQUIRE_TLS=1` is set. That flag makes startup fail closed when peer TLS credentials are missing. Set it on every production node. A partial or empty TLS configuration always fails startup; it does not silently downgrade. **Do not use plaintext mode on an untrusted network.** mTLS protects Raft peer RPCs only. It does not encrypt or authenticate the client TCP listener, provide application-user authorization, encrypt data at rest, or secure the host. Keep client ports behind a trusted network boundary and protect data directories and private keys.
 
 ## Raft cluster (experimental)
 
