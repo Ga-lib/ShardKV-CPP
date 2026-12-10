@@ -163,7 +163,8 @@ def main():
                        str(node["client"]), str(node["raft"]), *peers]
             log_file = open(node["log"], "w", encoding="utf-8")
             node["process"] = subprocess.Popen(
-                command, stdout=log_file, stderr=subprocess.STDOUT,\n                env=tls_environments[node["id"]])
+                command, stdout=log_file, stderr=subprocess.STDOUT,
+                env=tls_environments[node["id"]])
             node["log_file"] = log_file
 
         samples_us = []
