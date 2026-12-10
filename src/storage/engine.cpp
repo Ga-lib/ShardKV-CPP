@@ -51,10 +51,12 @@ std::array<unsigned char,32> derive_wal_header_mac_key(
     return derived;
 }
 std::array<unsigned char,16> wal_frame_header_mac(
-    const std::array<unsigned char,32>& key,const std::uint8_t* frame) {
-    std::array<unsigned char,36> material{};
+    const std::array<unsigned char,32>& key,const std::array<unsigned char,16>& generation,
+    const std::uint8_t* frame) {
+    std::array<unsigned char,52> material{};
     std::copy(kWalMagic.begin(),kWalMagic.end(),material.begin());
-    std::copy(frame,frame+28,material.begin()+8);
+    std::copy(generation.begin(),generation.end(),material.begin()+8);
+    std::copy(frame,frame+28,material.begin()+24);
     auto mac_key=derive_wal_header_mac_key(key);
     std::array<unsigned char,EVP_MAX_MD_SIZE> digest{};
     unsigned int size=0;
@@ -67,8 +69,10 @@ std::array<unsigned char,16> wal_frame_header_mac(
     OPENSSL_cleanse(digest.data(),digest.size());
     return tag;
 }
-void verify_wal_frame_header(const std::array<unsigned char,32>& key,const std::uint8_t* frame) {
-    const auto expected=wal_frame_header_mac(key,frame);
+void verify_wal_frame_header(const std::array<unsigned char,32>& key,
+                             const std::array<unsigned char,16>& generation,
+                             const std::uint8_t* frame) {
+    const auto expected=wal_frame_header_mac(key,generation,frame);
     if(CRYPTO_memcmp(expected.data(),frame+28,expected.size())!=0)
         throw std::runtime_error("encrypted WAL frame header authentication failed");
 }
@@ -114,8 +118,8 @@ std::array<unsigned char,kWalHeaderSize> make_encrypted_wal_header(
         throw std::runtime_error("WAL header authentication failed");
     return header;
 }
-void verify_encrypted_wal_header(const std::array<unsigned char,32>& key,
-                                 const std::uint8_t* header) {
+std::array<unsigned char,16> verify_encrypted_wal_header(
+    const std::array<unsigned char,32>& key,const std::uint8_t* header) {
     if(!std::equal(kWalMagic.begin(),kWalMagic.end(),header))
         throw std::runtime_error("invalid encrypted WAL magic");
     EVP_CIPHER_CTX* raw=EVP_CIPHER_CTX_new();
@@ -129,9 +133,12 @@ void verify_encrypted_wal_header(const std::array<unsigned char,32>& key,
        EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_TAG,16,const_cast<unsigned char*>(header+8+kWalNonceSize))!=1||
        EVP_DecryptFinal_ex(raw,&dummy,&produced)!=1)
         throw std::runtime_error("encrypted WAL header authentication failed; key incorrect or header corrupted");
+    std::array<unsigned char,16> generation{};
+    std::copy(header+8,header+24,generation.begin());
+    return generation;
 }
-void initialize_encrypted_wal(const std::filesystem::path& path,
-                              const std::array<unsigned char,32>& key) {
+std::array<unsigned char,16> initialize_encrypted_wal(
+    const std::filesystem::path& path,const std::array<unsigned char,32>& key) {
     const auto header=make_encrypted_wal_header(key);
     const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
     if(fd<0) throw std::system_error(errno,std::generic_category(),"create encrypted WAL");
@@ -145,9 +152,13 @@ void initialize_encrypted_wal(const std::filesystem::path& path,
         throw std::system_error(error,std::generic_category(),"initialize encrypted WAL");
     }
     sync_directory(path.parent_path());
+    std::array<unsigned char,16> generation{};
+    std::copy(header.begin()+8,header.begin()+24,generation.begin());
+    return generation;
 }
 std::vector<std::uint8_t> encrypt_wal_record(
-    const std::array<unsigned char,32>& key,std::uint64_t sequence,
+    const std::array<unsigned char,32>& key,const std::array<unsigned char,16>& generation,
+    std::uint64_t sequence,
     const std::vector<std::uint8_t>& plain) {
     if(plain.empty()||plain.size()>kMaxWalRecord)
         throw std::length_error("WAL record exceeds encrypted frame limit");
@@ -163,7 +174,7 @@ std::vector<std::uint8_t> encrypt_wal_record(
     frame.insert(frame.end(),length_bytes.begin(),length_bytes.end());
     append_u64(frame,sequence);
     frame.insert(frame.end(),nonce.begin(),nonce.end());
-    const auto header_mac=wal_frame_header_mac(key,frame.data());
+    const auto header_mac=wal_frame_header_mac(key,generation,frame.data());
     frame.insert(frame.end(),header_mac.begin(),header_mac.end());
     EVP_CIPHER_CTX* raw=EVP_CIPHER_CTX_new();
     if(!raw) throw std::runtime_error("WAL AES-GCM context allocation failed");
@@ -173,9 +184,10 @@ std::vector<std::uint8_t> encrypt_wal_record(
        EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_IVLEN,static_cast<int>(nonce.size()),nullptr)!=1||
        EVP_EncryptInit_ex(raw,nullptr,nullptr,key.data(),nonce.data())!=1)
         throw std::runtime_error("WAL AES-GCM initialization failed");
-    std::array<unsigned char,36> aad{};
+    std::array<unsigned char,52> aad{};
     std::copy(kWalMagic.begin(),kWalMagic.end(),aad.begin());
-    std::copy(frame.begin(),frame.begin()+28,aad.begin()+8);
+    std::copy(generation.begin(),generation.end(),aad.begin()+8);
+    std::copy(frame.begin(),frame.begin()+28,aad.begin()+24);
     if(EVP_EncryptUpdate(raw,nullptr,&produced,aad.data(),static_cast<int>(aad.size()))!=1)
         throw std::runtime_error("WAL AES-GCM AAD setup failed");
     const auto cipher_offset=frame.size();
@@ -194,8 +206,8 @@ std::vector<std::uint8_t> encrypt_wal_record(
     return frame;
 }
 std::vector<std::uint8_t> decrypt_wal_record(
-    const std::array<unsigned char,32>& key,const std::uint8_t* frame,
-    std::size_t frame_size,std::uint64_t sequence) {
+    const std::array<unsigned char,32>& key,const std::array<unsigned char,16>& generation,
+    const std::uint8_t* frame,std::size_t frame_size,std::uint64_t sequence) {
     if(frame_size<kWalFrameOverhead) throw std::runtime_error("truncated encrypted WAL frame");
     const std::uint32_t length=(static_cast<std::uint32_t>(frame[0])<<24U)|
         (static_cast<std::uint32_t>(frame[1])<<16U)|
@@ -206,13 +218,14 @@ std::vector<std::uint8_t> decrypt_wal_record(
     for(std::size_t i=0;i<8;++i) encoded_sequence=(encoded_sequence<<8U)|frame[4+i];
     if(encoded_sequence!=sequence)
         throw std::runtime_error("encrypted WAL frame sequence mismatch");
-    verify_wal_frame_header(key,frame);
+    verify_wal_frame_header(key,generation,frame);
     const auto* nonce=frame+12;
     const auto* cipher=frame+kWalFrameHeaderSize;
     const auto* tag=cipher+length;
-    std::array<unsigned char,36> aad{};
+    std::array<unsigned char,52> aad{};
     std::copy(kWalMagic.begin(),kWalMagic.end(),aad.begin());
-    std::copy(frame,frame+28,aad.begin()+8);
+    std::copy(generation.begin(),generation.end(),aad.begin()+8);
+    std::copy(frame,frame+28,aad.begin()+24);
     EVP_CIPHER_CTX* raw=EVP_CIPHER_CTX_new();
     if(!raw) throw std::runtime_error("WAL AES-GCM context allocation failed");
     struct Guard { EVP_CIPHER_CTX* p; ~Guard(){EVP_CIPHER_CTX_free(p);} } guard{raw};
@@ -391,7 +404,7 @@ void Engine::append_wal(Op op,std::string_view key,std::string_view value) {
         if(wal_sequence_==std::numeric_limits<std::uint64_t>::max())
             throw std::overflow_error("encrypted WAL sequence exhausted; flush required");
         const auto next_sequence=wal_sequence_+1;
-        const auto encrypted=encrypt_wal_record(wal_key_,next_sequence,record);
+        const auto encrypted=encrypt_wal_record(wal_key_,wal_generation_,next_sequence,record);
         const int encrypted_fd=::open(wal_path_.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC|O_NOFOLLOW);
         if(encrypted_fd<0) throw std::system_error(errno,std::generic_category(),"open encrypted WAL");
         const bool written=write_all(encrypted_fd,encrypted.data(),encrypted.size());
@@ -488,7 +501,7 @@ void Engine::write_snapshot(std::uint64_t wal_boundary) {
 void Engine::recover() {
     if(!std::filesystem::exists(wal_path_)) {
         if(snapshot_wal_boundary_>0) write_snapshot(0);
-        if(wal_encryption_enabled_) initialize_encrypted_wal(wal_path_,wal_key_);
+        if(wal_encryption_enabled_) wal_generation_=initialize_encrypted_wal(wal_path_,wal_key_);
         return;
     }
     auto wal_size=std::filesystem::file_size(wal_path_);
@@ -514,14 +527,14 @@ void Engine::recover() {
             const auto prefix=std::min<std::size_t>(header_bytes,kWalMagic.size());
             if(!std::equal(header.begin(),header.begin()+static_cast<std::ptrdiff_t>(prefix),kWalMagic.begin()))
                 throw std::runtime_error("unrecognized partial WAL header; refusing destructive repair");
-            initialize_encrypted_wal(wal_path_,wal_key_);
+            wal_generation_=initialize_encrypted_wal(wal_path_,wal_key_);
             return;
         }
         throw std::runtime_error("plaintext WAL detected while encryption is enabled; perform an explicit offline WAL migration");
     }
     if(encrypted) {
         if(wal_size<kWalHeaderSize) throw std::runtime_error("truncated encrypted WAL header");
-        verify_encrypted_wal_header(wal_key_,header.data());
+        wal_generation_=verify_encrypted_wal_header(wal_key_,header.data());
         if(snapshot_wal_boundary_!=0&&snapshot_wal_boundary_<kWalHeaderSize)
             throw std::runtime_error("snapshot WAL boundary points inside encrypted WAL header");
         std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),{});
@@ -548,7 +561,7 @@ void Engine::recover() {
                 truncate_wal_tail(wal_path_,record_start);
                 break;
             }
-            verify_wal_frame_header(wal_key_,bytes.data()+pos);
+            verify_wal_frame_header(wal_key_,wal_generation_,bytes.data()+pos);
             std::uint64_t sequence=0;
             for(std::size_t i=0;i<8;++i) sequence=(sequence<<8U)|bytes[pos+4+i];
             if(sequence!=wal_sequence_+1)
@@ -560,7 +573,7 @@ void Engine::recover() {
                 truncate_wal_tail(wal_path_,record_start);
                 break;
             }
-            auto plain=decrypt_wal_record(wal_key_,bytes.data()+pos,static_cast<std::size_t>(frame_size),sequence);
+            auto plain=decrypt_wal_record(wal_key_,wal_generation_,bytes.data()+pos,static_cast<std::size_t>(frame_size),sequence);
             wal_sequence_=sequence;
             offset+=frame_size;
             if(snapshot_wal_boundary_==offset) boundary_seen=true;
@@ -630,7 +643,7 @@ void Engine::flush() {
     write_snapshot(boundary);
     try {
         truncate_file(wal_path_);
-        if(wal_encryption_enabled_) { initialize_encrypted_wal(wal_path_,wal_key_); wal_sequence_=0; }
+        if(wal_encryption_enabled_) { wal_generation_=initialize_encrypted_wal(wal_path_,wal_key_); wal_sequence_=0; }
         sync_directory(directory_);
         write_snapshot(0);
         recovery_required_=false;
@@ -659,7 +672,7 @@ void Engine::replace_all(std::vector<std::pair<std::string,std::string>> values)
         write_snapshot(boundary);
         truncate_file(wal_path_);
         if(wal_encryption_enabled_) {
-            initialize_encrypted_wal(wal_path_,wal_key_);
+            wal_generation_=initialize_encrypted_wal(wal_path_,wal_key_);
             wal_sequence_=0;
         }
         sync_directory(directory_);
