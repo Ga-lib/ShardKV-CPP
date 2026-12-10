@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <map>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <filesystem>
@@ -431,6 +432,37 @@ inline void atomic_replace_storage_file(const std::filesystem::path& path,
         if(!published){(void)::close(fd);(void)::unlink(temp.c_str());}
         throw;
     }
+}
+
+
+inline DecryptedStorageFile decrypt_and_rotate_storage_file(
+    const std::filesystem::path& path, const StorageKeyring& ring,
+    const std::array<std::uint8_t,8>& legacy_magic,
+    const std::array<std::uint8_t,8>& keyed_magic,
+    std::string_view context, const std::vector<std::uint8_t>& encrypted,
+    std::size_t max_plain_size) {
+    DecryptedStorageFile opened;
+    const bool keyed = encrypted.size() >= keyed_magic.size() &&
+        std::equal(keyed_magic.begin(), keyed_magic.end(), encrypted.begin());
+    if (keyed) {
+        opened = decrypt_storage_file_keyring(ring, keyed_magic, context, encrypted, max_plain_size);
+        if (opened.key_id == ring.active_id) return opened;
+    } else {
+        const bool legacy = encrypted.size() >= legacy_magic.size() &&
+            std::equal(legacy_magic.begin(), legacy_magic.end(), encrypted.begin());
+        if (!legacy) throw std::runtime_error("unrecognized encrypted storage envelope version");
+        opened = decrypt_storage_file_legacy_keyring(ring, legacy_magic, context, encrypted, max_plain_size);
+    }
+    if (opened.generation == std::numeric_limits<std::uint64_t>::max())
+        throw std::overflow_error("storage encryption generation exhausted");
+    const auto next_generation = opened.generation + 1;
+    const auto& active = ring.keys.at(ring.active_id);
+    const auto replacement = encrypt_storage_file_keyed(active, ring.active_id,
+        next_generation, keyed_magic, context, opened.plaintext);
+    atomic_replace_storage_file(path, replacement);
+    opened.key_id = ring.active_id;
+    opened.generation = next_generation;
+    return opened;
 }
 
 } // namespace shardkv::replication::detail
