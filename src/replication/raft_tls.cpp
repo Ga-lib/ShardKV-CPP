@@ -88,11 +88,11 @@ std::optional<RaftTlsConfig> RaftTlsConfig::from_environment(const std::string& 
     const char* ca = std::getenv("SHARDKV_RAFT_TLS_CA");
     const char* cert = std::getenv("SHARDKV_RAFT_TLS_CERT");
     const char* key = std::getenv("SHARDKV_RAFT_TLS_KEY");
-    const bool has_ca = ca && *ca;
-    const bool has_cert = cert && *cert;
-    const bool has_key = key && *key;
+    const bool has_ca = ca != nullptr;
+    const bool has_cert = cert != nullptr;
+    const bool has_key = key != nullptr;
     if (!has_ca && !has_cert && !has_key) return std::nullopt;
-    if (!(has_ca && has_cert && has_key))
+    if (!(has_ca && has_cert && has_key && *ca && *cert && *key))
         throw std::invalid_argument(
             "Raft TLS requires SHARDKV_RAFT_TLS_CA, SHARDKV_RAFT_TLS_CERT, and SHARDKV_RAFT_TLS_KEY together");
     RaftTlsConfig config{id, ca, cert, key};
@@ -205,11 +205,18 @@ void RaftTlsSession::SessionDeleter::operator()(SSL* session) const noexcept {
 }
 
 RaftTlsSession::RaftTlsSession(SSL_CTX* context, int fd) : fd_(fd) {
-    if (!context || fd < 0) throw std::invalid_argument("Raft TLS session requires a context and valid socket");
+    if (fd_ < 0) throw std::invalid_argument("Raft TLS session requires a valid socket");
+    if (!context) {
+        reset();
+        throw std::invalid_argument("Raft TLS session requires a TLS context");
+    }
     session_.reset(SSL_new(context));
-    if (!session_) throw std::runtime_error(openssl_error("cannot allocate Raft TLS session"));
+    if (!session_) {
+        reset();
+        throw std::runtime_error(openssl_error("cannot allocate Raft TLS session"));
+    }
     if (SSL_set_fd(session_.get(), fd_) != 1) {
-        session_.reset();
+        reset();
         throw std::runtime_error(openssl_error("cannot attach socket to Raft TLS session"));
     }
 }
