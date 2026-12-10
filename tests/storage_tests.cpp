@@ -2670,7 +2670,7 @@ int main() {
             const auto keyring_restore=root/"backup-keyring-restore";shardkv::backup::restore_with_keyring(rotated,keyring_restore,key_b_pub,keyring);
             { shardkv::Engine e(keyring_restore/"engine");require(e.get("backup-key")==std::optional<std::string>("durable-value"),"keyring must auto-select the signed encryption key"); }
             const auto legacy_v3=root/"backup-legacy-v3";std::filesystem::copy(backup,legacy_v3,std::filesystem::copy_options::recursive);
-            {std::ifstream in(legacy_v3/"MANIFEST.sha256",std::ios::binary);std::string data((std::istreambuf_iterator<char>(in)),{});auto nl=data.find('\\n');data.replace(0,nl,"SHARDKV-BACKUP-3");std::ofstream out(legacy_v3/"MANIFEST.sha256",std::ios::binary|std::ios::trunc);out<<data;}
+            {std::ifstream in(legacy_v3/"MANIFEST.sha256",std::ios::binary);std::string data((std::istreambuf_iterator<char>(in)),{});auto nl=data.find('\n');data.replace(0,nl,"SHARDKV-BACKUP-3");std::ofstream out(legacy_v3/"MANIFEST.sha256",std::ios::binary|std::ios::trunc);out<<data;}
             resign_test_manifest(legacy_v3,key_a_priv);shardkv::backup::verify(legacy_v3,key_a_pub,encryption_a);
             bool legacy_auto_rejected=false;try{shardkv::backup::verify_with_keyring(legacy_v3,key_a_pub,keyring);}catch(const std::runtime_error&){legacy_auto_rejected=true;}
             require(legacy_auto_rejected,"legacy v3 backup must remain explicit-key only");std::filesystem::remove_all(legacy_v3);
