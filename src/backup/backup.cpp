@@ -11,6 +11,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+#include <vector>
 namespace shardkv::backup {
 namespace fs=std::filesystem;
 namespace {
@@ -31,5 +32,5 @@ void copy_tree(const fs::path&from,const fs::path&to){for(fs::recursive_director
 }
 void create(const fs::path&src,const fs::path&dst){if(!fs::is_directory(src)||!fs::is_directory(src/"engine"))throw std::runtime_error("node data directory or engine directory missing");if(fs::exists(dst))throw std::runtime_error("backup destination already exists");Lock lock(src/"engine"/".shardkv.lock");auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);auto stage=parent/(dst.filename().string()+".staging."+std::to_string(::getpid()));if(fs::exists(stage))fs::remove_all(stage);try{fs::create_directories(stage);copy_tree(src,stage);manifest(stage);verify_impl(stage);fs::rename(stage,dst);sync_dir(parent);}catch(...){std::error_code e;fs::remove_all(stage,e);throw;}}
 void verify(const fs::path&p){verify_impl(p);for(auto&[n,z]:read_manifest(p)){(void)z;if(sha256(p/n).empty())throw std::runtime_error("empty digest");std::ifstream in(p/"MANIFEST.sha256");std::string line;std::getline(in,line);bool ok=false;while(std::getline(in,line)){std::istringstream row(line);std::string h,name;std::uintmax_t size;if(row>>h>>size>>std::quoted(name)&&name==n&&h==sha256(p/n)&&size==fs::file_size(p/n)){ok=true;break;}}if(!ok)throw std::runtime_error("SHA-256 mismatch: "+n);}}
-void restore(const fs::path&src,const fs::path&dst){verify(src);if(fs::exists(dst))throw std::runtime_error("restore destination must not exist");auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);auto stage=parent/(dst.filename().string()+".restore."+std::to_string(::getpid()));if(fs::exists(stage))fs::remove_all(stage);try{fs::create_directories(stage);for(auto&[n,z]:read_manifest(src)){(void)z;auto p=fs::path(n),to=stage/p;fs::create_directories(to.parent_path());fs::copy_file(src/p,to);}manifest(stage);verify(stage);fs::rename(stage,dst);sync_dir(parent);}catch(...){std::error_code e;fs::remove_all(stage,e);throw;}}
+void restore(const fs::path&src,const fs::path&dst){verify(src);if(fs::exists(dst))throw std::runtime_error("restore destination must not exist");auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);auto stage=parent/(dst.filename().string()+".restore."+std::to_string(::getpid()));if(fs::exists(stage))fs::remove_all(stage);try{fs::create_directories(stage);for(auto&[n,z]:read_manifest(src)){(void)z;auto p=fs::path(n);auto to=stage/p;fs::create_directories(to.parent_path());fs::copy_file(src/p,to);}manifest(stage);verify(stage);fs::rename(stage,dst);sync_dir(parent);}catch(...){std::error_code e;fs::remove_all(stage,e);throw;}}
 }
