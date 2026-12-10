@@ -22,9 +22,11 @@
 #include "shardkv/routing/rebalancer.hpp"
 #include "shardkv/storage/engine.hpp"
 #include "shardkv/backup/backup.hpp"
-#include "shardkv/backup/backup.hpp"
 
 #include <array>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <sys/stat.h>
 #include <atomic>
 #include <condition_variable>
 #include <poll.h>
@@ -56,6 +58,26 @@
 namespace {
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+void generate_backup_keypair(const std::filesystem::path& private_path,
+                             const std::filesystem::path& public_path) {
+    EVP_PKEY_CTX* context=EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519,nullptr);
+    if(!context) throw std::runtime_error("Ed25519 test key context failed");
+    EVP_PKEY* key=nullptr;
+    const bool ok=EVP_PKEY_keygen_init(context)>0 && EVP_PKEY_keygen(context,&key)>0;
+    EVP_PKEY_CTX_free(context);
+    if(!ok||!key) throw std::runtime_error("Ed25519 test key generation failed");
+    BIO* private_bio=BIO_new_file(private_path.c_str(),"wb");
+    BIO* public_bio=BIO_new_file(public_path.c_str(),"wb");
+    const bool written=private_bio&&public_bio&&
+        PEM_write_bio_PrivateKey(private_bio,key,nullptr,nullptr,0,nullptr,nullptr)==1&&
+        PEM_write_bio_PUBKEY(public_bio,key)==1;
+    if(private_bio)BIO_free(private_bio);if(public_bio)BIO_free(public_bio);
+    EVP_PKEY_free(key);
+    if(!written)throw std::runtime_error("Ed25519 test key write failed");
+    if(::chmod(private_path.c_str(),S_IRUSR|S_IWUSR)<0)
+        throw std::runtime_error("cannot restrict test private key permissions");
 }
 std::string request(std::uint16_t port,const std::string& command) {
     const int fd=::socket(AF_INET,SOCK_STREAM,0);
@@ -2555,55 +2577,82 @@ int main() {
     pid_t managed_replica_pid=-1;
     std::vector<pid_t> gateway_children;
     try {
-        // Offline backup integrity, restore, and live-node exclusion regressions.
+        // Signed offline backup, restore, forgery, rotation, and live-node exclusion regressions.
         {
             const auto src=root/"backup-src", backup=root/"backup-image", restored=root/"backup-restored";
+            const auto key_a_priv=root/"backup-key-a-private.pem",key_a_pub=root/"backup-key-a-public.pem";
+            const auto key_b_priv=root/"backup-key-b-private.pem",key_b_pub=root/"backup-key-b-public.pem";
+            generate_backup_keypair(key_a_priv,key_a_pub);
+            generate_backup_keypair(key_b_priv,key_b_pub);
             std::filesystem::create_directories(src/"engine");
             { shardkv::Engine e(src/"engine"); e.put("backup-key","durable-value"); e.flush(); }
             { std::ofstream f(src/"raft.log",std::ios::binary); f<<"raft-log-bytes"; }
-            shardkv::backup::create(src,backup);
-            shardkv::backup::verify(backup);
+            shardkv::backup::create(src,backup,key_a_priv);
+            shardkv::backup::verify(backup,key_a_pub);
+            bool wrong_key=false;
+            try { shardkv::backup::verify(backup,key_b_pub); } catch(const std::runtime_error&) { wrong_key=true; }
+            require(wrong_key,"backup signed by retired key must fail under the replacement trusted key");
+            const auto rotated=root/"backup-image-rotated";
+            shardkv::backup::create(src,rotated,key_b_priv);
+            shardkv::backup::verify(rotated,key_b_pub);
+            bool retired_key=false;
+            try { shardkv::backup::verify(rotated,key_a_pub); } catch(const std::runtime_error&) { retired_key=true; }
+            require(retired_key,"backup signed after key rotation must reject the retired public key");
+            bool wrong_restore_key=false;
+            try { shardkv::backup::restore(backup,root/"wrong-key-restore",key_b_pub); }
+            catch(const std::runtime_error&) { wrong_restore_key=true; }
+            require(wrong_restore_key&&!std::filesystem::exists(root/"wrong-key-restore"),
+                    "restore must reject an untrusted signing key before publishing data");
             bool nested_create=false;
-            try { shardkv::backup::create(src,src/"nested-backup"); }
+            try { shardkv::backup::create(src,src/"nested-backup",key_a_priv); }
             catch(const std::runtime_error&) { nested_create=true; }
             require(nested_create&&!std::filesystem::exists(src/"nested-backup"),
                     "backup must reject a destination nested inside its source before creating it");
             bool nested_restore=false;
-            try { shardkv::backup::restore(backup,backup/"nested-restore"); }
+            try { shardkv::backup::restore(backup,backup/"nested-restore",key_a_pub); }
             catch(const std::runtime_error&) { nested_restore=true; }
             require(nested_restore&&!std::filesystem::exists(backup/"nested-restore"),
                     "restore must reject a destination nested inside its backup before creating it");
+            const auto forged=root/"backup-forged-manifest";
+            std::filesystem::copy(backup,forged,std::filesystem::copy_options::recursive);
+            { std::fstream m(forged/"MANIFEST.sha256",std::ios::binary|std::ios::in|std::ios::out);
+              m.seekp(0);m.put('X'); }
+            bool forged_rejected=false;
+            try { shardkv::backup::verify(forged,key_a_pub); }
+            catch(const std::runtime_error&) { forged_rejected=true; }
+            require(forged_rejected,"forged manifest must fail Ed25519 signature verification");
+            std::filesystem::remove_all(forged);
             const auto hostile=root/"backup-hostile";
             std::filesystem::copy(backup,hostile,std::filesystem::copy_options::recursive);
             { std::ofstream m(hostile/"MANIFEST.sha256",std::ios::trunc);
-              m<<"SHARDKV-BACKUP-1\\n"<<std::string(64,'0')<<" 1 "<<std::quoted("../escape")<<"\\n"; }
+              m<<"SHARDKV-BACKUP-1\n"<<std::string(64,'0')<<" 1 "<<std::quoted("../escape")<<"\n"; }
             bool traversal=false;
-            try { shardkv::backup::verify(hostile); } catch(const std::runtime_error&) { traversal=true; }
-            require(traversal,"backup verification must reject manifest path traversal");
+            try { shardkv::backup::verify(hostile,key_a_pub); } catch(const std::runtime_error&) { traversal=true; }
+            require(traversal,"backup verification must reject forged manifest path traversal");
             std::filesystem::remove_all(hostile);
             const auto linked=root/"backup-symlink";
             std::filesystem::copy(backup,linked,std::filesystem::copy_options::recursive);
             std::filesystem::create_symlink(linked/"raft.log",linked/"external-link");
             bool symlink_rejected=false;
-            try { shardkv::backup::verify(linked); } catch(const std::runtime_error&) { symlink_rejected=true; }
+            try { shardkv::backup::verify(linked,key_a_pub); } catch(const std::runtime_error&) { symlink_rejected=true; }
             require(symlink_rejected,"backup verification must reject symlink entries");
             std::filesystem::remove_all(linked);
-            shardkv::backup::restore(backup,restored);
+            shardkv::backup::restore(backup,restored,key_a_pub);
             { shardkv::Engine e(restored/"engine");
               require(e.get("backup-key")==std::optional<std::string>("durable-value"),
                       "restored engine must recover durable keyspace"); }
             require(std::filesystem::file_size(restored/"raft.log")==14,
                     "restore must preserve Raft log bytes");
             bool overwrite=false;
-            try { shardkv::backup::restore(backup,restored); } catch(const std::runtime_error&) { overwrite=true; }
+            try { shardkv::backup::restore(backup,restored,key_a_pub); } catch(const std::runtime_error&) { overwrite=true; }
             require(overwrite,"restore must refuse to overwrite existing node data");
             { std::fstream f(backup/"raft.log",std::ios::binary|std::ios::in|std::ios::out); f.seekp(0); f.put('X'); }
             bool corrupt=false;
-            try { shardkv::backup::verify(backup); } catch(const std::runtime_error&) { corrupt=true; }
+            try { shardkv::backup::verify(backup,key_a_pub); } catch(const std::runtime_error&) { corrupt=true; }
             require(corrupt,"backup verification must reject modified durable files");
             const auto live=root/"backup-live"; std::filesystem::create_directories(live/"engine");
             { shardkv::Engine e(live/"engine"); bool refused=false;
-              try { shardkv::backup::create(live,root/"backup-live-image"); }
+              try { shardkv::backup::create(live,root/"backup-live-image",key_a_priv); }
               catch(const std::runtime_error&) { refused=true; }
               require(refused,"backup must refuse while node engine lock is held"); }
         }
