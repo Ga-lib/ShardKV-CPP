@@ -52,10 +52,10 @@ def create_tls_material(root, node_ids):
     return materials
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def reserve_port():
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    return sock.getsockname()[1], sock
 
 
 def request(port, command, timeout=3.0):
@@ -146,22 +146,27 @@ def main():
     with tempfile.TemporaryDirectory(prefix="shardkv-raft-bench-") as root:
         root = pathlib.Path(root)
         nodes = []
+        port_reservations = {}
         node_ids = [f"bench-{index}" for index in range(3)]
         tls_environments = create_tls_material(root, node_ids)
         for index in range(3):
             nodes.append({
                 "id": f"bench-{index}",
-                "client": free_port(),
-                "raft": free_port(),
+                "client": None,
+                "raft": None,
                 "directory": root / f"node-{index}",
                 "log": root / f"node-{index}.log",
             })
+            nodes[-1]["client"], port_reservations[nodes[-1]["client"]] = reserve_port()
+            nodes[-1]["raft"], port_reservations[nodes[-1]["raft"]] = reserve_port()
         for node in nodes:
             peers = [f'{peer["id"]}@127.0.0.1:{peer["raft"]}'
                      for peer in nodes if peer is not node]
             command = [binary, node["id"], str(node["directory"]),
                        str(node["client"]), str(node["raft"]), *peers]
             log_file = open(node["log"], "w", encoding="utf-8")
+            port_reservations.pop(node["client"]).close()
+            port_reservations.pop(node["raft"]).close()
             node["process"] = subprocess.Popen(
                 command, stdout=log_file, stderr=subprocess.STDOUT,
                 env=tls_environments[node["id"]])
