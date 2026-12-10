@@ -208,6 +208,68 @@ void LeaderOutbox::recover() {
         }
         std::string raw(bytes.begin(),bytes.end());
         std::istringstream in(raw,std::ios::binary);
+        auto repair_tail=[&](std::streampos position){
+            if(encrypted)throw std::runtime_error("authenticated outbox contains an incomplete record");
+            const int fd=::open(path_.c_str(),O_WRONLY|O_CLOEXEC|O_NOFOLLOW);
+            if(fd<0)throw std::system_error(errno,std::generic_category(),"open plaintext outbox for torn-tail repair");
+            if(::ftruncate(fd,static_cast<off_t>(position))<0){
+                const int saved=errno;::close(fd);
+                throw std::system_error(saved,std::generic_category(),"truncate plaintext outbox tail");
+            }
+            const int sync_result=::fsync(fd);const int sync_error=errno;
+            const int close_result=::close(fd);const int close_error=errno;
+            if(sync_result<0)throw std::system_error(sync_error,std::generic_category(),"fsync repaired plaintext outbox");
+            if(close_result<0)throw std::system_error(close_error,std::generic_category(),"close repaired plaintext outbox");
+            sync_directory(path_);
+        };
+        std::array<char,4> file_magic{};
+        in.read(file_magic.data(),4);
+        if(in.gcount()==4 && file_magic==kCompactedMagic) {
+            std::array<unsigned char,8> base_bytes{};
+            std::uint32_t base_checksum=0;
+            in.read(reinterpret_cast<char*>(base_bytes.data()),8);
+            if(!in||!get32(in,base_checksum)||
+               crc32(base_bytes.data(),base_bytes.size())!=base_checksum)
+                throw std::runtime_error("invalid compacted outbox header");
+            base_sequence_=decode_u64(base_bytes);
+            last_sequence_=base_sequence_;
+        } else {
+            in.clear();in.seekg(0);
+            if(!in)throw std::runtime_error("cannot rewind leader outbox");
+        }
+        while(true) {
+            const auto record_start=in.tellg();
+            if(in.peek()==EOF)break;
+            std::array<char,4> magic{};
+            in.read(magic.data(),4);
+            if(in.gcount()!=4){repair_tail(record_start);break;}
+            if(magic!=kMagic)throw std::runtime_error("invalid leader outbox magic");
+            std::uint32_t length=0;
+            if(!get32(in,length)){repair_tail(record_start);break;}
+            if(length<17||length>2U*kMaxField+17U)
+                throw std::runtime_error("invalid leader outbox record length");
+            std::vector<std::uint8_t> body(length);
+            in.read(reinterpret_cast<char*>(body.data()),static_cast<std::streamsize>(body.size()));
+            if(static_cast<std::size_t>(in.gcount())!=body.size()){repair_tail(record_start);break;}
+            std::uint32_t checksum=0;
+            if(!get32(in,checksum)){repair_tail(record_start);break;}
+            if(crc32(body.data(),body.size())!=checksum)
+                throw std::runtime_error("leader outbox checksum mismatch");
+            std::uint64_t seq=0;for(int i=0;i<8;++i)seq=(seq<<8U)|body[i];
+            const auto op=static_cast<Operation>(body[8]);
+            std::uint32_t key_size=0,value_size=0;
+            for(int i=9;i<13;++i)key_size=(key_size<<8U)|body[i];
+            for(int i=13;i<17;++i)value_size=(value_size<<8U)|body[i];
+            if(key_size==0||key_size>kMaxField||value_size>kMaxField||
+               static_cast<std::uint64_t>(17)+key_size+value_size!=body.size()||
+               (op!=Operation::Put&&op!=Operation::Delete)||(op==Operation::Delete&&value_size!=0)||
+               seq!=last_sequence_+1)
+                throw std::runtime_error("invalid or non-contiguous leader outbox record");
+            const auto* p=reinterpret_cast<const char*>(body.data()+17);
+            records_.push_back({seq,op,std::string(p,key_size),std::string(p+key_size,value_size)});
+            last_sequence_=seq;
+        }
+    }
     if(std::filesystem::exists(ack_path_)) {
         auto bytes=read_bounded_file(ack_path_,4096+detail::kEncryptedFileHeaderSize+
             detail::kEncryptedFileTagSize+80);
