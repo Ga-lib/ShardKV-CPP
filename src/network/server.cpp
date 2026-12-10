@@ -25,6 +25,9 @@ void serve_client(int client, shardkv::Engine* engine,
     std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
     shardkv::network::ClientRole role = shardkv::network::ClientRole::Admin;
     if (tls_context) {
+        timeval handshake_timeout{10,0};
+        (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&handshake_timeout,sizeof(handshake_timeout));
+        (void)::setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&handshake_timeout,sizeof(handshake_timeout));
         tls.reset(SSL_new(tls_context));
         if (!tls || SSL_set_fd(tls.get(), client) != 1 || SSL_accept(tls.get()) != 1) return;
         try { role = shardkv::network::verify_client_identity(tls.get()).role; }
