@@ -34,7 +34,8 @@ public:
                        std::chrono::milliseconds heartbeat = std::chrono::milliseconds(50),
                        std::size_t snapshot_threshold = 4096,
                        RaftSnapshotTransferStore* transfers = nullptr,
-                       RaftConfigurationStore* configurations = nullptr,\n                       std::optional<RaftTlsConfig> tls_config = std::nullopt);
+                       RaftConfigurationStore* configurations = nullptr,
+                       std::optional<RaftTlsConfig> tls_config = std::nullopt);
     ~RaftClusterRuntime();
     RaftClusterRuntime(const RaftClusterRuntime&) = delete;
     RaftClusterRuntime& operator=(const RaftClusterRuntime&) = delete;
@@ -67,7 +68,8 @@ public:
                               std::vector<RaftPeerConfig> endpoints,
                               std::chrono::milliseconds timeout = std::chrono::seconds(10));
 private:
-    [[nodiscard]] std::optional<RaftRpcTlsClientConfig> client_tls_for(const std::string& peer_id) const;\n    void run();
+    [[nodiscard]] std::optional<RaftRpcTlsClientConfig> client_tls_for(const std::string& peer_id) const;
+    void run();
     void campaign();
     [[nodiscard]] std::set<std::string> replicate_round();
     void activate_leadership(std::uint64_t term);
@@ -104,7 +106,11 @@ private:
     std::mutex snapshot_mutex_;
     RaftElectionTimer election_timer_;
     std::chrono::milliseconds heartbeat_;
-    std::unique_ptr<RaftRpcServer> rpc_server_;\n    std::optional<RaftTlsConfig> tls_config_;\n    std::unique_ptr<RaftTlsContext> tls_client_context_;\n    std::unique_ptr<RaftTlsContext> tls_server_context_;\n    RaftRpcTlsServerConfig rpc_tls_server_{};
+    std::unique_ptr<RaftRpcServer> rpc_server_;
+    std::optional<RaftTlsConfig> tls_config_;
+    std::unique_ptr<RaftTlsContext> tls_client_context_;
+    std::unique_ptr<RaftTlsContext> tls_server_context_;
+    RaftRpcTlsServerConfig rpc_tls_server_{};
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     std::mutex proposal_mutex_;
