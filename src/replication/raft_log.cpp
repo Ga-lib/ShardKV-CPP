@@ -21,6 +21,7 @@ namespace {
 constexpr std::array<std::uint8_t,4> kMagicV1{'S','K','L','1'};
 constexpr std::array<std::uint8_t,4> kMagicV2{'S','K','L','2'};
 constexpr std::array<std::uint8_t,8> kEncryptedMagic{'S','K','V','R','L','O','G','1'};
+constexpr std::array<std::uint8_t,8> kEncryptedMagicV2{'S','K','V','R','L','O','G','2'};
 constexpr std::uint32_t kMaxCommand=1024U*1024U;
 void put32(std::vector<std::uint8_t>&out,std::uint32_t v){for(int s=24;s>=0;s-=8)out.push_back(static_cast<std::uint8_t>((v>>s)&0xffU));}
 void put64(std::vector<std::uint8_t>&out,std::uint64_t v){for(int s=56;s>=0;s-=8)out.push_back(static_cast<std::uint8_t>((v>>s)&0xffU));}
@@ -59,11 +60,14 @@ std::vector<std::uint8_t> encode(std::uint64_t base_index,std::uint64_t base_ter
 }
 }
 RaftLog::RaftLog(std::filesystem::path path):path_(std::move(path)){
- encryption_enabled_=detail::load_storage_key(encryption_key_);
+ auto keyring=detail::load_storage_keyring();
+    encryption_enabled_=keyring.enabled;
+    active_key_id_=std::move(keyring.active_id);
+    storage_keys_=std::move(keyring.keys);
  if(!path_.parent_path().empty())std::filesystem::create_directories(path_.parent_path());
  recover();
 }
-RaftLog::~RaftLog(){OPENSSL_cleanse(encryption_key_.data(),encryption_key_.size());}
+RaftLog::~RaftLog(){for(auto& entry:storage_keys_) OPENSSL_cleanse(entry.second.data(),entry.second.size());}
 std::uint64_t RaftLog::last_index()const{std::lock_guard lock(mutex_);return base_index_+entries_.size();}
 std::uint64_t RaftLog::last_term()const{std::lock_guard lock(mutex_);return entries_.empty()?base_term_:entries_.back().term;}
 std::uint64_t RaftLog::base_index()const{std::lock_guard lock(mutex_);return base_index_;}
@@ -124,10 +128,10 @@ void RaftLog::install_snapshot_boundary(std::uint64_t index,std::uint64_t term){
 }
 void RaftLog::publish(std::uint64_t base_index,std::uint64_t base_term,const std::vector<RaftLogEntry>&entries){
  const auto plain=encode(base_index,base_term,entries);
- const auto bytes=encryption_enabled_
-  ?detail::encrypt_storage_file(encryption_key_,kEncryptedMagic,
-      "ShardKV Raft log file encryption v1",plain)
-  :plain;
+ const auto bytes = encryption_enabled_
+        ? detail::encrypt_storage_file_keyed(storage_keys_.at(active_key_id_),active_key_id_,
+            storage_generation_+1,kEncryptedMagicV2,"ShardKV Raft log file encryption v1",plain)
+        : plain;
  const auto temp=path_.string()+".tmp."+std::to_string(::getpid());
  detail::UniqueFd fd;
  try {
@@ -161,6 +165,7 @@ void RaftLog::publish(std::uint64_t base_index,std::uint64_t base_term,const std
   test_hooks::maybe_fail(test_hooks::FailurePoint::Rename,"injected Raft log rename failure");
 #endif
   std::filesystem::rename(temp,path_,ec);
+    if(encryption_enabled_) ++storage_generation_;
   if(ec)throw std::filesystem::filesystem_error("publish Raft log failed",temp,path_,ec);
  } catch(...) {
   (void)fd.close();
@@ -174,15 +179,19 @@ void RaftLog::recover(){
  if(!std::filesystem::exists(path_))return;
  std::ifstream in(path_,std::ios::binary);if(!in)throw std::runtime_error("cannot read Raft log");
  std::vector<std::uint8_t>bytes((std::istreambuf_iterator<char>(in)),{});
- const bool encrypted=bytes.size()>=kEncryptedMagic.size()&&
-  std::equal(kEncryptedMagic.begin(),kEncryptedMagic.end(),bytes.begin());
- if(encrypted){
-  if(!encryption_enabled_)throw std::runtime_error("encrypted Raft log requires SHARDKV_WAL_KEY_FILE");
-  bytes=detail::decrypt_storage_file(encryption_key_,kEncryptedMagic,
-      "ShardKV Raft log file encryption v1",bytes,
-      std::numeric_limits<std::size_t>::max());
- }else if(encryption_enabled_){
-  throw std::runtime_error("plaintext Raft log detected while encryption is enabled; perform an explicit offline migration");
+ const bool encrypted_v1=bytes.size()>=kEncryptedMagic.size()&&
+     std::equal(kEncryptedMagic.begin(),kEncryptedMagic.end(),bytes.begin());
+ const bool encrypted_v2=bytes.size()>=kEncryptedMagicV2.size()&&
+     std::equal(kEncryptedMagicV2.begin(),kEncryptedMagicV2.end(),bytes.begin());
+ if(encrypted_v1||encrypted_v2) {
+     if(!encryption_enabled_)
+         throw std::runtime_error("encrypted Raft storage requires SHARDKV_WAL_KEY_FILE or SHARDKV_WAL_KEYRING_FILE");
+     auto opened=detail::decrypt_and_rotate_storage_file(path_,detail::StorageKeyring{storage_keys_,active_key_id_,encryption_enabled_},
+         kEncryptedMagic,kEncryptedMagicV2,"ShardKV Raft log file encryption v1",bytes,std::numeric_limits<std::size_t>::max());
+     bytes=std::move(opened.plaintext);
+     storage_generation_=opened.generation;
+ } else if(encryption_enabled_) {
+     throw std::runtime_error("plaintext Raft storage detected while encryption is enabled; perform an explicit offline migration");
  }
  if(bytes.size()<4)throw std::runtime_error("invalid Raft log header");
  const bool v1=std::equal(kMagicV1.begin(),kMagicV1.end(),bytes.begin());
