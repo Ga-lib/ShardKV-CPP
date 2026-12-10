@@ -58,7 +58,11 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
     }
     synchronize_committed_configuration();
 }
-RaftClusterRuntime::~RaftClusterRuntime(){stop();}\nstd::optional<RaftRpcTlsClientConfig> RaftClusterRuntime::client_tls_for(const std::string& peer_id) const {\n    if(!tls_config_) return std::nullopt;\n    return RaftRpcTlsClientConfig{tls_client_context_->native_handle(),tls_config_->ca_file,peer_id};\n}
+RaftClusterRuntime::~RaftClusterRuntime(){stop();}
+std::optional<RaftRpcTlsClientConfig> RaftClusterRuntime::client_tls_for(const std::string& peer_id) const {
+    if(!tls_config_) return std::nullopt;
+    return RaftRpcTlsClientConfig{tls_client_context_->native_handle(),tls_config_->ca_file,peer_id};
+}
 void RaftClusterRuntime::start(){
     std::lock_guard lock(mutex_);
     if(started_)throw std::logic_error("Raft runtime already started");
@@ -412,7 +416,9 @@ void RaftClusterRuntime::start_snapshot_transfer(const RaftPeerConfig& peer,Raft
         task->worker=std::thread([this,peer,snapshot=std::move(snapshot),term,task]() mutable {
             try {
                 if(node_.role()!=RaftRole::Leader||node_.current_term()!=term){task->done.store(true,std::memory_order_release);return;}
-                const auto rpc_tls=client_tls_for(peer.id);\n                const auto* tls=rpc_tls?&*rpc_tls:nullptr;\n                if(transfers_) {
+                const auto rpc_tls=client_tls_for(peer.id);
+                const auto* tls=rpc_tls?&*rpc_tls:nullptr;
+                if(transfers_) {
                     const auto checksum=snapshot_crc32(snapshot.state);
                     const auto transfer_id=snapshot_transfer_id(term,snapshot,checksum);
                     SnapshotTransferStatus descriptor{transfer_id,snapshot.last_included_index,snapshot.last_included_term,static_cast<std::uint64_t>(snapshot.state.size()),0,checksum};
@@ -499,7 +505,8 @@ void RaftClusterRuntime::campaign(){
     {std::lock_guard peers_lock(peers_mutex_);peers=peers_;}
     for(const auto&peer:peers){
         try{
-            const auto rpc_tls=client_tls_for(peer.id);\n            const auto response=send_request_vote(peer.endpoint,request,rpc_tls?&*rpc_tls:nullptr);
+            const auto rpc_tls=client_tls_for(peer.id);
+            const auto response=send_request_vote(peer.endpoint,request,rpc_tls?&*rpc_tls:nullptr);
             node_.record_vote_response(peer.id,response);
         }catch(const std::exception&){/* unreachable peer: election continues */}
         if(node_.role()!=RaftRole::Candidate)break;
@@ -550,7 +557,8 @@ std::set<std::string> RaftClusterRuntime::replicate_round(){
             request.entries=std::move(entries);
         }
         try{
-            const auto rpc_tls=client_tls_for(peer.id);\n            const auto response=send_append_entries(peer.endpoint,request,std::chrono::milliseconds(250),rpc_tls?&*rpc_tls:nullptr);
+            const auto rpc_tls=client_tls_for(peer.id);
+            const auto response=send_append_entries(peer.endpoint,request,std::chrono::milliseconds(250),rpc_tls?&*rpc_tls:nullptr);
             if(response.term>term){
                 std::clog << "[raft] node=" << node_id_ << " observed higher term=" << response.term
                           << " from peer=" << peer.id << " while leader term=" << term << '\n';
