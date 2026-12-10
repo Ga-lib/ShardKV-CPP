@@ -548,7 +548,9 @@ void Engine::recover() {
 
     // Legacy plaintext WAL reader. It remains available only when encryption
     // is not configured; encrypted mode never silently falls back to plaintext.
-    if(snapshot_wal_boundary_>0) in.seekg(static_cast<std::streamoff>(snapshot_wal_boundary_));
+    in.clear();
+    in.seekg(static_cast<std::streamoff>(snapshot_wal_boundary_));
+    if(!in) throw std::runtime_error("cannot seek to plaintext WAL recovery boundary");
     while(in.peek()!=EOF) {
         const auto record_start=in.tellg();
         const int raw_op=in.get();
