@@ -11,6 +11,7 @@
 #include <sstream>
 #include <cctype>
 #include <cstdlib>
+#include <openssl/crypto.h>
 #include <stdexcept>
 #include <system_error>
 #include <vector>
@@ -22,7 +23,8 @@ namespace {
 constexpr std::array<char,4> kLegacyMagic{'S','K','R','1'};
 constexpr std::array<char,4> kEncryptedFrameMagicV2{'S','K','R','2'};
 constexpr std::array<char,4> kEncryptedFrameMagicV3{'S','K','R','3'};
-constexpr std::array<std::uint8_t,8> kEncryptedRecordMagic{'S','K','R','2','R','E','C',0};
+constexpr std::array<std::uint8_t,8> kEncryptedRecordMagicV2{'S','K','R','2','R','E','C',0};
+constexpr std::array<std::uint8_t,8> kEncryptedRecordMagicV3{'S','K','R','3','R','E','C',0};
 constexpr std::uint32_t kMaxRecord=2U*ReplicaLog::max_field_size+32U;
 constexpr std::size_t kEncryptedOverhead=detail::kEncryptedFileHeaderSize+detail::kEncryptedFileTagSize;
 void append_u16(std::vector<std::uint8_t>& out,std::uint16_t v){out.push_back(static_cast<std::uint8_t>(v>>8U));out.push_back(static_cast<std::uint8_t>(v));}
@@ -65,7 +67,11 @@ bool load_replica_keyring(std::map<std::string,std::array<unsigned char,32>>& ke
    const auto eq=line.find('=');if(eq==std::string::npos)throw std::runtime_error("invalid ReplicaLog keyring line");
    const auto name=line.substr(0,eq),value=line.substr(eq+1);
    if(name=="active"){if(!declared_active.empty()||!valid_key_id(value))throw std::runtime_error("invalid or duplicate active key ID in ReplicaLog keyring");declared_active=value;continue;}
-   if(!valid_key_id(name)||!keys.emplace(name,decode_key_hex(value)).second)throw std::runtime_error("invalid or duplicate key ID in ReplicaLog keyring");
+   if(!valid_key_id(name))throw std::runtime_error("invalid key ID in ReplicaLog keyring");
+   auto decoded=decode_key_hex(value);
+   const bool inserted=keys.emplace(name,decoded).second;
+   OPENSSL_cleanse(decoded.data(),decoded.size());
+   if(!inserted)throw std::runtime_error("duplicate key ID in ReplicaLog keyring");
    if(keys.size()>32)throw std::runtime_error("ReplicaLog keyring supports at most 32 keys");
   }
   const char* override_id=std::getenv("SHARDKV_WAL_ACTIVE_KEY_ID");
@@ -78,7 +84,7 @@ bool load_replica_keyring(std::map<std::string,std::array<unsigned char,32>>& ke
  const char* override_id=std::getenv("SHARDKV_WAL_ACTIVE_KEY_ID");
  active=(override_id&&*override_id)?override_id:"legacy";
  if(!valid_key_id(active))throw std::runtime_error("invalid SHARDKV_WAL_ACTIVE_KEY_ID");
- keys.emplace(active,legacy);return true;
+ keys.emplace(active,legacy);OPENSSL_cleanse(legacy.data(),legacy.size());return true;
 }
 std::string record_context(std::string_view key_id){return "ShardKV ReplicaLog record v3 key="+std::string(key_id);}
 std::vector<std::uint8_t> encode_record(std::uint64_t seq,Operation op,std::string_view key,std::string_view value){std::vector<std::uint8_t>b;b.reserve(17+key.size()+value.size());append_u64(b,seq);b.push_back(static_cast<std::uint8_t>(op));append_u32(b,static_cast<std::uint32_t>(key.size()));append_u32(b,static_cast<std::uint32_t>(value.size()));b.insert(b.end(),key.begin(),key.end());b.insert(b.end(),value.begin(),value.end());return b;}
@@ -109,7 +115,11 @@ ReplicaLog::ReplicaLog(std::filesystem::path p,Engine& e):path_(std::move(p)),en
   throw;
  }
 }
-ReplicaLog::~ReplicaLog(){if(log_fd_>=0)::close(log_fd_);if(lock_fd_>=0){(void)::flock(lock_fd_,LOCK_UN);(void)::close(lock_fd_);}}
+ReplicaLog::~ReplicaLog(){
+ if(log_fd_>=0)::close(log_fd_);
+ if(lock_fd_>=0){(void)::flock(lock_fd_,LOCK_UN);(void)::close(lock_fd_);}
+ for(auto& entry:storage_keys_)OPENSSL_cleanse(entry.second.data(),entry.second.size());
+}
 ApplyResult ReplicaLog::apply(std::uint64_t seq,Operation op,std::string_view key,std::string_view value){
  std::lock_guard guard(mutex_);
  if(append_failed_)throw std::runtime_error("replica log requires restart after an append failure");
@@ -122,7 +132,7 @@ ApplyResult ReplicaLog::apply(std::uint64_t seq,Operation op,std::string_view ke
  if(last_sequence_==std::numeric_limits<std::uint64_t>::max()||seq!=last_sequence_+1)return ApplyResult::Gap;
  try{
   std::vector<std::uint8_t> frame;
-  if(encryption_enabled_){const auto& key=storage_keys_.at(active_key_id_);const auto enc=detail::encrypt_storage_file(key,kEncryptedRecordMagic,record_context(active_key_id_),body);if(enc.size()>std::numeric_limits<std::uint32_t>::max())throw std::length_error("encrypted replica record exceeds frame limit");frame.insert(frame.end(),kEncryptedFrameMagicV3.begin(),kEncryptedFrameMagicV3.end());append_u16(frame,static_cast<std::uint16_t>(active_key_id_.size()));frame.insert(frame.end(),active_key_id_.begin(),active_key_id_.end());append_u32(frame,static_cast<std::uint32_t>(enc.size()));frame.insert(frame.end(),enc.begin(),enc.end());}
+  if(encryption_enabled_){const auto& key=storage_keys_.at(active_key_id_);const auto enc=detail::encrypt_storage_file(key,kEncryptedRecordMagicV3,record_context(active_key_id_),body);if(enc.size()>std::numeric_limits<std::uint32_t>::max())throw std::length_error("encrypted replica record exceeds frame limit");frame.insert(frame.end(),kEncryptedFrameMagicV3.begin(),kEncryptedFrameMagicV3.end());append_u16(frame,static_cast<std::uint16_t>(active_key_id_.size()));frame.insert(frame.end(),active_key_id_.begin(),active_key_id_.end());append_u32(frame,static_cast<std::uint32_t>(enc.size()));frame.insert(frame.end(),enc.begin(),enc.end());}
   else{if(body.size()>kMaxRecord)throw std::length_error("replica record exceeds frame limit");frame.insert(frame.end(),kLegacyMagic.begin(),kLegacyMagic.end());append_u32(frame,static_cast<std::uint32_t>(body.size()));frame.insert(frame.end(),body.begin(),body.end());append_u32(frame,checksum);}
   if(!write_all(log_fd_,frame.data(),frame.size()))throw std::system_error(errno?errno:EIO,std::generic_category(),"append replica log");
   if(::fsync(log_fd_)<0)throw std::system_error(errno,std::generic_category(),"fsync replica log");
@@ -165,12 +175,12 @@ void ReplicaLog::recover(){
   std::vector<std::uint8_t> body;std::uint32_t checksum=0;
   if(encrypted_v3){
    const auto it=storage_keys_.find(key_id);if(it==storage_keys_.end())throw std::runtime_error("ReplicaLog references unavailable key ID: "+key_id);
-   body=detail::decrypt_storage_file(it->second,kEncryptedRecordMagic,record_context(key_id),payload,kMaxRecord);
+   body=detail::decrypt_storage_file(it->second,kEncryptedRecordMagicV3,record_context(key_id),payload,kMaxRecord);
    if(body.size()<17)throw std::runtime_error("invalid decrypted ReplicaLog record");checksum=crc32(body.data(),body.size());
   }else if(encrypted_v2){
    bool decrypted=false;
    for(const auto& entry:storage_keys_){
-    try{body=detail::decrypt_storage_file(entry.second,kEncryptedRecordMagic,"ShardKV ReplicaLog record v2",payload,kMaxRecord);decrypted=true;break;}
+    try{body=detail::decrypt_storage_file(entry.second,kEncryptedRecordMagicV2,"ShardKV ReplicaLog record v2",payload,kMaxRecord);decrypted=true;break;}
     catch(const std::runtime_error&){ }
    }
    if(!decrypted)throw std::runtime_error("legacy SKR2 ReplicaLog authentication failed with every configured key");

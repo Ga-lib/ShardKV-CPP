@@ -4481,7 +4481,7 @@ int main() {
             }
             auto hex=[](const std::filesystem::path& path){std::ifstream in(path,std::ios::binary);std::array<unsigned char,32> k{};in.read(reinterpret_cast<char*>(k.data()),k.size());if(in.gcount()!=static_cast<std::streamsize>(k.size()))throw std::runtime_error("read key for test keyring");std::ostringstream out;out<<std::hex<<std::setfill('0');for(auto b:k)out<<std::setw(2)<<static_cast<unsigned>(b);return out.str();};
             const auto keyring=root/"replica-keyring.txt";
-            auto write_ring=[&](std::string_view active,bool include_legacy){std::ofstream out(keyring,std::ios::trunc);out<<"active="<<active<<"\n";if(include_legacy)out<<"legacy="<<hex(old_key_path)<<"\n";out<<"key-new="<<hex(new_key_path)<<"\n";out.close();if(!out||::chmod(keyring.c_str(),S_IRUSR|S_IWUSR)<0)throw std::runtime_error("write private ReplicaLog keyring");};
+            auto write_ring=[&](std::string_view active,bool include_legacy){std::ofstream out(keyring,std::ios::trunc);out<<"active="<<active<<"\n";if(include_legacy)out<<"legacy="<<hex(old_key_path)<<"\n";out<<"key-old="<<hex(old_key_path)<<"\n";out<<"key-new="<<hex(new_key_path)<<"\n";out.close();if(!out||::chmod(keyring.c_str(),S_IRUSR|S_IWUSR)<0)throw std::runtime_error("write private ReplicaLog keyring");};
             write_ring("key-new",true);
             if(::setenv("SHARDKV_WAL_KEYRING_FILE",keyring.c_str(),1)<0)throw std::runtime_error("set ReplicaLog keyring");
             {
@@ -4493,6 +4493,15 @@ int main() {
             std::vector<char> rotated_bytes;{std::ifstream in(rotating_log,std::ios::binary);rotated_bytes.assign(std::istreambuf_iterator<char>(in),{});}
             const std::string rotated_disk(rotated_bytes.begin(),rotated_bytes.end());
             require(rotated_disk.find("legacy")!=std::string::npos&&rotated_disk.find("key-new")!=std::string::npos,"SKR3 frames must persist their key IDs");
+            const auto id_tampered=root/"replica-key-id-tampered.wal";
+            std::filesystem::copy_file(rotating_log,id_tampered,std::filesystem::copy_options::overwrite_existing);
+            const auto key_id_offset=rotated_disk.rfind("key-new");
+            require(key_id_offset!=std::string::npos,"find active key ID in latest SKR3 frame");
+            {std::fstream f(id_tampered,std::ios::binary|std::ios::in|std::ios::out);f.seekp(static_cast<std::streamoff>(key_id_offset));f.write("key-old",7);require(static_cast<bool>(f),"tamper SKR3 key ID");}
+            bool key_id_auth_rejected=false;
+            try{shardkv::Engine engine(root/"replica-key-id-tampered-engine");shardkv::replication::ReplicaLog invalid(id_tampered,engine);}
+            catch(const std::runtime_error&){key_id_auth_rejected=true;}
+            require(key_id_auth_rejected,"changing a durable key ID to another configured key must fail GCM authentication");
             {
                 shardkv::Engine engine(root/"replica-key-rotation"/"engine");
                 shardkv::replication::ReplicaLog recovered(rotating_log,engine);
