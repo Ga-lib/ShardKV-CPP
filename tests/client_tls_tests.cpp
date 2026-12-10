@@ -82,7 +82,8 @@ int main(){
         } catch(...) { client_error=std::current_exception(); }
         ::close(sockets[0]);
         peer.join();
-        if(client_error)std::rethrow_exception(client_error);\n        if(server_error)std::rethrow_exception(server_error);
+        if(client_error)std::rethrow_exception(client_error);
+        if(server_error)std::rethrow_exception(server_error);
 
         using shardkv::network::ClientRole;
         require(shardkv::network::authorize_client_command(ClientRole::Reader,"GET"),"reader may GET");
