@@ -528,6 +528,8 @@ void Engine::recover() {
         const auto record_start=in.tellg();
         const int raw_op=in.get();
         if(raw_op==EOF)break;
+        if(raw_op!=static_cast<int>(Op::Put)&&raw_op!=static_cast<int>(Op::Delete))
+            throw std::runtime_error("unknown WAL operation or encrypted WAL opened without its key");
         std::string key,value;
         if(!read_legacy_field(in,key)) {
             in.close();truncate_wal_tail(wal_path_,static_cast<std::uint64_t>(record_start));break;
