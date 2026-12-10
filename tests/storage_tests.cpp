@@ -3829,19 +3829,19 @@ int main() {
                 legacy.replace_suffix(1,{{1,"SET legacy-raft preserved"}});
             }
             if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
-                throw std::runtime_error("cannot enable key for legacy Raft log migration");
+                throw std::runtime_error("cannot enable key for legacy Raft log compatibility test");
+            bool legacy_raft_rejected=false;
+            try { shardkv::replication::RaftLog invalid(legacy_raft_path); }
+            catch(const std::runtime_error&) { legacy_raft_rejected=true; }
+            require(legacy_raft_rejected,
+                    "encrypted mode must refuse plaintext Raft logs until explicit offline migration");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for legacy Raft log compatibility test");
             {
-                shardkv::replication::RaftLog migrated(legacy_raft_path);
-                require(migrated.entries().size()==1&&
-                        migrated.entries().front().command=="SET legacy-raft preserved",
-                        "legacy Raft log migration must preserve every entry");
-            }
-            {
-                std::ifstream in(legacy_raft_path,std::ios::binary);
-                std::array<unsigned char,8> prefix{};
-                in.read(reinterpret_cast<char*>(prefix.data()),static_cast<std::streamsize>(prefix.size()));
-                require(in.gcount()==static_cast<std::streamsize>(prefix.size())&&prefix==raft_magic,
-                        "validated legacy Raft log must be atomically rewritten in encrypted format");
+                shardkv::replication::RaftLog legacy(legacy_raft_path);
+                require(legacy.entries().size()==1&&
+                        legacy.entries().front().command=="SET legacy-raft preserved",
+                        "legacy plaintext Raft logs must remain readable when encryption is disabled");
             }
 
             if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
