@@ -65,10 +65,10 @@ bool recv_frame(RpcStream& stream,const char magic[4],std::vector<std::uint8_t>&
  const auto n=get32(h.data()+4);if(n==0||n>kMaxRpcFrame)return false;
  std::vector<std::uint8_t> all(n+4);
  if(!read_all(stream,all.data(),1))return false;
- if(server_side) {
+  if(server_side && stream.fd()>=0) {
   timeval tv{all[0]==3?60:3,0};
-  (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
-  (void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+  (void)::setsockopt(stream.fd(),SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+  (void)::setsockopt(stream.fd(),SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
  }
  if(n+3>0&&!read_all(stream,all.data()+1,n+3))return false;
  if(crc32(all.data(),n)!=get32(all.data()+n))return false;
@@ -114,7 +114,7 @@ int connect_endpoint(const RaftEndpoint&e,double timeout_seconds,int connect_tim
   if(connected&&::fcntl(fd,F_SETFL,original_flags)==0){
    const auto whole_seconds=static_cast<time_t>(timeout_seconds);
    const auto microseconds=static_cast<suseconds_t>((timeout_seconds-static_cast<double>(whole_seconds))*1000000.0);
-   timeval tv{whole_seconds,microseconds};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+   timeval tv{whole_seconds,microseconds};(void)::setsockopt(stream.fd(),SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
    return fd;
   }
   ::close(fd);
@@ -130,7 +130,7 @@ std::vector<std::uint8_t> call(const RaftEndpoint&e,const std::vector<std::uint8
  return response;
 }
 void serve_one(int fd,RaftNode&node,RaftSnapshotStore&snapshots,RaftSnapshotTransferStore*transfers,const RaftRpcTlsServerConfig* tls){
- timeval tv{3,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+ timeval tv{3,0};(void)::setsockopt(stream.fd(),SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
  std::unique_ptr<RpcStream> stream;try{stream=std::make_unique<RpcStream>(fd,tls);}catch(...){return;}
  std::vector<std::uint8_t>body;
  if(!recv_frame(*stream,"SKR1",body,true))return;
