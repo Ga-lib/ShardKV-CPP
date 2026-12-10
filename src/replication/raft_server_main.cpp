@@ -1,6 +1,7 @@
 #include "shardkv/network/protocol.hpp"
 #include "shardkv/network/server_runtime.hpp"
 #include "shardkv/network/client_tls.hpp"
+#include "shardkv/network/production_guard.hpp"
 #include <openssl/ssl.h>
 #include <memory>
 #include "shardkv/replication/raft_runtime.hpp"
@@ -297,6 +298,14 @@ int main(int argc,char**argv){
         shardkv::replication::RaftNode node(node_id,peer_ids,metadata,log,append,configurations);
         shardkv::replication::RaftReplicationProgress progress(node_id,peer_ids,log,commit);
         auto raft_tls=shardkv::replication::RaftTlsConfig::from_environment(node_id);
+        if (shardkv::network::production_mode_enabled()) {
+            if (!client_tls || !shardkv::network::environment_is_one("SHARDKV_CLIENT_REQUIRE_MTLS"))
+                throw std::runtime_error("production mode requires client mTLS and SHARDKV_CLIENT_REQUIRE_MTLS=1");
+            if (!raft_tls || !shardkv::network::environment_is_one("SHARDKV_RAFT_REQUIRE_TLS"))
+                throw std::runtime_error("production mode requires Raft peer mTLS and SHARDKV_RAFT_REQUIRE_TLS=1");
+            if (!shardkv::network::storage_encryption_key_configured())
+                throw std::runtime_error("production mode requires SHARDKV_WAL_KEY_FILE for encrypted storage");
+        }
         shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots,
             std::chrono::milliseconds(1000),std::chrono::milliseconds(2000),std::chrono::milliseconds(100),4096,&transfers,&configurations,std::move(raft_tls));
         shardkv::network::install_shutdown_handlers();runtime.start();

@@ -2,6 +2,7 @@
 #include "shardkv/replication/leader_node.hpp"
 #include "shardkv/network/server_runtime.hpp"
 #include "shardkv/network/client_tls.hpp"
+#include "shardkv/network/production_guard.hpp"
 #include <openssl/ssl.h>
 
 #include <arpa/inet.h>
@@ -109,6 +110,14 @@ int main(int argc, char** argv) {
         std::unique_ptr<shardkv::network::ClientTlsContext> client_tls;
         if (const auto config = shardkv::network::ClientTlsConfig::from_environment())
             client_tls = std::make_unique<shardkv::network::ClientTlsContext>(*config);
+        if (shardkv::network::production_mode_enabled()) {
+            if (!client_tls || !shardkv::network::environment_is_one("SHARDKV_CLIENT_REQUIRE_MTLS"))
+                throw std::runtime_error("production mode requires client mTLS and SHARDKV_CLIENT_REQUIRE_MTLS=1");
+            if (!shardkv::network::storage_encryption_key_configured())
+                throw std::runtime_error("production mode requires SHARDKV_WAL_KEY_FILE for encrypted storage");
+            if (argc == 5)
+                throw std::runtime_error("production mode blocks legacy plaintext follower replication; use the Raft transport");
+        }
         std::unique_ptr<shardkv::Engine> engine;
         std::unique_ptr<shardkv::replication::LeaderNode> leader;
         if (argc == 5) {

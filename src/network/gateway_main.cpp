@@ -2,6 +2,7 @@
 #include "shardkv/routing/partitioner.hpp"
 #include "shardkv/network/server_runtime.hpp"
 #include "shardkv/network/client_tls.hpp"
+#include "shardkv/network/production_guard.hpp"
 #include <openssl/ssl.h>
 
 #include <arpa/inet.h>
@@ -159,6 +160,8 @@ int main(int argc,char** argv) {
     const int port=std::atoi(argv[2]);
     if(port<1||port>65535){std::cerr<<"listen port must be between 1 and 65535\n";return 2;}
     try {
+        if (shardkv::network::production_mode_enabled())
+            throw std::runtime_error("production mode is blocked: gateway-to-backend mTLS and backend identity validation are not implemented");
         std::unique_ptr<shardkv::network::ClientTlsContext> client_tls;
         if (const auto config = shardkv::network::ClientTlsConfig::from_environment())
             client_tls = std::make_unique<shardkv::network::ClientTlsContext>(*config);

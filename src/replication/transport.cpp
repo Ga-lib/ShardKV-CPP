@@ -1,5 +1,6 @@
 #include "shardkv/replication/transport.hpp"
 #include "shardkv/network/server_runtime.hpp"
+#include "shardkv/network/production_guard.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -94,6 +95,8 @@ std::vector<std::uint8_t> make_frame(std::uint64_t seq,Operation op,std::string_
 
 TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Operation operation,
                            std::string_view key,std::string_view value,unsigned retries) {
+    if (shardkv::network::production_mode_enabled())
+        throw std::runtime_error("production mode is blocked: legacy replica transport has no mTLS and ReplicaLog is not encrypted");
     const auto frame=make_frame(sequence,operation,key,value);
     addrinfo hints{}; hints.ai_family=AF_UNSPEC; hints.ai_socktype=SOCK_STREAM;
     addrinfo* addresses=nullptr;
@@ -124,6 +127,8 @@ TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Opera
 }
 
 void run_replica_server(std::uint16_t port,const std::string& data_directory) {
+    if (shardkv::network::production_mode_enabled())
+        throw std::runtime_error("production mode is blocked: replica transport has no mTLS and ReplicaLog is not encrypted");
     Engine engine(data_directory+"/data");
     ReplicaLog log(data_directory+"/replica.wal",engine);
     const int listener=::socket(AF_INET,SOCK_STREAM,0);

@@ -283,3 +283,19 @@ may issue FLUSH. Unknown commands and roles are denied. Without TLS
 credentials, the Raft client listener binds only to loopback. With TLS
 configured, it may bind externally. Failed TLS handshakes never fall back
 to plaintext.
+
+
+## Production-mode fail-closed gate
+
+Set `SHARDKV_PRODUCTION_MODE=1` to prevent binaries with known critical
+security gaps from starting as production services. The standalone server
+requires client mTLS (`SHARDKV_CLIENT_REQUIRE_MTLS=1` and the three
+`SHARDKV_CLIENT_TLS_*` files) plus encrypted storage
+(`SHARDKV_WAL_KEY_FILE`). The Raft node additionally requires peer mTLS
+(`SHARDKV_RAFT_REQUIRE_TLS=1` and the three `SHARDKV_RAFT_TLS_*` files).
+The gateway and legacy replica transport deliberately refuse production mode:
+gateway-to-backend mTLS/identity validation is absent, and the legacy replica
+transport is plaintext with an unencrypted ReplicaLog. The legacy server
+follower-replication mode is also blocked. This gate is a safety interlock,
+not a production-readiness certification; do not unset it to bypass these
+limitations in a production deployment.
