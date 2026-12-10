@@ -32,6 +32,8 @@ constexpr std::size_t kWalTagSize=16;
 constexpr std::size_t kWalHeaderSize=8+16+16;
 constexpr std::size_t kWalFrameOverhead=4+kWalNonceSize+kWalTagSize;
 constexpr std::uint32_t kMaxWalRecord=2U*kMaxField+16U;
+bool write_all(int fd,const std::uint8_t* data,std::size_t size);
+void sync_directory(const std::filesystem::path& directory);
 
 std::array<unsigned char,32> load_wal_key() {
     const char* configured=std::getenv("SHARDKV_WAL_KEY_FILE");
