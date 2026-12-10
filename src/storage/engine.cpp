@@ -29,7 +29,7 @@ constexpr std::array<char,4> kSnapshotMagic{'S','K','S','1'};
 constexpr std::array<unsigned char,8> kWalMagic{'S','K','V','W','A','L','2',0};
 constexpr std::size_t kWalNonceSize=12;
 constexpr std::size_t kWalTagSize=16;
-constexpr std::size_t kWalHeaderSize=8;
+constexpr std::size_t kWalHeaderSize=8+12+16;
 constexpr std::size_t kWalFrameOverhead=4+kWalNonceSize+kWalTagSize;
 constexpr std::uint32_t kMaxWalRecord=2U*kMaxField+16U;
 
@@ -54,10 +54,47 @@ std::array<unsigned char,32> load_wal_key() {
     }
     return key;
 }
-void initialize_encrypted_wal(const std::filesystem::path& path) {
+std::array<unsigned char,kWalHeaderSize> make_encrypted_wal_header(
+    const std::array<unsigned char,32>& key) {
+    std::array<unsigned char,kWalHeaderSize> header{};
+    std::copy(kWalMagic.begin(),kWalMagic.end(),header.begin());
+    auto* nonce=header.data()+kWalMagic.size();
+    if(RAND_bytes(nonce,12)!=1) throw std::runtime_error("secure WAL header nonce generation failed");
+    EVP_CIPHER_CTX* raw=EVP_CIPHER_CTX_new();
+    if(!raw) throw std::runtime_error("WAL header authentication context allocation failed");
+    struct Guard { EVP_CIPHER_CTX* p; ~Guard(){EVP_CIPHER_CTX_free(p);} } guard{raw};
+    int produced=0;
+    if(EVP_EncryptInit_ex(raw,EVP_aes_256_gcm(),nullptr,nullptr,nullptr)!=1||
+       EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_IVLEN,12,nullptr)!=1||
+       EVP_EncryptInit_ex(raw,nullptr,nullptr,key.data(),nonce)!=1||
+       EVP_EncryptUpdate(raw,nullptr,&produced,kWalMagic.data(),static_cast<int>(kWalMagic.size()))!=1||
+       EVP_EncryptFinal_ex(raw,nullptr,&produced)!=1||
+       EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_GET_TAG,16,header.data()+20)!=1)
+        throw std::runtime_error("WAL header authentication failed");
+    return header;
+}
+void verify_encrypted_wal_header(const std::array<unsigned char,32>& key,
+                                 const std::uint8_t* header) {
+    if(!std::equal(kWalMagic.begin(),kWalMagic.end(),header))
+        throw std::runtime_error("invalid encrypted WAL magic");
+    EVP_CIPHER_CTX* raw=EVP_CIPHER_CTX_new();
+    if(!raw) throw std::runtime_error("WAL header verification context allocation failed");
+    struct Guard { EVP_CIPHER_CTX* p; ~Guard(){EVP_CIPHER_CTX_free(p);} } guard{raw};
+    int produced=0;unsigned char dummy{};
+    if(EVP_DecryptInit_ex(raw,EVP_aes_256_gcm(),nullptr,nullptr,nullptr)!=1||
+       EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_IVLEN,12,nullptr)!=1||
+       EVP_DecryptInit_ex(raw,nullptr,nullptr,key.data(),header+8)!=1||
+       EVP_DecryptUpdate(raw,nullptr,&produced,kWalMagic.data(),static_cast<int>(kWalMagic.size()))!=1||
+       EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_TAG,16,const_cast<unsigned char*>(header+20))!=1||
+       EVP_DecryptFinal_ex(raw,&dummy,&produced)!=1)
+        throw std::runtime_error("encrypted WAL header authentication failed; key incorrect or header corrupted");
+}
+void initialize_encrypted_wal(const std::filesystem::path& path,
+                              const std::array<unsigned char,32>& key) {
+    const auto header=make_encrypted_wal_header(key);
     const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0600);
     if(fd<0) throw std::system_error(errno,std::generic_category(),"create encrypted WAL");
-    const bool written=write_all(fd,kWalMagic.data(),kWalMagic.size());
+    const bool written=write_all(fd,header.data(),header.size());
     const int sync_result=written?::fsync(fd):-1;
     const int saved=errno;
     const int close_result=::close(fd);
@@ -395,7 +432,7 @@ void Engine::write_snapshot(std::uint64_t wal_boundary) {
 void Engine::recover() {
     if(!std::filesystem::exists(wal_path_)) {
         if(snapshot_wal_boundary_>0) write_snapshot(0);
-        if(wal_encryption_enabled_) initialize_encrypted_wal(wal_path_);
+        if(wal_encryption_enabled_) initialize_encrypted_wal(wal_path_,wal_key_);
         return;
     }
     auto wal_size=std::filesystem::file_size(wal_path_);
@@ -422,6 +459,7 @@ void Engine::recover() {
     }
     if(encrypted) {
         if(wal_size<kWalHeaderSize) throw std::runtime_error("truncated encrypted WAL header");
+        verify_encrypted_wal_header(wal_key_,magic.data());
         if(snapshot_wal_boundary_!=0&&snapshot_wal_boundary_<kWalHeaderSize)
             throw std::runtime_error("snapshot WAL boundary points inside encrypted WAL header");
         std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),{});
