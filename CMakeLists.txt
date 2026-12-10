@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS SSL Crypto)
 
 add_library(shardkv
     src/storage/engine.cpp
@@ -19,6 +20,7 @@ add_library(shardkv
     src/replication/raft_node.cpp
     src/replication/raft_election_timer.cpp
     src/replication/raft_replication_progress.cpp
+    src/replication/raft_tls.cpp
     src/replication/raft_rpc.cpp
     src/replication/raft_runtime.cpp
     src/replication/raft_log.cpp
@@ -33,7 +35,7 @@ add_library(shardkv
     src/routing/rebalancer.cpp
 )
 target_include_directories(shardkv PUBLIC include)
-target_link_libraries(shardkv PUBLIC Threads::Threads)
+target_link_libraries(shardkv PUBLIC Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
 target_compile_options(shardkv PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(shardkv-server src/network/server.cpp)
@@ -62,6 +64,9 @@ if(BUILD_TESTING)
     target_compile_definitions(shardkv-tests PRIVATE SHARDKV_ENABLE_TEST_HOOKS)
     target_link_libraries(shardkv-tests PRIVATE shardkv)
     add_test(NAME shardkv-tests COMMAND shardkv-tests)
+    add_executable(shardkv-raft-tls-tests tests/raft_tls_tests.cpp)
+    target_link_libraries(shardkv-raft-tls-tests PRIVATE shardkv)
+    add_test(NAME shardkv-raft-tls-tests COMMAND shardkv-raft-tls-tests)
 endif()
 
 option(SHARDKV_BUILD_BENCHMARKS "Build the standalone storage benchmark" OFF)
