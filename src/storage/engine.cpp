@@ -26,6 +26,8 @@
 namespace shardkv {
 namespace {
 constexpr std::uint32_t kMaxField = 16U * 1024U * 1024U;
+constexpr std::uint64_t kMaxSnapshotBytes = 512ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kMaxWalBytes = 1024ULL * 1024ULL * 1024ULL;
 constexpr std::array<char,4> kSnapshotMagic{'S','K','S','1'};
 constexpr std::array<unsigned char,8> kEncryptedSnapshotMagic{'S','K','V','S','N','P','2',0};
 constexpr std::size_t kSnapshotNonceSize=12;
@@ -402,12 +404,16 @@ void atomic_write(const std::filesystem::path& path,const std::vector<std::uint8
     if(fd<0) throw std::system_error(errno,std::generic_category(),"open temporary file");
     if(::fchmod(fd,mode)<0) { const int saved=errno;::close(fd);throw std::system_error(saved,std::generic_category(),"restrict temporary file permissions"); }
     const bool written=write_all(fd,bytes.data(),bytes.size());
+    const int write_error=errno;
     const int sync_result=written?::fsync(fd):-1;
-    const int saved=errno;
-    ::close(fd);
-    if(!written||sync_result<0) {
+    const int sync_error=errno;
+    const int close_result=::close(fd);
+    const int close_error=errno;
+    if(!written||sync_result<0||close_result<0) {
         std::filesystem::remove(temp);
-        throw std::system_error(saved,std::generic_category(),"write/fsync temporary file");
+        const int error=!written?write_error:(sync_result<0?sync_error:close_error);
+        throw std::system_error(error?error:EIO,std::generic_category(),
+                                "write/fsync/close temporary file");
     }
     if(::rename(temp.c_str(),path.c_str())<0) {
         const int rename_error=errno;
@@ -523,18 +529,46 @@ bool Engine::erase(std::string key) {
 }
 
 void Engine::load_snapshot() {
-    std::ifstream in(snapshot_path_,std::ios::binary);
-    if(!in)return;
-    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),{});
+    const int fd=::open(snapshot_path_.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(fd<0) {
+        if(errno==ENOENT) return;
+        throw std::system_error(errno,std::generic_category(),"open snapshot for recovery");
+    }
+    struct stat st{};
+    if(::fstat(fd,&st)<0) {
+        const int saved=errno;::close(fd);
+        throw std::system_error(saved,std::generic_category(),"stat snapshot for recovery");
+    }
+    if(!S_ISREG(st.st_mode)||st.st_size<0) {
+        ::close(fd);
+        throw std::runtime_error("snapshot is not a regular file");
+    }
+    if(static_cast<std::uint64_t>(st.st_size)>kMaxSnapshotBytes) {
+        ::close(fd);
+        throw std::length_error("snapshot exceeds configured recovery size limit");
+    }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(st.st_size));
+    std::size_t loaded=0;
+    while(loaded<bytes.size()) {
+        const auto n=::read(fd,bytes.data()+loaded,bytes.size()-loaded);
+        if(n<0&&errno==EINTR) continue;
+        if(n<=0) {
+            const int saved=n<0?errno:EIO;::close(fd);
+            throw std::system_error(saved,std::generic_category(),"read snapshot for recovery");
+        }
+        loaded+=static_cast<std::size_t>(n);
+    }
+    if(::close(fd)<0)
+        throw std::system_error(errno,std::generic_category(),"close snapshot after recovery read");
+
     const bool encrypted_snapshot=bytes.size()>=kEncryptedSnapshotMagic.size()&&
         std::equal(kEncryptedSnapshotMagic.begin(),kEncryptedSnapshotMagic.end(),bytes.begin());
+    if(wal_encryption_enabled_&&!encrypted_snapshot)
+        throw std::runtime_error("plaintext snapshot refused while encryption is enabled; perform an explicit offline snapshot migration");
     if(encrypted_snapshot) {
         if(!wal_encryption_enabled_)
             throw std::runtime_error("encrypted snapshot requires SHARDKV_WAL_KEY_FILE");
         bytes=decrypt_snapshot(wal_key_,bytes);
-    } else if(wal_encryption_enabled_) {
-        // A valid legacy snapshot can be migrated atomically after parsing. Its
-        // WAL boundary is preserved, so recovery never skips or replays data.
     }
 
     if(bytes.size()>=4&&std::equal(kSnapshotMagic.begin(),kSnapshotMagic.end(),bytes.begin())) {
@@ -554,12 +588,11 @@ void Engine::load_snapshot() {
             values_[std::move(key)]=std::move(value);
         }
         if(offset!=payload_end) throw std::runtime_error("snapshot has trailing bytes");
-        if(wal_encryption_enabled_&&!encrypted_snapshot)
-            write_snapshot(snapshot_wal_boundary_);
         return;
     }
 
-    // Backward-compatible reader for the original length-prefixed snapshot.
+    if(wal_encryption_enabled_)
+        throw std::runtime_error("legacy plaintext snapshot refused while encryption is enabled");
     std::size_t offset=0;
     while(offset<bytes.size()) {
         std::string key,value;
@@ -569,8 +602,6 @@ void Engine::load_snapshot() {
         values_[std::move(key)]=std::move(value);
     }
     snapshot_wal_boundary_=0;
-    if(wal_encryption_enabled_&&!encrypted_snapshot)
-        write_snapshot(snapshot_wal_boundary_);
 }
 
 void Engine::write_snapshot(std::uint64_t wal_boundary) {
@@ -597,12 +628,16 @@ void Engine::recover() {
         return;
     }
     auto wal_size=std::filesystem::file_size(wal_path_);
+    if(wal_size>kMaxWalBytes)
+        throw std::length_error("WAL exceeds configured recovery size limit");
     if(snapshot_wal_boundary_>wal_size) {
         // A flush may have truncated the WAL before publishing its zero boundary.
         // No new writes are accepted until this repair is durable.
         write_snapshot(0);
     }
     wal_size=std::filesystem::file_size(wal_path_);
+    if(wal_size>kMaxWalBytes)
+        throw std::length_error("WAL exceeds configured recovery size limit");
     std::ifstream in(wal_path_,std::ios::binary);
     if(!in) throw std::runtime_error("cannot open WAL for recovery");
     std::array<unsigned char,kWalHeaderSize> header{};
