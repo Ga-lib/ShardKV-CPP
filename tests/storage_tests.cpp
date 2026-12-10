@@ -20,7 +20,8 @@
 #include "shardkv/replication/transport.hpp"
 #include "shardkv/routing/partitioner.hpp"
 #include "shardkv/routing/rebalancer.hpp"
-#include "shardkv/storage/engine.hpp"\n#include "shardkv/backup/backup.hpp"
+#include "shardkv/storage/engine.hpp"
+#include "shardkv/backup/backup.hpp"
 
 #include <array>
 #include <atomic>
