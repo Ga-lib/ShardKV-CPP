@@ -408,7 +408,7 @@ inline void atomic_replace_storage_file(const std::filesystem::path& path,
                                         const std::vector<std::uint8_t>& bytes) {
     const auto parent=path.parent_path().empty()?std::filesystem::path("."):path.parent_path();
     const auto temp=path.string()+".rotate.tmp."+std::to_string(::getpid());
-    const int fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+    int fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
     if(fd<0)throw std::system_error(errno,std::generic_category(),"create storage rotation generation");
     bool published=false;
     try {
@@ -420,7 +420,8 @@ inline void atomic_replace_storage_file(const std::filesystem::path& path,
             offset+=static_cast<std::size_t>(n);
         }
         if(::fsync(fd)<0)throw std::system_error(errno,std::generic_category(),"fsync storage rotation generation");
-        if(::close(fd)<0)throw std::system_error(errno,std::generic_category(),"close storage rotation generation");
+        const int close_result=::close(fd);const int close_error=errno;fd=-1;
+        if(close_result<0)throw std::system_error(close_error,std::generic_category(),"close storage rotation generation");
         if(::rename(temp.c_str(),path.c_str())<0)throw std::system_error(errno,std::generic_category(),"publish storage rotation generation");
         published=true;
         const int dir=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
@@ -429,7 +430,7 @@ inline void atomic_replace_storage_file(const std::filesystem::path& path,
         if(sync<0)throw std::system_error(saved,std::generic_category(),"fsync storage directory after rotation");
         if(close<0)throw std::system_error(errno,std::generic_category(),"close storage directory after rotation");
     } catch(...) {
-        if(!published){(void)::close(fd);(void)::unlink(temp.c_str());}
+        if(!published){if(fd>=0)(void)::close(fd);(void)::unlink(temp.c_str());}
         throw;
     }
 }
