@@ -3796,7 +3796,7 @@ int main() {
                 std::ifstream in(encrypted_raft_path,std::ios::binary);
                 encrypted_raft_bytes.assign(std::istreambuf_iterator<char>(in),{});
             }
-            const std::array<unsigned char,8> raft_magic{'S','K','V','R','L','O','G','1'};
+            const std::array<unsigned char,8> raft_magic{'S','K','V','R','L','O','G','2'};
             require(encrypted_raft_bytes.size()>60&&
                     std::equal(raft_magic.begin(),raft_magic.end(),encrypted_raft_bytes.begin()),
                     "Raft log must use the versioned authenticated encryption envelope");
@@ -3904,7 +3904,7 @@ int main() {
                 std::ifstream in(encrypted_snapshot_path,std::ios::binary);
                 encrypted_snapshot_bytes.assign(std::istreambuf_iterator<char>(in),{});
             }
-            const std::array<unsigned char,8> raft_snapshot_magic{'S','K','V','R','S','N','P','1'};
+            const std::array<unsigned char,8> raft_snapshot_magic{'S','K','V','R','S','N','P','2'};
             require(encrypted_snapshot_bytes.size()>92&&
                     std::equal(raft_snapshot_magic.begin(),raft_snapshot_magic.end(),encrypted_snapshot_bytes.begin()),
                     "Raft snapshot must use the versioned authenticated encryption envelope");
