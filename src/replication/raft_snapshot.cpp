@@ -140,7 +140,7 @@ void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
     detail::UniqueFd fd(::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
     if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft snapshot");
     try {
-        write_all(fd.get(),stored.data(),stored.size());
+        write_all(fd.get(),bytes.data(),bytes.size());
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
         test_hooks::maybe_fail(test_hooks::FailurePoint::Fsync, "injected Raft snapshot fsync failure");
 #endif
