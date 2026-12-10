@@ -33,6 +33,7 @@ constexpr std::size_t kWalTagSize=16;
 constexpr std::size_t kWalHeaderSize=8+16+16;
 constexpr std::size_t kWalFrameOverhead=4+8+kWalNonceSize+kWalTagSize;
 constexpr std::uint32_t kMaxWalRecord=2U*kMaxField+16U;
+void append_u64(std::vector<std::uint8_t>& out,std::uint64_t value);
 bool write_all(int fd,const std::uint8_t* data,std::size_t size);
 void sync_directory(const std::filesystem::path& directory);
 
