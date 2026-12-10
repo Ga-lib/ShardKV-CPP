@@ -18,6 +18,7 @@
 #include "shardkv/replication/leader_node.hpp"
 #include "shardkv/replication/replica_log.hpp"
 #include "shardkv/replication/detail/encrypted_file.hpp"
+#include "shardkv/replication/detail/encrypted_file.hpp"
 #include "shardkv/replication/transport.hpp"
 #include "shardkv/routing/partitioner.hpp"
 #include "shardkv/routing/rebalancer.hpp"
@@ -4636,6 +4637,65 @@ int main() {
                 shardkv::replication::ReplicaLog recovered(after_path,engine);
                 require(recovered.generation()==1&&recovered.last_sequence()==3,
                         "historical key retirement must succeed only after a durable active-key generation is recovered");
+            }
+            {
+                namespace enc=shardkv::replication::detail;
+                std::array<unsigned char,32> old_master{},new_master{};
+                if(::setenv("SHARDKV_WAL_KEY_FILE",old_key_path.c_str(),1)<0||
+                   !enc::load_storage_key(old_master))throw std::runtime_error("load old storage test key");
+                if(::setenv("SHARDKV_WAL_KEY_FILE",new_key_path.c_str(),1)<0||
+                   !enc::load_storage_key(new_master))throw std::runtime_error("load new storage test key");
+                enc::StorageKeyring both;
+                both.keys.emplace("key-old",old_master);
+                both.keys.emplace("key-new",new_master);
+                both.active_id="key-new";both.enabled=true;
+                const std::array<std::uint8_t,8> old_magic{'T','E','S','T','S','T','O','1'};
+                const std::array<std::uint8_t,8> new_magic{'T','E','S','T','S','T','O','2'};
+                const std::string secret="rotation-secret-never-on-disk";
+                const std::vector<std::uint8_t> plain(secret.begin(),secret.end());
+                const auto rotation_path=root/"storage-generation-rotation.bin";
+                auto old_envelope=enc::encrypt_storage_file_keyed(old_master,"key-old",4,new_magic,
+                    "ShardKV test generation rotation",plain);
+                {std::ofstream out(rotation_path,std::ios::binary|std::ios::trunc);out.write(
+                    reinterpret_cast<const char*>(old_envelope.data()),static_cast<std::streamsize>(old_envelope.size()));}
+                const auto opened=enc::decrypt_and_rotate_storage_file(rotation_path,both,old_magic,new_magic,
+                    "ShardKV test generation rotation",old_envelope,1024);
+                require(opened.plaintext==plain&&opened.key_id=="key-new"&&opened.generation==5,
+                    "storage recovery must re-encrypt historical key IDs into a new active generation");
+                std::vector<std::uint8_t> rotated;{std::ifstream in(rotation_path,std::ios::binary);rotated.assign(std::istreambuf_iterator<char>(in),{});}
+                require(rotated.size()>20&&std::string(rotated.begin()+10,rotated.begin()+17)=="key-new"&&
+                    std::string(rotated.begin(),rotated.end()).find(secret)==std::string::npos,
+                    "rotated generation must persist its key ID and keep plaintext secret out of storage");
+                enc::StorageKeyring active_only;
+                active_only.keys.emplace("key-new",new_master);active_only.active_id="key-new";active_only.enabled=true;
+                const auto active_recovered=enc::decrypt_and_rotate_storage_file(rotation_path,active_only,
+                    old_magic,new_magic,"ShardKV test generation rotation",rotated,1024);
+                require(active_recovered.plaintext==plain&&active_recovered.generation==5,
+                    "new generation must recover with only the active key after successful rotation");
+
+                const auto interrupted_path=root/"storage-generation-interrupted.bin";
+                auto old_again=enc::encrypt_storage_file_keyed(old_master,"key-old",9,new_magic,
+                    "ShardKV test generation rotation",plain);
+                {std::ofstream out(interrupted_path,std::ios::binary|std::ios::trunc);out.write(
+                    reinterpret_cast<const char*>(old_again.data()),static_cast<std::streamsize>(old_again.size()));}
+                if(::setenv("SHARDKV_TEST_STORAGE_ROTATION_FAIL_AFTER_RENAME","1",1)<0)
+                    throw std::runtime_error("enable storage rotation crash hook");
+                bool interrupted=false;
+                try{(void)enc::decrypt_and_rotate_storage_file(interrupted_path,both,old_magic,new_magic,
+                    "ShardKV test generation rotation",old_again,1024);}
+                catch(const std::runtime_error&){interrupted=true;}
+                if(::unsetenv("SHARDKV_TEST_STORAGE_ROTATION_FAIL_AFTER_RENAME")<0)
+                    throw std::runtime_error("disable storage rotation crash hook");
+                require(interrupted,"fault injection must interrupt rotation after atomic generation rename");
+                std::vector<std::uint8_t> after_interruption;
+                {std::ifstream in(interrupted_path,std::ios::binary);after_interruption.assign(
+                    std::istreambuf_iterator<char>(in),{});}
+                const auto restarted=enc::decrypt_and_rotate_storage_file(interrupted_path,both,old_magic,new_magic,
+                    "ShardKV test generation rotation",after_interruption,1024);
+                require(restarted.plaintext==plain&&restarted.key_id=="key-new"&&restarted.generation==10,
+                    "restart after interrupted rotation must recover the complete published generation");
+                OPENSSL_cleanse(old_master.data(),old_master.size());
+                OPENSSL_cleanse(new_master.data(),new_master.size());
             }
             if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0)throw std::runtime_error("unset ReplicaLog keyring");
             if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)throw std::runtime_error("unset legacy Engine encryption key");
