@@ -4054,6 +4054,165 @@ int main() {
                 require(state.current_term==3&&state.voted_for==std::string("legacy-vote"),
                         "legacy plaintext Raft metadata must remain readable when encryption is disabled");
             }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for Raft commit-index encryption tests");
+            const auto encrypted_commit_path=root/"encrypted-raft-commit"/"commit.bin";
+            {
+                shardkv::replication::RaftCommitIndexStore commit(encrypted_commit_path);
+                commit.persist(11);
+            }
+            std::vector<unsigned char> encrypted_commit_bytes;
+            {
+                std::ifstream in(encrypted_commit_path,std::ios::binary);
+                encrypted_commit_bytes.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> commit_magic{'S','K','V','R','I','D','X','1'};
+            require(encrypted_commit_bytes.size()>60&&
+                    std::equal(commit_magic.begin(),commit_magic.end(),encrypted_commit_bytes.begin()),
+                    "Raft commit/applied index must use the authenticated encryption envelope");
+            {
+                shardkv::replication::RaftCommitIndexStore recovered(encrypted_commit_path);
+                require(recovered.value()==11,
+                        "encrypted Raft commit/applied index must survive restart");
+            }
+            const auto commit_before_failure=encrypted_commit_bytes;
+            {
+                shardkv::replication::RaftCommitIndexStore commit(encrypted_commit_path);
+                shardkv::replication::test_hooks::fail_next(
+                    shardkv::replication::test_hooks::FailurePoint::ShortWrite);
+                bool short_write_rejected=false;
+                try { commit.persist(12); }
+                catch(const std::system_error&) { short_write_rejected=true; }
+                require(short_write_rejected,
+                        "injected short write must abort encrypted Raft commit-index publication");
+            }
+            {
+                std::ifstream in(encrypted_commit_path,std::ios::binary);
+                const std::vector<unsigned char> after(
+                    std::istreambuf_iterator<char>(in),{});
+                require(after==commit_before_failure,
+                        "failed encrypted commit-index publication must preserve the previous durable file");
+                shardkv::replication::RaftCommitIndexStore recovered(encrypted_commit_path);
+                require(recovered.value()==11,
+                        "restart after failed encrypted commit-index publication must recover old index");
+            }
+            const auto tampered_commit_path=root/"encrypted-raft-commit-tampered.bin";
+            std::filesystem::copy_file(encrypted_commit_path,tampered_commit_path);
+            {
+                std::fstream file(tampered_commit_path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt encrypted commit-index tag");
+            }
+            bool commit_tamper_rejected=false;
+            try { shardkv::replication::RaftCommitIndexStore invalid(tampered_commit_path); }
+            catch(const std::runtime_error&) { commit_tamper_rejected=true; }
+            require(commit_tamper_rejected,"encrypted commit-index authentication failure must stop recovery");
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch commit-index test key");
+            bool commit_wrong_key_rejected=false;
+            try { shardkv::replication::RaftCommitIndexStore invalid(encrypted_commit_path); }
+            catch(const std::runtime_error&) { commit_wrong_key_rejected=true; }
+            require(commit_wrong_key_rejected,"encrypted commit index must reject an incorrect key");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for missing commit-index key test");
+            bool commit_missing_key_rejected=false;
+            try { shardkv::replication::RaftCommitIndexStore invalid(encrypted_commit_path); }
+            catch(const std::runtime_error&) { commit_missing_key_rejected=true; }
+            require(commit_missing_key_rejected,"encrypted commit index must never fall back without its key");
+            const auto legacy_commit_path=root/"legacy-raft-commit"/"commit.bin";
+            {
+                shardkv::replication::RaftCommitIndexStore legacy(legacy_commit_path);
+                legacy.persist(4);
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for legacy commit-index compatibility test");
+            bool legacy_commit_rejected=false;
+            try { shardkv::replication::RaftCommitIndexStore invalid(legacy_commit_path); }
+            catch(const std::runtime_error&) { legacy_commit_rejected=true; }
+            require(legacy_commit_rejected,
+                    "encrypted mode must refuse plaintext commit indexes until explicit offline migration");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for legacy commit-index compatibility test");
+            {
+                shardkv::replication::RaftCommitIndexStore legacy(legacy_commit_path);
+                require(legacy.value()==4,
+                        "legacy plaintext commit indexes must remain readable when encryption is disabled");
+            }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for Raft configuration encryption tests");
+            const auto encrypted_config_path=root/"encrypted-raft-config"/"configuration.bin";
+            {
+                shardkv::replication::RaftConfigurationStore config_store(encrypted_config_path);
+                shardkv::replication::RaftConfiguration config({"node-alpha","node-beta"});
+                config.add_learner("learner-secret","127.0.0.1",8123);
+                config_store.persist(config);
+            }
+            std::vector<unsigned char> encrypted_config_bytes;
+            {
+                std::ifstream in(encrypted_config_path,std::ios::binary);
+                encrypted_config_bytes.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> config_magic{'S','K','V','R','C','F','G','1'};
+            require(encrypted_config_bytes.size()>60&&
+                    std::equal(config_magic.begin(),config_magic.end(),encrypted_config_bytes.begin()),
+                    "Raft membership configuration must use the authenticated encryption envelope");
+            const std::string config_disk(encrypted_config_bytes.begin(),encrypted_config_bytes.end());
+            require(config_disk.find("node-alpha")==std::string::npos&&
+                    config_disk.find("learner-secret")==std::string::npos,
+                    "encrypted Raft configuration must not expose voter or learner identities");
+            {
+                shardkv::replication::RaftConfigurationStore recovered(encrypted_config_path);
+                const auto config=recovered.configuration();
+                require(config.members()==std::set<std::string>({"node-alpha","node-beta"})&&
+                        config.learners().contains("learner-secret"),
+                        "encrypted Raft configuration must preserve voters and learner endpoints after restart");
+            }
+            const auto tampered_config_path=root/"encrypted-raft-config-tampered.bin";
+            std::filesystem::copy_file(encrypted_config_path,tampered_config_path);
+            {
+                std::fstream file(tampered_config_path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt encrypted Raft config tag");
+            }
+            bool config_tamper_rejected=false;
+            try { shardkv::replication::RaftConfigurationStore invalid(tampered_config_path); }
+            catch(const std::runtime_error&) { config_tamper_rejected=true; }
+            require(config_tamper_rejected,"encrypted Raft configuration authentication failure must stop recovery");
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch Raft configuration test key");
+            bool config_wrong_key_rejected=false;
+            try { shardkv::replication::RaftConfigurationStore invalid(encrypted_config_path); }
+            catch(const std::runtime_error&) { config_wrong_key_rejected=true; }
+            require(config_wrong_key_rejected,"encrypted Raft configuration must reject an incorrect key");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for missing Raft configuration key test");
+            bool config_missing_key_rejected=false;
+            try { shardkv::replication::RaftConfigurationStore invalid(encrypted_config_path); }
+            catch(const std::runtime_error&) { config_missing_key_rejected=true; }
+            require(config_missing_key_rejected,"encrypted Raft configuration must never fall back without its key");
+            const auto legacy_config_path=root/"legacy-raft-config"/"configuration.bin";
+            {
+                shardkv::replication::RaftConfigurationStore legacy(legacy_config_path);
+                legacy.persist(shardkv::replication::RaftConfiguration({"legacy-node"}));
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for legacy Raft config compatibility test");
+            bool legacy_config_rejected=false;
+            try { shardkv::replication::RaftConfigurationStore invalid(legacy_config_path); }
+            catch(const std::runtime_error&) { legacy_config_rejected=true; }
+            require(legacy_config_rejected,
+                    "encrypted mode must refuse plaintext Raft configurations until explicit offline migration");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for legacy Raft config compatibility test");
+            {
+                shardkv::replication::RaftConfigurationStore legacy(legacy_config_path);
+                require(legacy.configuration().members()==std::set<std::string>({"legacy-node"}),
+                        "legacy plaintext Raft configurations must remain readable when encryption is disabled");
+            }
         }
 
         {
