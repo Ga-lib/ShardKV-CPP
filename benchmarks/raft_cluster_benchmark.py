@@ -11,6 +11,47 @@ import tempfile
 import time
 
 
+def create_tls_material(root, node_ids):
+    """Create short-lived test certificates for a real three-node mTLS run."""
+    ca_key = root / "raft-test-ca.key"
+    ca_cert = root / "raft-test-ca.crt"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(ca_key), "-out", str(ca_cert), "-days", "2",
+         "-subj", "/CN=ShardKV-Raft-Benchmark-CA"],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    materials = {}
+    for node_id in node_ids:
+        key = root / f"{node_id}.key"
+        csr = root / f"{node_id}.csr"
+        cert = root / f"{node_id}.crt"
+        ext = root / f"{node_id}.ext"
+        subprocess.run(
+            ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(key), "-out", str(csr), "-subj", f"/CN={node_id}"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ext.write_text(
+            "basicConstraints=critical,CA:FALSE\\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\\n"
+            "extendedKeyUsage=clientAuth,serverAuth\\n"
+            f"subjectAltName=URI:spiffe://shardkv/raft/node/{node_id}\\n",
+            encoding="utf-8")
+        subprocess.run(
+            ["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca_cert),
+             "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(cert),
+             "-days", "2", "-sha256", "-extfile", str(ext)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.chmod(key, 0o600)
+        env = os.environ.copy()
+        env.update({
+            "SHARDKV_RAFT_TLS_CA": str(ca_cert),
+            "SHARDKV_RAFT_TLS_CERT": str(cert),
+            "SHARDKV_RAFT_TLS_KEY": str(key),
+        })
+        materials[node_id] = env
+    return materials
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -105,6 +146,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="shardkv-raft-bench-") as root:
         root = pathlib.Path(root)
         nodes = []
+        node_ids = [f"bench-{index}" for index in range(3)]
+        tls_environments = create_tls_material(root, node_ids)
         for index in range(3):
             nodes.append({
                 "id": f"bench-{index}",
@@ -120,7 +163,7 @@ def main():
                        str(node["client"]), str(node["raft"]), *peers]
             log_file = open(node["log"], "w", encoding="utf-8")
             node["process"] = subprocess.Popen(
-                command, stdout=log_file, stderr=subprocess.STDOUT)
+                command, stdout=log_file, stderr=subprocess.STDOUT,\n                env=tls_environments[node["id"]])
             node["log_file"] = log_file
 
         samples_us = []
