@@ -14,12 +14,149 @@
 #include <string>
 #include <system_error>
 #include <unistd.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/crypto.h>
+#include <sys/stat.h>
+#include <cstdlib>
 #include <vector>
 
 namespace shardkv {
 namespace {
 constexpr std::uint32_t kMaxField = 16U * 1024U * 1024U;
 constexpr std::array<char,4> kSnapshotMagic{'S','K','S','1'};
+
+constexpr std::array<unsigned char,8> kWalMagic{'S','K','V','W','A','L','2',0};
+constexpr std::size_t kWalNonceSize=12;
+constexpr std::size_t kWalTagSize=16;
+constexpr std::size_t kWalHeaderSize=8;
+constexpr std::size_t kWalFrameOverhead=4+kWalNonceSize+kWalTagSize;
+constexpr std::uint32_t kMaxWalRecord=2U*kMaxField+16U;
+
+std::array<unsigned char,32> load_wal_key() {
+    const char* configured=std::getenv("SHARDKV_WAL_KEY_FILE");
+    if(!configured||!*configured) return {};
+    const int fd=::open(configured,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0) throw std::system_error(errno,std::generic_category(),"open WAL encryption key");
+    struct Guard { int fd; ~Guard(){if(fd>=0)::close(fd);} } guard{fd};
+    struct stat st{};
+    if(::fstat(fd,&st)<0) throw std::system_error(errno,std::generic_category(),"stat WAL encryption key");
+    if(!S_ISREG(st.st_mode)||st.st_uid!=::geteuid()||(st.st_mode&0077)!=0||
+       st.st_nlink!=1||st.st_size!=32)
+        throw std::runtime_error("WAL key must be a 32-byte regular file owned by this user with mode 0600 or stricter");
+    std::array<unsigned char,32> key{};
+    std::size_t offset=0;
+    while(offset<key.size()) {
+        const auto n=::read(fd,key.data()+offset,key.size()-offset);
+        if(n<0&&errno==EINTR) continue;
+        if(n<=0) throw std::runtime_error("cannot read complete WAL encryption key");
+        offset+=static_cast<std::size_t>(n);
+    }
+    return key;
+}
+void initialize_encrypted_wal(const std::filesystem::path& path) {
+    const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0600);
+    if(fd<0) throw std::system_error(errno,std::generic_category(),"create encrypted WAL");
+    const bool written=write_all(fd,kWalMagic.data(),kWalMagic.size());
+    const int sync_result=written?::fsync(fd):-1;
+    const int saved=errno;
+    const int close_result=::close(fd);
+    if(!written||sync_result<0||close_result<0) {
+        const int error=saved?saved:EIO;
+        throw std::system_error(error,std::generic_category(),"initialize encrypted WAL");
+    }
+    sync_directory(path.parent_path());
+}
+std::vector<std::uint8_t> encrypt_wal_record(
+    const std::array<unsigned char,32>& key,const std::vector<std::uint8_t>& plain) {
+    if(plain.empty()||plain.size()>kMaxWalRecord)
+        throw std::length_error("WAL record exceeds encrypted frame limit");
+    const auto length=static_cast<std::uint32_t>(plain.size());
+    std::array<unsigned char,4> length_bytes{
+        static_cast<unsigned char>(length>>24U),static_cast<unsigned char>(length>>16U),
+        static_cast<unsigned char>(length>>8U),static_cast<unsigned char>(length)};
+    std::array<unsigned char,kWalNonceSize> nonce{};
+    if(RAND_bytes(nonce.data(),static_cast<int>(nonce.size()))!=1)
+        throw std::runtime_error("secure WAL nonce generation failed");
+    std::vector<std::uint8_t> frame;
+    frame.reserve(kWalFrameOverhead+plain.size());
+    frame.insert(frame.end(),length_bytes.begin(),length_bytes.end());
+    frame.insert(frame.end(),nonce.begin(),nonce.end());
+    EVP_CIPHER_CTX* raw=EVP_CIPHER_CTX_new();
+    if(!raw) throw std::runtime_error("WAL AES-GCM context allocation failed");
+    struct Guard { EVP_CIPHER_CTX* p; ~Guard(){EVP_CIPHER_CTX_free(p);} } guard{raw};
+    int produced=0;
+    if(EVP_EncryptInit_ex(raw,EVP_aes_256_gcm(),nullptr,nullptr,nullptr)!=1||
+       EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_IVLEN,static_cast<int>(nonce.size()),nullptr)!=1||
+       EVP_EncryptInit_ex(raw,nullptr,nullptr,key.data(),nonce.data())!=1)
+        throw std::runtime_error("WAL AES-GCM initialization failed");
+    std::array<unsigned char,12> aad{};
+    std::copy(kWalMagic.begin(),kWalMagic.end(),aad.begin());
+    std::copy(length_bytes.begin(),length_bytes.end(),aad.begin()+8);
+    if(EVP_EncryptUpdate(raw,nullptr,&produced,aad.data(),static_cast<int>(aad.size()))!=1)
+        throw std::runtime_error("WAL AES-GCM AAD setup failed");
+    const auto cipher_offset=frame.size();
+    frame.resize(cipher_offset+plain.size()+kWalTagSize);
+    int cipher_size=0;
+    if(EVP_EncryptUpdate(raw,frame.data()+cipher_offset,&cipher_size,
+                         plain.data(),static_cast<int>(plain.size()))!=1)
+        throw std::runtime_error("WAL AES-GCM encryption failed");
+    int final_size=0;
+    if(EVP_EncryptFinal_ex(raw,frame.data()+cipher_offset+cipher_size,&final_size)!=1||
+       cipher_size+final_size!=static_cast<int>(plain.size()))
+        throw std::runtime_error("WAL AES-GCM finalization failed");
+    if(EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_GET_TAG,static_cast<int>(kWalTagSize),
+                           frame.data()+cipher_offset+plain.size())!=1)
+        throw std::runtime_error("WAL AES-GCM tag extraction failed");
+    return frame;
+}
+std::vector<std::uint8_t> decrypt_wal_record(
+    const std::array<unsigned char,32>& key,const std::uint8_t* frame,std::size_t frame_size) {
+    if(frame_size<kWalFrameOverhead) throw std::runtime_error("truncated encrypted WAL frame");
+    const std::uint32_t length=(static_cast<std::uint32_t>(frame[0])<<24U)|
+        (static_cast<std::uint32_t>(frame[1])<<16U)|
+        (static_cast<std::uint32_t>(frame[2])<<8U)|frame[3];
+    if(length==0||length>kMaxWalRecord||frame_size!=kWalFrameOverhead+length)
+        throw std::runtime_error("invalid encrypted WAL frame length");
+    const auto* nonce=frame+4;
+    const auto* cipher=frame+4+kWalNonceSize;
+    const auto* tag=cipher+length;
+    std::array<unsigned char,12> aad{};
+    std::copy(kWalMagic.begin(),kWalMagic.end(),aad.begin());
+    std::copy(frame,frame+4,aad.begin()+8);
+    EVP_CIPHER_CTX* raw=EVP_CIPHER_CTX_new();
+    if(!raw) throw std::runtime_error("WAL AES-GCM context allocation failed");
+    struct Guard { EVP_CIPHER_CTX* p; ~Guard(){EVP_CIPHER_CTX_free(p);} } guard{raw};
+    int produced=0;
+    if(EVP_DecryptInit_ex(raw,EVP_aes_256_gcm(),nullptr,nullptr,nullptr)!=1||
+       EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_IVLEN,static_cast<int>(kWalNonceSize),nullptr)!=1||
+       EVP_DecryptInit_ex(raw,nullptr,nullptr,key.data(),nonce)!=1||
+       EVP_DecryptUpdate(raw,nullptr,&produced,aad.data(),static_cast<int>(aad.size()))!=1)
+        throw std::runtime_error("WAL AES-GCM initialization failed");
+    std::vector<std::uint8_t> plain(length);
+    int plain_size=0;
+    if(EVP_DecryptUpdate(raw,plain.data(),&plain_size,cipher,static_cast<int>(length))!=1||
+       EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_TAG,static_cast<int>(kWalTagSize),
+                           const_cast<unsigned char*>(tag))!=1)
+        throw std::runtime_error("WAL AES-GCM decryption setup failed");
+    int final_size=0;
+    if(EVP_DecryptFinal_ex(raw,plain.data()+plain_size,&final_size)!=1||
+       plain_size+final_size!=static_cast<int>(length))
+        throw std::runtime_error("encrypted WAL authentication failed; refusing recovery");
+    return plain;
+}
+void truncate_wal_tail(const std::filesystem::path& path,std::uint64_t offset) {
+    const int fd=::open(path.c_str(),O_WRONLY|O_CLOEXEC);
+    if(fd<0) throw std::system_error(errno,std::generic_category(),"open encrypted WAL for tail repair");
+    if(::ftruncate(fd,static_cast<off_t>(offset))<0) {
+        const int saved=errno;::close(fd);
+        throw std::system_error(saved,std::generic_category(),"truncate incomplete encrypted WAL tail");
+    }
+    const int sync_result=::fsync(fd);const int saved=errno;const int close_result=::close(fd);
+    if(sync_result<0||close_result<0)
+        throw std::system_error(saved?saved:EIO,std::generic_category(),"fsync repaired encrypted WAL");
+}
+
 
 void append_u32(std::vector<std::uint8_t>& out, std::uint32_t value) {
     for (int shift=24; shift>=0; shift-=8)
@@ -119,6 +256,8 @@ Engine::Engine(std::filesystem::path directory)
     : directory_(std::move(directory)),
       wal_path_(directory_/"wal.log"),
       snapshot_path_(directory_/"snapshot.sst") {
+    wal_key_=load_wal_key();
+    wal_encryption_enabled_=std::getenv("SHARDKV_WAL_KEY_FILE")!=nullptr && *std::getenv("SHARDKV_WAL_KEY_FILE")!='\0';
     std::filesystem::create_directories(directory_);
     const auto lock_path = directory_ / ".shardkv.lock";
     directory_lock_fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0644);
@@ -144,6 +283,7 @@ Engine::Engine(std::filesystem::path directory)
 }
 
 Engine::~Engine() {
+    OPENSSL_cleanse(wal_key_.data(),wal_key_.size());
     if (directory_lock_fd_ >= 0) {
         (void)::flock(directory_lock_fd_, LOCK_UN);
         (void)::close(directory_lock_fd_);
@@ -158,6 +298,19 @@ void Engine::append_wal(Op op,std::string_view key,std::string_view value) {
     record.push_back(static_cast<std::uint8_t>(op));
     append_field(record,key);
     if(op==Op::Put) append_field(record,value);
+    if(wal_encryption_enabled_) {
+        const auto encrypted=encrypt_wal_record(wal_key_,record);
+        const int encrypted_fd=::open(wal_path_.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC|O_NOFOLLOW);
+        if(encrypted_fd<0) throw std::system_error(errno,std::generic_category(),"open encrypted WAL");
+        const bool written=write_all(encrypted_fd,encrypted.data(),encrypted.size());
+        const int sync_result=written?::fsync(encrypted_fd):-1;
+        const int saved=errno;const int close_result=::close(encrypted_fd);
+        if(!written||sync_result<0||close_result<0) {
+            recovery_required_=true;
+            throw std::system_error(saved?saved:EIO,std::generic_category(),"append/fsync encrypted WAL; restart required");
+        }
+        return;
+    }
     const int fd=::open(wal_path_.c_str(),O_WRONLY|O_CREAT|O_APPEND,0644);
     if(fd<0) throw std::system_error(errno,std::generic_category(),"open WAL");
     const bool written=write_all(fd,record.data(),record.size());
@@ -242,16 +395,90 @@ void Engine::write_snapshot(std::uint64_t wal_boundary) {
 void Engine::recover() {
     if(!std::filesystem::exists(wal_path_)) {
         if(snapshot_wal_boundary_>0) write_snapshot(0);
+        if(wal_encryption_enabled_) initialize_encrypted_wal(wal_path_);
         return;
     }
-    const auto wal_size=std::filesystem::file_size(wal_path_);
+    auto wal_size=std::filesystem::file_size(wal_path_);
     if(snapshot_wal_boundary_>wal_size) {
-        // A previous flush may have truncated the WAL and crashed before
-        // publishing the reset boundary. No new writes can precede this recovery.
+        // A flush may have truncated the WAL before publishing its zero boundary.
+        // No new writes are accepted until this repair is durable.
         write_snapshot(0);
     }
+    wal_size=std::filesystem::file_size(wal_path_);
     std::ifstream in(wal_path_,std::ios::binary);
-    if(!in)return;
+    if(!in) throw std::runtime_error("cannot open WAL for recovery");
+    std::array<unsigned char,8> magic{};
+    if(wal_size>=magic.size()) in.read(reinterpret_cast<char*>(magic.data()),magic.size());
+    const bool encrypted=wal_size>=magic.size()&&magic==kWalMagic;
+    if(encrypted&&!wal_encryption_enabled_)
+        throw std::runtime_error("encrypted WAL requires SHARDKV_WAL_KEY_FILE");
+    if(wal_encryption_enabled_&&!encrypted) {
+        if(wal_size==0) {
+            in.close();
+            initialize_encrypted_wal(wal_path_);
+            return;
+        }
+        throw std::runtime_error("plaintext WAL detected while encryption is enabled; perform an explicit offline WAL migration");
+    }
+    if(encrypted) {
+        if(wal_size<kWalHeaderSize) throw std::runtime_error("truncated encrypted WAL header");
+        if(snapshot_wal_boundary_!=0&&snapshot_wal_boundary_<kWalHeaderSize)
+            throw std::runtime_error("snapshot WAL boundary points inside encrypted WAL header");
+        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),{});
+        std::uint64_t offset=kWalHeaderSize;
+        bool boundary_seen=snapshot_wal_boundary_==0||snapshot_wal_boundary_==kWalHeaderSize;
+        while(offset<wal_size) {
+            const auto record_start=offset;
+            const auto remaining=wal_size-offset;
+            if(remaining<4) {
+                truncate_wal_tail(wal_path_,record_start);
+                break;
+            }
+            const auto pos=static_cast<std::size_t>(offset-kWalHeaderSize);
+            const std::uint32_t length=(static_cast<std::uint32_t>(bytes[pos])<<24U)|
+                (static_cast<std::uint32_t>(bytes[pos+1])<<16U)|
+                (static_cast<std::uint32_t>(bytes[pos+2])<<8U)|bytes[pos+3];
+            if(length==0||length>kMaxWalRecord)
+                throw std::runtime_error("invalid encrypted WAL frame length");
+            const std::uint64_t frame_size=kWalFrameOverhead+length;
+            if(remaining<frame_size) {
+                truncate_wal_tail(wal_path_,record_start);
+                break;
+            }
+            auto plain=decrypt_wal_record(wal_key_,bytes.data()+pos,static_cast<std::size_t>(frame_size));
+            offset+=frame_size;
+            if(snapshot_wal_boundary_==offset) boundary_seen=true;
+            if(record_start>=snapshot_wal_boundary_) {
+                if(plain.empty()) throw std::runtime_error("empty encrypted WAL record");
+                std::size_t p=1;
+                std::string key,value;
+                const auto op=static_cast<Op>(plain[0]);
+                auto read_plain_field=[&](std::string& out) {
+                    std::uint32_t n=0;
+                    if(p+4>plain.size()) return false;
+                    for(int i=0;i<4;++i)n=(n<<8U)|plain[p++];
+                    if(n>kMaxField||p+n>plain.size()) return false;
+                    out.assign(reinterpret_cast<const char*>(plain.data()+p),n);
+                    p+=n;return true;
+                };
+                if(!read_plain_field(key)) throw std::runtime_error("corrupt authenticated WAL record");
+                if(op==Op::Put) {
+                    if(!read_plain_field(value)) throw std::runtime_error("corrupt authenticated WAL value");
+                    values_[std::move(key)]=std::move(value);
+                } else if(op==Op::Delete) values_.erase(key);
+                else throw std::runtime_error("unknown authenticated WAL operation");
+                if(p!=plain.size()) throw std::runtime_error("authenticated WAL record has trailing bytes");
+            }
+            if(offset>snapshot_wal_boundary_&&snapshot_wal_boundary_!=0&&!boundary_seen)
+                throw std::runtime_error("snapshot WAL boundary is not an encrypted frame boundary");
+        }
+        if(snapshot_wal_boundary_>0&&snapshot_wal_boundary_>kWalHeaderSize&&!boundary_seen)
+            throw std::runtime_error("snapshot WAL boundary does not match an encrypted frame boundary");
+        return;
+    }
+
+    // Legacy plaintext WAL reader. It remains available only when encryption
+    // is not configured; encrypted mode never silently falls back to plaintext.
     if(snapshot_wal_boundary_>0) in.seekg(static_cast<std::streamoff>(snapshot_wal_boundary_));
     while(in.peek()!=EOF) {
         const auto record_start=in.tellg();
@@ -259,30 +486,12 @@ void Engine::recover() {
         if(raw_op==EOF)break;
         std::string key,value;
         if(!read_legacy_field(in,key)) {
-            in.close();
-            const int fd=::open(wal_path_.c_str(),O_WRONLY);
-            if(fd<0) throw std::system_error(errno,std::generic_category(),"open WAL for torn-tail repair");
-            if(::ftruncate(fd,static_cast<off_t>(record_start))<0) {
-                const int saved=errno;::close(fd);
-                throw std::system_error(saved,std::generic_category(),"truncate torn WAL tail");
-            }
-            const int sync_result=::fsync(fd);const int saved=errno;::close(fd);
-            if(sync_result<0) throw std::system_error(saved,std::generic_category(),"fsync repaired WAL");
-            break;
+            in.close();truncate_wal_tail(wal_path_,static_cast<std::uint64_t>(record_start));break;
         }
         const auto op=static_cast<Op>(static_cast<unsigned char>(raw_op));
         if(op==Op::Put) {
             if(!read_legacy_field(in,value)) {
-                in.close();
-                const int fd=::open(wal_path_.c_str(),O_WRONLY);
-                if(fd<0) throw std::system_error(errno,std::generic_category(),"open WAL for torn-tail repair");
-                if(::ftruncate(fd,static_cast<off_t>(record_start))<0) {
-                    const int saved=errno;::close(fd);
-                    throw std::system_error(saved,std::generic_category(),"truncate torn WAL tail");
-                }
-                const int sync_result=::fsync(fd);const int saved=errno;::close(fd);
-                if(sync_result<0) throw std::system_error(saved,std::generic_category(),"fsync repaired WAL");
-                break;
+                in.close();truncate_wal_tail(wal_path_,static_cast<std::uint64_t>(record_start));break;
             }
             values_[std::move(key)]=std::move(value);
         } else if(op==Op::Delete) values_.erase(key);
@@ -301,6 +510,7 @@ void Engine::flush() {
     write_snapshot(boundary);
     try {
         truncate_file(wal_path_);
+        if(wal_encryption_enabled_) initialize_encrypted_wal(wal_path_);
         sync_directory(directory_);
         write_snapshot(0);
         recovery_required_=false;
