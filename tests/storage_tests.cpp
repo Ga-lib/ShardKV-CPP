@@ -3952,6 +3952,108 @@ int main() {
                 require(legacy.load()&&legacy.load()->state==std::vector<std::uint8_t>({'l','e','g','a','c','y'}),
                         "legacy plaintext Raft snapshots must remain readable when encryption is disabled");
             }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for Raft metadata encryption tests");
+            const auto encrypted_metadata_path=root/"encrypted-raft-metadata"/"metadata.bin";
+            {
+                shardkv::replication::RaftMetadataStore metadata(encrypted_metadata_path);
+                metadata.persist(7,std::string("node-secret-vote"));
+            }
+            std::vector<unsigned char> encrypted_metadata_bytes;
+            {
+                std::ifstream in(encrypted_metadata_path,std::ios::binary);
+                encrypted_metadata_bytes.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> metadata_magic{'S','K','V','R','M','E','T','1'};
+            require(encrypted_metadata_bytes.size()>60&&
+                    std::equal(metadata_magic.begin(),metadata_magic.end(),encrypted_metadata_bytes.begin()),
+                    "Raft term/vote metadata must use the authenticated encryption envelope");
+            const std::string metadata_disk(encrypted_metadata_bytes.begin(),encrypted_metadata_bytes.end());
+            require(metadata_disk.find("node-secret-vote")==std::string::npos,
+                    "Raft metadata encryption must not expose votedFor in plaintext");
+            struct stat metadata_stat{};
+            require(::stat(encrypted_metadata_path.c_str(),&metadata_stat)==0&&
+                    (metadata_stat.st_mode&0077)==0,
+                    "encrypted Raft metadata must be restricted to owner-only permissions");
+            {
+                shardkv::replication::RaftMetadataStore recovered(encrypted_metadata_path);
+                const auto state=recovered.state();
+                require(state.current_term==7&&state.voted_for==std::string("node-secret-vote"),
+                        "encrypted Raft term/vote metadata must survive restart");
+            }
+
+            const auto tampered_metadata_path=root/"encrypted-raft-metadata-tampered.bin";
+            std::filesystem::copy_file(encrypted_metadata_path,tampered_metadata_path);
+            {
+                std::fstream file(tampered_metadata_path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt encrypted Raft metadata tag");
+            }
+            bool metadata_tamper_rejected=false;
+            try { shardkv::replication::RaftMetadataStore invalid(tampered_metadata_path); }
+            catch(const std::runtime_error&) { metadata_tamper_rejected=true; }
+            require(metadata_tamper_rejected,
+                    "encrypted Raft metadata authentication failure must stop recovery");
+
+            const auto metadata_before_failure=encrypted_metadata_bytes;
+            {
+                shardkv::replication::RaftMetadataStore metadata(encrypted_metadata_path);
+                shardkv::replication::test_hooks::fail_next(
+                    shardkv::replication::test_hooks::FailurePoint::ShortWrite);
+                bool short_write_rejected=false;
+                try { metadata.persist(8,std::string("must-not-publish")); }
+                catch(const std::system_error&) { short_write_rejected=true; }
+                require(short_write_rejected,
+                        "injected short write must abort encrypted Raft metadata publication");
+            }
+            {
+                std::ifstream in(encrypted_metadata_path,std::ios::binary);
+                const std::vector<unsigned char> after(
+                    std::istreambuf_iterator<char>(in),{});
+                require(after==metadata_before_failure,
+                        "failed encrypted Raft metadata publication must preserve previous durable state");
+                shardkv::replication::RaftMetadataStore recovered(encrypted_metadata_path);
+                const auto state=recovered.state();
+                require(state.current_term==7&&state.voted_for==std::string("node-secret-vote"),
+                        "restart after failed encrypted metadata publication must recover old term and vote");
+            }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch Raft metadata test key");
+            bool metadata_wrong_key_rejected=false;
+            try { shardkv::replication::RaftMetadataStore invalid(encrypted_metadata_path); }
+            catch(const std::runtime_error&) { metadata_wrong_key_rejected=true; }
+            require(metadata_wrong_key_rejected,"encrypted Raft metadata must reject an incorrect key");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for missing-key Raft metadata test");
+            bool metadata_missing_key_rejected=false;
+            try { shardkv::replication::RaftMetadataStore invalid(encrypted_metadata_path); }
+            catch(const std::runtime_error&) { metadata_missing_key_rejected=true; }
+            require(metadata_missing_key_rejected,
+                    "encrypted Raft metadata must never fall back without its key");
+
+            const auto legacy_metadata_path=root/"legacy-raft-metadata"/"metadata.bin";
+            {
+                shardkv::replication::RaftMetadataStore legacy(legacy_metadata_path);
+                legacy.persist(3,std::string("legacy-vote"));
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for legacy Raft metadata compatibility test");
+            bool legacy_metadata_rejected=false;
+            try { shardkv::replication::RaftMetadataStore invalid(legacy_metadata_path); }
+            catch(const std::runtime_error&) { legacy_metadata_rejected=true; }
+            require(legacy_metadata_rejected,
+                    "encrypted mode must refuse plaintext Raft metadata until explicit offline migration");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for legacy Raft metadata compatibility test");
+            {
+                shardkv::replication::RaftMetadataStore legacy(legacy_metadata_path);
+                const auto state=legacy.state();
+                require(state.current_term==3&&state.voted_for==std::string("legacy-vote"),
+                        "legacy plaintext Raft metadata must remain readable when encryption is disabled");
+            }
         }
 
         {
