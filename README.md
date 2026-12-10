@@ -79,6 +79,29 @@ Encrypted WAL files use a versioned header authenticated with AES-256-GCM and in
 
 When encryption is not configured, the legacy plaintext WAL reader remains available. Enabling encryption against a non-empty legacy plaintext WAL fails closed and requires an explicit offline migration; no implicit in-place conversion is attempted. This feature encrypts the Engine WAL only. It does not yet encrypt snapshots, Raft logs, metadata, or other live storage files.
 
+
+## ReplicaLog key IDs and key rotation
+
+ReplicaLog encryption uses the same AES-256-GCM primitive as the storage encryption helpers, but has its own versioned record format. Existing single-key deployments remain supported through `SHARDKV_WAL_KEY_FILE`. New encrypted ReplicaLog writes use `SKR3` frames with a durable key ID authenticated as part of the per-record key derivation context. Existing encrypted `SKR2` records are still readable: recovery automatically tries the configured keys because the old format did not store a key ID. Plaintext `SKR1` logs remain readable only when encryption is disabled; enabling encryption against a plaintext log still fails closed.
+
+For ReplicaLog key rotation, configure a private keyring file with one active key and one or more historical keys. Each key value is exactly 32 bytes represented as 64 hexadecimal characters:
+
+```text
+active=key-2026-12
+key-2026-11=<64 hexadecimal characters for the previous 32-byte key>
+key-2026-12=<64 hexadecimal characters for the active 32-byte key>
+```
+
+Protect the keyring with mode `0600`, ownership by the ShardKV service user, and store it outside the data directory. Configure:
+
+```bash
+export SHARDKV_WAL_KEYRING_FILE=/etc/shardkv/replica-keyring
+```
+
+An optional `SHARDKV_WAL_ACTIVE_KEY_ID` overrides the `active=` line and must name an entry in the keyring. The active key encrypts new records; recovery selects historical keys by the authenticated ID in each `SKR3` record. For old `SKR2` records, recovery attempts the configured keys until GCM authentication succeeds. Keep every historical key until all records encrypted with it have been migrated or retired. Removing a still-needed key causes recovery to fail closed. The keyring supports up to 32 keys and key IDs containing 1–64 ASCII letters, digits, dots, underscores, or hyphens.
+
+When using the legacy single-key file, ReplicaLog assigns the stable ID `legacy` (or the value explicitly set in `SHARDKV_WAL_ACTIVE_KEY_ID`). This preserves compatibility with prior `SKR2` files while new appends move to `SKR3`. The keyring is specific to ReplicaLog; other storage components that use `SHARDKV_WAL_KEY_FILE` continue to read that single-key setting independently. Back up the keyring securely and test restoration before retiring any key.
+
 ## Durable leader outbox
 
 The `LeaderOutbox` assigns contiguous sequence numbers and appends records to a local log before attempting delivery. Call `replicate_pending(endpoint)` to deliver unacknowledged records in order. If a follower applied a record but its response was lost, retrying the same sequence is safe: the follower returns `DUPLICATE`. Reusing a sequence with different contents is rejected as a conflict. A `GAP` response pauses delivery without advancing the acknowledgement checkpoint. Outbox records and acknowledgement checkpoints are fsynced before progress is reported. Call `LeaderOutbox::compact()` to discard the acknowledged prefix. Compaction writes a versioned log with a sequence base to a temporary file, fsyncs it, atomically replaces the log, and fsyncs the containing directory. Recovery supports both the original un-compacted log and the compacted format. A compacted log is rejected if its acknowledgement checkpoint is missing, stale, or ahead of the retained records.

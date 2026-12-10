@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 #include <array>
+#include <map>
 
 namespace shardkv::replication {
 
@@ -38,7 +39,8 @@ private:
     int log_fd_{-1};
     int lock_fd_{-1};
     bool encryption_enabled_{false};
-    std::array<unsigned char, 32> storage_key_{};
+    std::map<std::string, std::array<unsigned char, 32>> storage_keys_;
+    std::string active_key_id_;
     Engine& engine_;
     mutable std::mutex mutex_;
     std::uint64_t last_sequence_{0};

@@ -17,6 +17,7 @@
 #include "shardkv/replication/append_entries.hpp"
 #include "shardkv/replication/leader_node.hpp"
 #include "shardkv/replication/replica_log.hpp"
+#include "shardkv/replication/detail/encrypted_file.hpp"
 #include "shardkv/replication/transport.hpp"
 #include "shardkv/routing/partitioner.hpp"
 #include "shardkv/routing/rebalancer.hpp"
@@ -4437,7 +4438,7 @@ int main() {
             std::vector<char> bytes;{std::ifstream in(encrypted_log,std::ios::binary);bytes.assign(std::istreambuf_iterator<char>(in),{});}
             const std::string disk(bytes.begin(),bytes.end());
             require(disk.find("replica-encrypted-secret")==std::string::npos&&disk.find("replica-value-must-not-be-plaintext")==std::string::npos,"encrypted ReplicaLog must not expose keys or values");
-            require(bytes.size()>8&&disk.substr(0,4)=="SKR2","encrypted ReplicaLog must use authenticated SKR2 frames");
+            require(bytes.size()>8&&disk.substr(0,4)=="SKR3","encrypted ReplicaLog must use authenticated SKR2 frames");
             {std::ofstream tail(encrypted_log,std::ios::binary|std::ios::app);tail.write("SKR",3);require(static_cast<bool>(tail),"append incomplete encrypted frame prefix");}
             {
                 shardkv::Engine engine(encrypted_engine);shardkv::replication::ReplicaLog recovered(encrypted_log,engine);
@@ -4449,6 +4450,63 @@ int main() {
             require(rejected,"complete encrypted ReplicaLog records with invalid GCM tags must fail closed");
             if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)throw std::runtime_error("cannot disable ReplicaLog encryption test key");
         }
+        {
+            // Build a legacy SKR2 frame exactly as the previous single-key format did.
+            const auto old_key_path=root/"replica-key-old.bin";
+            const auto new_key_path=root/"replica-key-new.bin";
+            generate_backup_encryption_key(old_key_path,0x21);
+            generate_backup_encryption_key(new_key_path,0x71);
+            std::array<unsigned char,32> old_key{};
+            {std::ifstream in(old_key_path,std::ios::binary);in.read(reinterpret_cast<char*>(old_key.data()),old_key.size());require(in.gcount()==static_cast<std::streamsize>(old_key.size()),"read old ReplicaLog key");}
+            std::vector<std::uint8_t> body;
+            auto put32=[](std::vector<std::uint8_t>& out,std::uint32_t v){for(int s=24;s>=0;s-=8)out.push_back(static_cast<std::uint8_t>(v>>s));};
+            auto put64=[](std::vector<std::uint8_t>& out,std::uint64_t v){for(int s=56;s>=0;s-=8)out.push_back(static_cast<std::uint8_t>(v>>s));};
+            put64(body,1);body.push_back(static_cast<std::uint8_t>(shardkv::replication::Operation::Put));put32(body,10);put32(body,12);
+            const std::string old_record_key="legacy-key",old_record_value="legacy-value";
+            body.insert(body.end(),old_record_key.begin(),old_record_key.end());body.insert(body.end(),old_record_value.begin(),old_record_value.end());
+            const std::array<std::uint8_t,8> old_magic{'S','K','R','2','R','E','C',0};
+            const auto encrypted=shardkv::replication::detail::encrypt_storage_file(old_key,old_magic,"ShardKV ReplicaLog record v2",body);
+            std::vector<std::uint8_t> legacy_frame{'S','K','R','2'};put32(legacy_frame,static_cast<std::uint32_t>(encrypted.size()));legacy_frame.insert(legacy_frame.end(),encrypted.begin(),encrypted.end());
+            const auto rotating_log=root/"replica-key-rotation"/"replica.wal";
+            std::filesystem::create_directories(rotating_log.parent_path());
+            if(::unsetenv("SHARDKV_WAL_ACTIVE_KEY_ID")<0)throw std::runtime_error("clear ReplicaLog active key override");
+            if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0)throw std::runtime_error("clear inherited ReplicaLog keyring");
+            {std::ofstream out(rotating_log,std::ios::binary|std::ios::trunc);out.write(reinterpret_cast<const char*>(legacy_frame.data()),static_cast<std::streamsize>(legacy_frame.size()));require(static_cast<bool>(out),"write legacy SKR2 fixture");}
+            if(::setenv("SHARDKV_WAL_KEY_FILE",old_key_path.c_str(),1)<0)throw std::runtime_error("set legacy ReplicaLog key");
+            {
+                shardkv::Engine engine(root/"replica-key-rotation"/"engine");
+                shardkv::replication::ReplicaLog recovered(rotating_log,engine);
+                require(recovered.last_sequence()==1&&engine.get(old_record_key)==old_record_value,"single-key configuration must recover historical SKR2 records");
+                require(recovered.apply(2,shardkv::replication::Operation::Put,"written-with-legacy-id","two")==shardkv::replication::ApplyResult::Applied,"single-key compatibility must append a key-ID frame");
+            }
+            auto hex=[](const std::filesystem::path& path){std::ifstream in(path,std::ios::binary);std::array<unsigned char,32> k{};in.read(reinterpret_cast<char*>(k.data()),k.size());if(in.gcount()!=static_cast<std::streamsize>(k.size()))throw std::runtime_error("read key for test keyring");std::ostringstream out;out<<std::hex<<std::setfill('0');for(auto b:k)out<<std::setw(2)<<static_cast<unsigned>(b);return out.str();};
+            const auto keyring=root/"replica-keyring.txt";
+            auto write_ring=[&](std::string_view active,bool include_legacy){std::ofstream out(keyring,std::ios::trunc);out<<"active="<<active<<"\n";if(include_legacy)out<<"legacy="<<hex(old_key_path)<<"\n";out<<"key-new="<<hex(new_key_path)<<"\n";out.close();if(!out||::chmod(keyring.c_str(),S_IRUSR|S_IWUSR)<0)throw std::runtime_error("write private ReplicaLog keyring");};
+            write_ring("key-new",true);
+            if(::setenv("SHARDKV_WAL_KEYRING_FILE",keyring.c_str(),1)<0)throw std::runtime_error("set ReplicaLog keyring");
+            {
+                shardkv::Engine engine(root/"replica-key-rotation"/"engine");
+                shardkv::replication::ReplicaLog rotated(rotating_log,engine);
+                require(rotated.last_sequence()==2&&engine.get("written-with-legacy-id")=="two","keyring must automatically select the historical legacy key ID");
+                require(rotated.apply(3,shardkv::replication::Operation::Put,"written-with-new-id","three")==shardkv::replication::ApplyResult::Applied,"active key should encrypt new records after rotation");
+            }
+            std::vector<char> rotated_bytes;{std::ifstream in(rotating_log,std::ios::binary);rotated_bytes.assign(std::istreambuf_iterator<char>(in),{});}
+            const std::string rotated_disk(rotated_bytes.begin(),rotated_bytes.end());
+            require(rotated_disk.find("legacy")!=std::string::npos&&rotated_disk.find("key-new")!=std::string::npos,"SKR3 frames must persist their key IDs");
+            {
+                shardkv::Engine engine(root/"replica-key-rotation"/"engine");
+                shardkv::replication::ReplicaLog recovered(rotating_log,engine);
+                require(recovered.last_sequence()==3&&engine.get("legacy-key")=="legacy-value"&&engine.get("written-with-new-id")=="three","rotated keyring must recover records encrypted under both keys");
+            }
+            write_ring("key-new",false);
+            bool missing_old_key_rejected=false;
+            try{shardkv::Engine engine(root/"replica-key-rotation-missing-key");shardkv::replication::ReplicaLog invalid(rotating_log,engine);}
+            catch(const std::runtime_error&){missing_old_key_rejected=true;}
+            require(missing_old_key_rejected,"recovery must fail closed when a historical key ID is unavailable");
+            if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0)throw std::runtime_error("unset ReplicaLog keyring");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)throw std::runtime_error("unset legacy Engine encryption key");
+        }
+
         {
             using shardkv::routing::Node;
             shardkv::routing::Partitioner old_ring({
