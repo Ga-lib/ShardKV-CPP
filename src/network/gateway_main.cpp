@@ -12,7 +12,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
-#include <memory>\n#include <memory>
+#include <memory>
 #include <netdb.h>
 #include <poll.h>
 #include <sstream>
@@ -87,21 +87,21 @@ void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_
         if(n<=0) break;
         pending.append(buffer,static_cast<std::size_t>(n));
         if(pending.size()>1024*1024) {
-            const std::string error="ERROR request too large\\n";
+            const std::string error="ERROR request too large\n";
             if(tls) (void)SSL_write(tls.get(),error.data(),static_cast<int>(error.size()));
             else (void)send_all(client,error);
             break;
         }
         std::size_t pos;
-        while((pos=pending.find('\\n'))!=std::string::npos) {
+        while((pos=pending.find('\n'))!=std::string::npos) {
             auto line=pending.substr(0,pos); pending.erase(0,pos+1);
-            if(!line.empty()&&line.back()=='\\r') line.pop_back();
+            if(!line.empty()&&line.back()=='\r') line.pop_back();
             std::string response;
             try {
                 const auto command=shardkv::parse_command(line);
                 if(command.type==shardkv::Command::Type::Invalid) response="ERROR "+command.error;
                 else {
-                    const auto verb_end=line.find_first_of(" \\t");
+                    const auto verb_end=line.find_first_of(" \t");
                     const auto verb=line.substr(0,verb_end);
                     if(tls && !shardkv::network::authorize_client_command(role,verb))
                         response="ERROR permission denied";
@@ -119,7 +119,7 @@ void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_
             } catch(const std::exception& error) {
                 response=std::string("ERROR ")+error.what();
             }
-            response.push_back('\\n');
+            response.push_back('\n');
             if(tls) {
                 std::size_t sent=0;
                 while(sent<response.size()) {
@@ -159,11 +159,15 @@ int main(int argc,char** argv) {
     const int port=std::atoi(argv[2]);
     if(port<1||port>65535){std::cerr<<"listen port must be between 1 and 65535\n";return 2;}
     try {
-        std::unique_ptr<shardkv::network::ClientTlsContext> client_tls;\n        if (const auto config = shardkv::network::ClientTlsConfig::from_environment())\n            client_tls = std::make_unique<shardkv::network::ClientTlsContext>(*config);\n        const shardkv::routing::Partitioner router(read_nodes(argv[1]));
+        std::unique_ptr<shardkv::network::ClientTlsContext> client_tls;
+        if (const auto config = shardkv::network::ClientTlsConfig::from_environment())
+            client_tls = std::make_unique<shardkv::network::ClientTlsContext>(*config);
+        const shardkv::routing::Partitioner router(read_nodes(argv[1]));
         const int listener=::socket(AF_INET,SOCK_STREAM,0);
         if(listener<0)throw std::runtime_error("gateway socket creation failed");
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
-        sockaddr_in address{};address.sin_family=AF_INET;\n        // Plaintext development mode is loopback-only; mTLS mode may bind externally.
+        sockaddr_in address{};address.sin_family=AF_INET;
+        // Plaintext development mode is loopback-only; mTLS mode may bind externally.
         address.sin_addr.s_addr=htonl(client_tls ? INADDR_ANY : INADDR_LOOPBACK);
         address.sin_port=htons(static_cast<std::uint16_t>(port));
         if(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0||
