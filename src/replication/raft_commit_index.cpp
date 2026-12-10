@@ -136,8 +136,8 @@ void RaftCommitIndexStore::persist(std::uint64_t commit_index) {
         test_hooks::maybe_fail(test_hooks::FailurePoint::Rename, "injected Raft commit-index rename failure");
     #endif
         std::filesystem::rename(temp, path_, ec);
-        if(encryption_enabled_) ++storage_generation_;
         if (ec) throw std::filesystem::filesystem_error("publish Raft commit index failed", temp, path_, ec);
+        if(encryption_enabled_) ++storage_generation_;
         // The rename is already visible. Publish the matching in-memory value before
         // directory fsync so a reported durability error cannot split memory from disk.
         value_ = commit_index;
