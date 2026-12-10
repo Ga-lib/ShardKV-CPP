@@ -4110,7 +4110,7 @@ int main() {
                 std::ifstream in(encrypted_commit_path,std::ios::binary);
                 encrypted_commit_bytes.assign(std::istreambuf_iterator<char>(in),{});
             }
-            const std::array<unsigned char,8> commit_magic{'S','K','V','R','I','D','X','1'};
+            const std::array<unsigned char,8> commit_magic{'S','K','V','R','I','D','X','2'};
             require(encrypted_commit_bytes.size()>60&&
                     std::equal(commit_magic.begin(),commit_magic.end(),encrypted_commit_bytes.begin()),
                     "Raft commit/applied index must use the authenticated encryption envelope");
