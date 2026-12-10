@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <filesystem>
+#include <string>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -385,10 +386,27 @@ inline DecryptedStorageFile decrypt_storage_file_keyring(
     return {std::move(plain),key_id,generation};
 }
 
+
+inline DecryptedStorageFile decrypt_storage_file_legacy_keyring(
+    const StorageKeyring& ring, const std::array<std::uint8_t,8>& magic,
+    std::string_view context, const std::vector<std::uint8_t>& encrypted,
+    std::size_t max_plain_size) {
+    std::string last_error = "no configured storage keys";
+    for (const auto& [id, key] : ring.keys) {
+        try {
+            auto plain = decrypt_storage_file(key, magic, context, encrypted, max_plain_size);
+            return {std::move(plain), id, 0};
+        } catch (const std::exception& error) {
+            last_error = error.what();
+        }
+    }
+    throw std::runtime_error("legacy encrypted storage could not be opened with any configured key: " + last_error);
+}
+
 inline void atomic_replace_storage_file(const std::filesystem::path& path,
                                         const std::vector<std::uint8_t>& bytes) {
     const auto parent=path.parent_path().empty()?std::filesystem::path("."):path.parent_path();
-    const auto temp=path.string()+".rotate.tmp";
+    const auto temp=path.string()+".rotate.tmp."+std::to_string(::getpid());
     const int fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
     if(fd<0)throw std::system_error(errno,std::generic_category(),"create storage rotation generation");
     bool published=false;
