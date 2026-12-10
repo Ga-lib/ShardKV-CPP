@@ -285,8 +285,8 @@ void RaftLog::recover(){
  if(encrypted){
   if(!encryption_enabled_)throw std::runtime_error("encrypted Raft log requires SHARDKV_WAL_KEY_FILE");
   bytes=decrypt_raft_log(encryption_key_,bytes);
- }else if(encryption_enabled_&&bytes.size()<4){
-  throw std::runtime_error("invalid legacy Raft log header; refusing encrypted migration");
+ }else if(encryption_enabled_){
+  throw std::runtime_error("plaintext Raft log detected while encryption is enabled; perform an explicit offline migration");
  }
  if(bytes.size()<4)throw std::runtime_error("invalid Raft log header");
  const bool v1=std::equal(kMagicV1.begin(),kMagicV1.end(),bytes.begin());
@@ -311,13 +311,6 @@ void RaftLog::recover(){
    throw std::runtime_error("invalid or non-monotonic Raft log entry");
   previous_term=term;entries_.push_back({term,std::string(reinterpret_cast<const char*>(body+12),command_size)});
   offset+=length+4;
- }
- if(encryption_enabled_&&!encrypted){
-  // Migrate a fully validated legacy log by publishing a separate encrypted
-  // replacement. The original remains intact until the encrypted file is fsynced.
-  publish(base_index_,base_term_,entries_);
-  const auto parent=path_.parent_path().empty()?std::filesystem::path("."):path_.parent_path();
-  sync_path(parent,true);
  }
 }
 } // namespace shardkv::replication
