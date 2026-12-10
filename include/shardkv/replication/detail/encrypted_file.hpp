@@ -374,7 +374,7 @@ inline DecryptedStorageFile decrypt_storage_file_keyring(
     const bool ok=
       EVP_DecryptInit_ex(raw,EVP_aes_256_gcm(),nullptr,nullptr,nullptr)==1 &&
       EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_IVLEN,static_cast<int>(kEncryptedFileNonceSize),nullptr)==1 &&
-      EVP_DecryptInit_ex(raw,nullptr,nullptr,it->second.data(),encrypted.data()+salt_offset+kEncryptedFileSaltSize)==1 &&
+      EVP_DecryptInit_ex(raw,nullptr,nullptr,derived.data(),encrypted.data()+salt_offset+kEncryptedFileSaltSize)==1 &&
       EVP_DecryptUpdate(raw,nullptr,&produced,encrypted.data(),static_cast<int>(header_size))==1 &&
       EVP_DecryptUpdate(raw,plain.data(),&produced,encrypted.data()+header_size,static_cast<int>(length))==1 &&
       EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_TAG,static_cast<int>(kEncryptedFileTagSize),tag)==1 &&
