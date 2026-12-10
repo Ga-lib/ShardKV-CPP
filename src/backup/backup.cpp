@@ -212,3 +212,4 @@ void restore(const fs::path&src,const fs::path&dst,const fs::path&pub,const fs::
   sync_tree_dirs(stage);publish_noreplace(stage,dst);sync_dir(parent);
  }catch(...){std::error_code e;fs::remove_all(stage,e);throw;}
 }
+}
