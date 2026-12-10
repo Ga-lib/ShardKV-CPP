@@ -63,12 +63,12 @@ std::array<unsigned char,kWalHeaderSize> make_encrypted_wal_header(
     EVP_CIPHER_CTX* raw=EVP_CIPHER_CTX_new();
     if(!raw) throw std::runtime_error("WAL header authentication context allocation failed");
     struct Guard { EVP_CIPHER_CTX* p; ~Guard(){EVP_CIPHER_CTX_free(p);} } guard{raw};
-    int produced=0;
+    int produced=0;unsigned char dummy{};
     if(EVP_EncryptInit_ex(raw,EVP_aes_256_gcm(),nullptr,nullptr,nullptr)!=1||
        EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_IVLEN,12,nullptr)!=1||
        EVP_EncryptInit_ex(raw,nullptr,nullptr,key.data(),nonce)!=1||
        EVP_EncryptUpdate(raw,nullptr,&produced,kWalMagic.data(),static_cast<int>(kWalMagic.size()))!=1||
-       EVP_EncryptFinal_ex(raw,nullptr,&produced)!=1||
+       EVP_EncryptFinal_ex(raw,&dummy,&produced)!=1||
        EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_GET_TAG,16,header.data()+20)!=1)
         throw std::runtime_error("WAL header authentication failed");
     return header;
@@ -455,7 +455,8 @@ void Engine::recover() {
     if(wal_encryption_enabled_&&!encrypted) {
         if(wal_size<kWalHeaderSize) {
             in.close();
-            if(!std::equal(header.begin(),header.begin()+static_cast<std::ptrdiff_t>(header_bytes),kWalMagic.begin()))
+            const auto prefix=std::min<std::size_t>(header_bytes,kWalMagic.size());
+            if(!std::equal(header.begin(),header.begin()+static_cast<std::ptrdiff_t>(prefix),kWalMagic.begin()))
                 throw std::runtime_error("unrecognized partial WAL header; refusing destructive repair");
             initialize_encrypted_wal(wal_path_,wal_key_);
             return;
