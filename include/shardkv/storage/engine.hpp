@@ -46,6 +46,7 @@ private:
     bool recovery_required_{false};
     bool wal_encryption_enabled_{false};
     std::array<unsigned char,32> wal_key_{};
+    std::uint64_t wal_sequence_{0};
 };
 
 } // namespace shardkv
