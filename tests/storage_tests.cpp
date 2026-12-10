@@ -3609,6 +3609,23 @@ int main() {
                 recovered.flush();
                 require(std::filesystem::file_size(wal_path)==40,
                         "encrypted WAL flush must publish a fresh authenticated generation header");
+                const auto snapshot_path=encrypted_dir/"snapshot.sst";
+                std::vector<unsigned char> snapshot_bytes;
+                {
+                    std::ifstream snapshot(snapshot_path,std::ios::binary);
+                    snapshot_bytes.assign(std::istreambuf_iterator<char>(snapshot),{});
+                }
+                const std::array<unsigned char,8> snapshot_magic{'S','K','V','S','N','P','2',0};
+                require(snapshot_bytes.size()>36&&
+                        std::equal(snapshot_magic.begin(),snapshot_magic.end(),snapshot_bytes.begin()),
+                        "encrypted Engine snapshot must use the authenticated envelope");
+                const std::string snapshot_disk(snapshot_bytes.begin(),snapshot_bytes.end());
+                require(snapshot_disk.find("must-not-appear-in-plaintext")==std::string::npos,
+                        "encrypted snapshot must not expose stored values as plaintext");
+                struct stat snapshot_stat{};
+                require(::stat(snapshot_path.c_str(),&snapshot_stat)==0&&
+                        (snapshot_stat.st_mode&0077)==0,
+                        "encrypted snapshot must be restricted to owner-only permissions");
                 recovered.put("after-flush","fresh-generation");
             }
 
@@ -3617,6 +3634,46 @@ int main() {
                 require(recovered.get("after-flush")=="fresh-generation"&&
                         recovered.get("encrypted-secret")=="must-not-appear-in-plaintext",
                         "encrypted WAL records must recover across an atomic flush generation reset");
+            }
+
+            const auto snapshot_tampered_dir=root/"encrypted-snapshot-tampered";
+            std::filesystem::copy(encrypted_dir,snapshot_tampered_dir,
+                                  std::filesystem::copy_options::recursive);
+            {
+                auto path=snapshot_tampered_dir/"snapshot.sst";
+                std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt the encrypted snapshot tag");
+            }
+            bool snapshot_tamper_rejected=false;
+            try { shardkv::Engine invalid(snapshot_tampered_dir); }
+            catch(const std::runtime_error&) { snapshot_tamper_rejected=true; }
+            require(snapshot_tamper_rejected,
+                    "encrypted snapshot authentication failure must stop recovery without data loss");
+
+            const auto legacy_snapshot_dir=root/"legacy-snapshot-migration";
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable encryption for legacy snapshot fixture");
+            {
+                shardkv::Engine legacy(legacy_snapshot_dir);
+                legacy.put("legacy-snapshot-value","migrate-without-data-loss");
+                legacy.flush();
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot re-enable encrypted snapshot mode");
+            {
+                shardkv::Engine migrated(legacy_snapshot_dir);
+                require(migrated.get("legacy-snapshot-value")=="migrate-without-data-loss",
+                        "legacy plaintext snapshot must migrate without losing its values");
+            }
+            {
+                std::ifstream snapshot(legacy_snapshot_dir/"snapshot.sst",std::ios::binary);
+                std::array<unsigned char,8> prefix{};
+                snapshot.read(reinterpret_cast<char*>(prefix.data()),static_cast<std::streamsize>(prefix.size()));
+                const std::array<unsigned char,8> expected{'S','K','V','S','N','P','2',0};
+                require(snapshot.gcount()==static_cast<std::streamsize>(prefix.size())&&prefix==expected,
+                        "legacy snapshot must be atomically rewritten in encrypted format");
             }
 
             const auto header_tampered_dir=root/"encrypted-wal-header-tampered";
