@@ -322,3 +322,8 @@ transport is plaintext with an unencrypted ReplicaLog. The legacy server
 follower-replication mode is also blocked. This gate is a safety interlock,
 not a production-readiness certification; do not unset it to bypass these
 limitations in a production deployment.
+
+### ReplicaLog key rotation and compaction
+
+`ReplicaLog::compact()` rewrites every retained record under the configured active key into a new checksummed `SKG1` generation. It fsyncs the temporary generation, atomically renames it over the active log, then fsyncs the containing directory. A crash before publication leaves the prior generation authoritative; a crash after publication recovers the complete new generation. Keep historical keys until compaction has completed and a restart using only the active key has succeeded. This procedure applies only to ReplicaLog; Engine WAL, Raft state, snapshots, and backups have separate key dependencies.
+
