@@ -490,7 +490,7 @@ void RaftClusterRuntime::campaign(){
     {std::lock_guard peers_lock(peers_mutex_);peers=peers_;}
     for(const auto&peer:peers){
         try{
-            const auto response=send_request_vote(peer.endpoint,request);
+            const auto rpc_tls=client_tls_for(peer.id);\n            const auto response=send_request_vote(peer.endpoint,request,rpc_tls?&*rpc_tls:nullptr);
             node_.record_vote_response(peer.id,response);
         }catch(const std::exception&){/* unreachable peer: election continues */}
         if(node_.role()!=RaftRole::Candidate)break;
@@ -541,7 +541,7 @@ std::set<std::string> RaftClusterRuntime::replicate_round(){
             request.entries=std::move(entries);
         }
         try{
-            const auto response=send_append_entries(peer.endpoint,request);
+            const auto rpc_tls=client_tls_for(peer.id);\n            const auto response=send_append_entries(peer.endpoint,request,std::chrono::milliseconds(250),rpc_tls?&*rpc_tls:nullptr);
             if(response.term>term){
                 std::clog << "[raft] node=" << node_id_ << " observed higher term=" << response.term
                           << " from peer=" << peer.id << " while leader term=" << term << '\n';
