@@ -20,7 +20,7 @@
 #include "shardkv/replication/transport.hpp"
 #include "shardkv/routing/partitioner.hpp"
 #include "shardkv/routing/rebalancer.hpp"
-#include "shardkv/storage/engine.hpp"
+#include "shardkv/storage/engine.hpp"\n#include "shardkv/backup/backup.hpp"
 
 #include <array>
 #include <atomic>
@@ -2552,6 +2552,33 @@ int main() {
     pid_t managed_replica_pid=-1;
     std::vector<pid_t> gateway_children;
     try {
+        // Offline backup integrity, restore, and live-node exclusion regressions.
+        {
+            const auto src=root/"backup-src", backup=root/"backup-image", restored=root/"backup-restored";
+            std::filesystem::create_directories(src/"engine");
+            { shardkv::Engine e(src/"engine"); e.put("backup-key","durable-value"); e.flush(); }
+            { std::ofstream f(src/"raft.log",std::ios::binary); f<<"raft-log-bytes"; }
+            shardkv::backup::create(src,backup);
+            shardkv::backup::verify(backup);
+            shardkv::backup::restore(backup,restored);
+            { shardkv::Engine e(restored/"engine");
+              require(e.get("backup-key")==std::optional<std::string>("durable-value"),
+                      "restored engine must recover durable keyspace"); }
+            require(std::filesystem::file_size(restored/"raft.log")==14,
+                    "restore must preserve Raft log bytes");
+            bool overwrite=false;
+            try { shardkv::backup::restore(backup,restored); } catch(const std::runtime_error&) { overwrite=true; }
+            require(overwrite,"restore must refuse to overwrite existing node data");
+            { std::fstream f(backup/"raft.log",std::ios::binary|std::ios::in|std::ios::out); f.seekp(0); f.put('X'); }
+            bool corrupt=false;
+            try { shardkv::backup::verify(backup); } catch(const std::runtime_error&) { corrupt=true; }
+            require(corrupt,"backup verification must reject modified durable files");
+            const auto live=root/"backup-live"; std::filesystem::create_directories(live/"engine");
+            { shardkv::Engine e(live/"engine"); bool refused=false;
+              try { shardkv::backup::create(live,root/"backup-live-image"); }
+              catch(const std::runtime_error&) { refused=true; }
+              require(refused,"backup must refuse while node engine lock is held"); }
+        }
         test_raft_joint_configuration();
         test_raft_disk_write_failures_preserve_durable_state(root);
         test_raft_fsync_and_rename_failures_preserve_recoverable_state(root);

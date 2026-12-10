@@ -38,7 +38,7 @@ target_include_directories(shardkv PUBLIC include)
 target_link_libraries(shardkv PUBLIC Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
 target_compile_options(shardkv PRIVATE -Wall -Wextra -Wpedantic)
 
-add_executable(shardkv-server src/network/server.cpp)
+add_executable(shardkv-backup src/backup/backup_main.cpp)\ntarget_link_libraries(shardkv-backup PRIVATE shardkv)\n\nadd_executable(shardkv-server src/network/server.cpp)
 target_link_libraries(shardkv-server PRIVATE shardkv)
 
 add_executable(shardkv-replica-node src/replication/replica_server_main.cpp)

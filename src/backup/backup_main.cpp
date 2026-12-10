@@ -1,0 +1,4 @@
+#include "shardkv/backup/backup.hpp"
+#include <iostream>
+#include <string>
+int main(int c,char**v){try{if(c==3&&std::string(v[1])=="verify"){shardkv::backup::verify(v[2]);std::cout<<"backup integrity: OK\\n";return 0;}if(c==4&&std::string(v[1])=="create"){shardkv::backup::create(v[2],v[3]);std::cout<<"offline backup: OK\\n";return 0;}if(c==4&&std::string(v[1])=="restore"){shardkv::backup::restore(v[2],v[3]);std::cout<<"offline restore: OK\\n";return 0;}std::cerr<<"usage: shardkv-backup create <stopped-node-data-dir> <new-backup-dir> | verify <backup-dir> | restore <backup-dir> <new-node-data-dir>\\n";return 2;}catch(const std::exception&e){std::cerr<<"backup error: "<<e.what()<<"\\n";return 1;}}
