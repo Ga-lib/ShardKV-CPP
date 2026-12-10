@@ -52,7 +52,7 @@ void serve_client(int client, shardkv::Engine* engine,
             std::string response;
             try {
                 const auto command = shardkv::parse_command(line);
-                const auto verb_end = line.find_first_of(" \\t");
+                const auto verb_end = line.find_first_of(" \t");
                 const auto verb = line.substr(0, verb_end);
                 if (tls && !shardkv::network::authorize_client_command(role, verb))
                     response = "ERROR permission denied";
@@ -117,8 +117,8 @@ int main(int argc, char** argv) {
         (void)::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
         sockaddr_in address{};
         address.sin_family = AF_INET;
-        // Client traffic has no TLS/authentication yet: expose only on loopback.
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        // Plaintext development mode is loopback-only; mTLS mode may bind externally.
+        address.sin_addr.s_addr = htonl(client_tls ? INADDR_ANY : INADDR_LOOPBACK);
         address.sin_port = htons(static_cast<std::uint16_t>(port));
         if (::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
             ::listen(listener, 128) < 0) {
