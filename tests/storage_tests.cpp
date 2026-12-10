@@ -3619,6 +3619,25 @@ int main() {
                         "encrypted WAL records must recover across an atomic flush generation reset");
             }
 
+            const auto header_tampered_dir=root/"encrypted-wal-header-tampered";
+            std::filesystem::create_directories(header_tampered_dir);
+            {
+                auto path=header_tampered_dir/"wal.log";
+                std::ofstream out(path,std::ios::binary|std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(original.data()),
+                          static_cast<std::streamsize>(original.size()));
+                out.close();
+                std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(68);char byte{};file.get(byte);
+                file.seekp(68);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt the authenticated frame header");
+            }
+            bool header_tamper_rejected=false;
+            try { shardkv::Engine invalid(header_tampered_dir); }
+            catch(const std::runtime_error&) { header_tamper_rejected=true; }
+            require(header_tamper_rejected,
+                    "tampering with encrypted WAL length/sequence/nonce header authentication must fail closed");
+
             const auto tampered_dir=root/"encrypted-wal-tampered";
             std::filesystem::copy(encrypted_dir,tampered_dir,
                                   std::filesystem::copy_options::recursive);
