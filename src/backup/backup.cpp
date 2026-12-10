@@ -36,7 +36,7 @@ bool excluded(const fs::path&r){auto n=r.filename().string();return n==".shardkv
 std::string sha256(const fs::path&p){std::ifstream in(p,std::ios::binary);if(!in)throw std::runtime_error("cannot read backup file");EVP_MD_CTX*c=EVP_MD_CTX_new();if(!c)throw std::runtime_error("SHA-256 allocation failed");struct G{EVP_MD_CTX*p;~G(){EVP_MD_CTX_free(p);}}g{c};if(EVP_DigestInit_ex(c,EVP_sha256(),nullptr)!=1)throw std::runtime_error("SHA-256 init failed");std::array<char,65536>b{};while(in){in.read(b.data(),b.size());auto n=in.gcount();if(n>0&&EVP_DigestUpdate(c,b.data(),static_cast<size_t>(n))!=1)throw std::runtime_error("SHA-256 update failed");}if(!in.eof())throw std::runtime_error("backup read failed");std::array<unsigned char,EVP_MAX_MD_SIZE>h{};unsigned n=0;if(EVP_DigestFinal_ex(c,h.data(),&n)!=1||n!=32)throw std::runtime_error("SHA-256 final failed");std::ostringstream o;o<<std::hex<<std::setfill('0');for(unsigned i=0;i<n;++i)o<<std::setw(2)<<static_cast<unsigned>(h[i]);return o.str();}
 using Entry=std::pair<std::string,std::uintmax_t>;
 std::vector<Entry> inventory(const fs::path&root){std::vector<Entry>v;for(fs::recursive_directory_iterator i(root),e;i!=e;++i){auto s=i->symlink_status();if(fs::is_symlink(s))throw std::runtime_error("symlinks forbidden in backup");if(fs::is_directory(s))continue;if(!fs::is_regular_file(s))throw std::runtime_error("unsupported backup file type");auto r=i->path().lexically_relative(root);if(!excluded(r))v.emplace_back(r.generic_string(),fs::file_size(i->path()));}std::sort(v.begin(),v.end());return v;}
-void manifest(const fs::path&root){auto v=inventory(root);auto p=root/"MANIFEST.sha256.tmp";std::ofstream o(p,std::ios::binary|std::ios::trunc);if(!o)throw std::runtime_error("cannot create manifest");o<<"SHARDKV-BACKUP-3\n";for(auto&[n,z]:v)o<<sha256(root/n)<<" "<<z<<" "<<std::quoted(n)<<"\n";o.flush();if(!o)throw std::runtime_error("manifest write failed");o.close();int fd=::open(p.c_str(),O_RDONLY);if(fd<0)throw std::system_error(errno,std::generic_category(),"open manifest");int r=::fsync(fd),e=errno;::close(fd);if(r<0)throw std::system_error(e,std::generic_category(),"fsync manifest");fs::rename(p,root/"MANIFEST.sha256");sync_dir(root);}
+void manifest(const fs::path&root,const std::string&key_id){auto v=inventory(root);auto p=root/"MANIFEST.sha256.tmp";std::ofstream o(p,std::ios::binary|std::ios::trunc);if(!o)throw std::runtime_error("cannot create manifest");o<<"SHARDKV-BACKUP-4 "<<key_id<<"\n";for(auto&[n,z]:v)o<<sha256(root/n)<<" "<<z<<" "<<std::quoted(n)<<"\n";o.flush();if(!o)throw std::runtime_error("manifest write failed");o.close();int fd=::open(p.c_str(),O_RDONLY);if(fd<0)throw std::system_error(errno,std::generic_category(),"open manifest");int r=::fsync(fd),e=errno;::close(fd);if(r<0)throw std::system_error(e,std::generic_category(),"fsync manifest");fs::rename(p,root/"MANIFEST.sha256");sync_dir(root);}
 
 std::vector<unsigned char> read_bytes(const fs::path&p){
  std::ifstream in(p,std::ios::binary);if(!in)throw std::runtime_error("cannot read "+p.string());
@@ -104,6 +104,7 @@ SecretKey load_encryption_key(const fs::path&p){
   throw std::runtime_error("encryption key must be a 32-byte regular file owned by this user with mode 0600 or stricter");
  SecretKey key;std::size_t off=0;while(off<32){auto n=::read(fd,key.bytes.data()+off,32-off);if(n<0&&errno==EINTR)continue;if(n<=0)throw std::runtime_error("cannot read complete backup encryption key");off+=static_cast<std::size_t>(n);}return key;
 }
+std::string encryption_key_id(const SecretKey&key){std::array<unsigned char,32>d{};unsigned int n=0;if(EVP_Digest(key.bytes.data(),key.bytes.size(),d.data(),&n,EVP_sha256(),nullptr)!=1||n!=32)throw std::runtime_error("key ID calculation failed");std::ostringstream o;o<<std::hex<<std::setfill('0');for(auto b:d)o<<std::setw(2)<<static_cast<unsigned>(b);return o.str();}
 constexpr std::array<unsigned char,8> kAeadMagic{{'S','K','V','A','E','S','G','1'}};
 constexpr std::size_t kNonceSize=12,kTagSize=16,kAeadHeaderSize=20;
 void encrypt_file(const fs::path&path,const fs::path&tmp,const SecretKey&key,const std::string&aad){
@@ -149,27 +150,10 @@ void encrypt_payloads(const fs::path&root,const SecretKey&key){
  sync_tree_dirs(root);
 }
 
-struct VerifiedManifest{std::vector<Entry>entries;std::map<std::string,std::string>hashes;};
-VerifiedManifest parse_manifest(const std::vector<unsigned char>&bytes){
- std::istringstream in(std::string(bytes.begin(),bytes.end()));std::string line;if(!std::getline(in,line)||line!="SHARDKV-BACKUP-3")throw std::runtime_error("invalid backup manifest");
- VerifiedManifest result;std::map<std::string,bool>seen;
- while(std::getline(in,line)){std::istringstream row(line);std::string h,n;std::uintmax_t z{};
-  if(!(row>>h>>z>>std::quoted(n))||h.size()!=64||n.empty())throw std::runtime_error("malformed manifest entry");row>>std::ws;if(!row.eof())throw std::runtime_error("unexpected trailing manifest fields");
-  if(!std::all_of(h.begin(),h.end(),[](unsigned char x){return(x>='0'&&x<='9')||(x>='a'&&x<='f');}))throw std::runtime_error("invalid SHA-256 encoding");
-  fs::path p(n);if(p.empty()||p.is_absolute()||p.has_root_name())throw std::runtime_error("absolute manifest path");for(auto&part:p)if(part==".."||part=="."||part.empty())throw std::runtime_error("unsafe manifest path");
-  if(p.generic_string()!=n||n=="MANIFEST.sha256"||n=="MANIFEST.sha256.tmp"||n=="MANIFEST.sig"||n=="MANIFEST.sig.tmp"||!seen.emplace(n,true).second)throw std::runtime_error("duplicate or reserved manifest path");
-  result.entries.emplace_back(n,z);result.hashes.emplace(n,h);
- }
- if(!in.eof())throw std::runtime_error("manifest read failed");std::sort(result.entries.begin(),result.entries.end());return result;
-}
-VerifiedManifest verify_impl(const fs::path&root,const fs::path&pub,const SecretKey&key){
- if(!fs::is_directory(root)||fs::is_symlink(fs::symlink_status(root)))throw std::runtime_error("backup directory missing or is a symlink");
- const auto manifest_bytes=read_regular_file(root/"MANIFEST.sha256",16*1024*1024);const auto signature=read_regular_file(root/"MANIFEST.sig",64);
- verify_signature(pub,manifest_bytes,signature);const auto verified=parse_manifest(manifest_bytes);const auto actual=inventory(root);
- if(verified.entries!=actual)throw std::runtime_error("backup inventory mismatch");
- for(const auto&[name,size]:verified.entries){const auto payload=decrypt_file(root/name,nullptr,key,name);if(payload.size!=size||payload.sha256!=verified.hashes.at(name))throw std::runtime_error("encrypted payload inventory mismatch: "+name);}
- return verified;
-}
+struct VerifiedManifest{std::vector<Entry>entries;std::map<std::string,std::string>hashes;std::string key_id;};
+VerifiedManifest parse_manifest(const std::vector<unsigned char>&bytes){std::istringstream in(std::string(bytes.begin(),bytes.end()));std::string line;if(!std::getline(in,line))throw std::runtime_error("invalid backup manifest");VerifiedManifest r;if(line=="SHARDKV-BACKUP-3")r.key_id.clear();else if(line.rfind("SHARDKV-BACKUP-4 ",0)==0){r.key_id=line.substr(17);if(r.key_id.size()!=64||!std::all_of(r.key_id.begin(),r.key_id.end(),[](unsigned char x){return std::isxdigit(x);}))throw std::runtime_error("invalid backup key ID");}else throw std::runtime_error("unsupported backup manifest version");std::map<std::string,bool>seen;while(std::getline(in,line)){std::istringstream row(line);std::string h,n;std::uintmax_t z{};if(!(row>>h>>z>>std::quoted(n))||h.size()!=64||n.empty())throw std::runtime_error("malformed manifest entry");row>>std::ws;if(!row.eof())throw std::runtime_error("unexpected trailing manifest fields");if(!std::all_of(h.begin(),h.end(),[](unsigned char x){return std::isxdigit(x);}))throw std::runtime_error("invalid SHA-256");fs::path p(n);if(p.empty()||p.is_absolute()||p.has_root_name())throw std::runtime_error("absolute manifest path");for(auto&part:p)if(part==".."||part=="."||part.empty())throw std::runtime_error("unsafe manifest path");if(p.generic_string()!=n||n=="MANIFEST.sha256"||n=="MANIFEST.sha256.tmp"||n=="MANIFEST.sig"||n=="MANIFEST.sig.tmp"||!seen.emplace(n,true).second)throw std::runtime_error("duplicate or reserved manifest path");r.entries.emplace_back(n,z);r.hashes.emplace(n,h);}if(!in.eof())throw std::runtime_error("manifest read failed");std::sort(r.entries.begin(),r.entries.end());return r;}
+VerifiedManifest verify_impl(const fs::path&root,const fs::path&pub,const SecretKey&key){if(!fs::is_directory(root)||fs::is_symlink(fs::symlink_status(root)))throw std::runtime_error("backup directory missing or is a symlink");const auto mb=read_regular_file(root/"MANIFEST.sha256",16*1024*1024);const auto sig=read_regular_file(root/"MANIFEST.sig",64);verify_signature(pub,mb,sig);const auto v=parse_manifest(mb);if(!v.key_id.empty()&&v.key_id!=encryption_key_id(key))throw std::runtime_error("backup encryption key ID mismatch");const auto actual=inventory(root);if(v.entries!=actual)throw std::runtime_error("backup inventory mismatch");for(const auto&[name,size]:v.entries){const auto p=decrypt_file(root/name,nullptr,key,name);if(p.size!=size||p.sha256!=v.hashes.at(name))throw std::runtime_error("encrypted payload inventory mismatch: "+name);}return v;}
+SecretKey load_keyring_key(const fs::path&root,const fs::path&pub,const fs::path&ring){const auto mb=read_regular_file(root/"MANIFEST.sha256",16*1024*1024);const auto sig=read_regular_file(root/"MANIFEST.sig",64);verify_signature(pub,mb,sig);const auto m=parse_manifest(mb);if(m.key_id.empty())throw std::runtime_error("legacy v3 backup requires explicit --encryption-key");int fd=::open(ring.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)throw std::system_error(errno,std::generic_category(),"open keyring");struct G{int fd;~G(){if(fd>=0)::close(fd);}}g{fd};struct stat st{};if(::fstat(fd,&st)<0||!S_ISDIR(st.st_mode)||st.st_uid!=::geteuid()||(st.st_mode&0077)!=0)throw std::runtime_error("keyring must be owned by this user and mode 0700 or stricter");auto key=load_encryption_key(ring/(m.key_id+".key"));if(encryption_key_id(key)!=m.key_id)throw std::runtime_error("keyring key ID mismatch");return key;}
 bool within(const fs::path&parent,const fs::path&child){
  auto a=parent.begin(),b=child.begin();for(;a!=parent.end()&&b!=child.end()&&*a==*b;++a,++b){}
  return a==parent.end();
@@ -203,17 +187,12 @@ void create(const fs::path&src,const fs::path&dst,const fs::path&signing_private
  if(fs::exists(dst)||fs::is_symlink(fs::symlink_status(dst)))throw std::runtime_error("backup destination already exists");
  auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);Lock lock(source/"engine"/".shardkv.lock");
  auto stage=make_stage(parent,dst.filename().string()+".staging");
- try{copy_tree(source,stage);encrypt_payloads(stage,key);manifest(stage);sign_manifest(stage,signing_private_key);publish_noreplace(stage,dst);sync_dir(parent);}
+ try{copy_tree(source,stage);encrypt_payloads(stage,key);manifest(stage,encryption_key_id(key));sign_manifest(stage,signing_private_key);publish_noreplace(stage,dst);sync_dir(parent);}
  catch(...){std::error_code e;fs::remove_all(stage,e);throw;}
 }
 void verify(const fs::path&p,const fs::path&pub,const fs::path&key_path){const auto key=load_encryption_key(key_path);verify_impl(p,pub,key);}
-void restore(const fs::path&src,const fs::path&dst,const fs::path&pub,const fs::path&key_path){
- const auto key=load_encryption_key(key_path);const auto verified=verify_impl(src,pub,key);
- reject_overlap(fs::canonical(src),fs::weakly_canonical(dst));if(fs::exists(dst)||fs::is_symlink(fs::symlink_status(dst)))throw std::runtime_error("restore destination must not exist");
- auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);auto stage=make_stage(parent,dst.filename().string()+".restore");
- try{for(const auto&[name,size]:verified.entries){auto from=src/name;auto to=stage/name;fs::create_directories(to.parent_path());const auto payload=decrypt_file(from,&to,key,name);if(payload.size!=size||payload.sha256!=verified.hashes.at(name))throw std::runtime_error("encrypted payload changed during restore: "+name);}
-  sync_tree_dirs(stage);publish_noreplace(stage,dst);sync_dir(parent);
- }catch(...){std::error_code e;fs::remove_all(stage,e);throw;}
+void verify_with_keyring(const fs::path&p,const fs::path&pub,const fs::path&ring){const auto key=load_keyring_key(p,pub,ring);verify_impl(p,pub,key);}
+void restore_impl(const fs::path&src,const fs::path&dst,const fs::path&pub,const SecretKey&key){const auto v=verify_impl(src,pub,key);reject_overlap(fs::canonical(src),fs::weakly_canonical(dst));if(fs::exists(dst)||fs::is_symlink(fs::symlink_status(dst)))throw std::runtime_error("restore destination must not exist");auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);auto stage=make_stage(parent,dst.filename().string()+".restore");try{for(const auto&[name,size]:v.entries){auto to=stage/name;fs::create_directories(to.parent_path());const auto p=decrypt_file(src/name,&to,key,name);if(p.size!=size||p.sha256!=v.hashes.at(name))throw std::runtime_error("encrypted payload changed during restore: "+name);}sync_tree_dirs(stage);publish_noreplace(stage,dst);sync_dir(parent);}catch(...){std::error_code e;fs::remove_all(stage,e);throw;}}
+void restore(const fs::path&a,const fs::path&b,const fs::path&c,const fs::path&d){const auto key=load_encryption_key(d);restore_impl(a,b,c,key);}
+void restore_with_keyring(const fs::path&a,const fs::path&b,const fs::path&c,const fs::path&d){const auto key=load_keyring_key(a,c,d);restore_impl(a,b,c,key);}
 }
-}
-

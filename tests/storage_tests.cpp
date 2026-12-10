@@ -81,6 +81,7 @@ void generate_backup_keypair(const std::filesystem::path& private_path,
         throw std::runtime_error("cannot restrict test private key permissions");
 }
 
+std::string backup_test_key_id(const std::filesystem::path&p){std::ifstream in(p,std::ios::binary);std::array<unsigned char,32>k{};in.read(reinterpret_cast<char*>(k.data()),k.size());if(in.gcount()!=32)throw std::runtime_error("cannot read test key");std::array<unsigned char,32>d{};unsigned n=0;if(EVP_Digest(k.data(),k.size(),d.data(),&n,EVP_sha256(),nullptr)!=1||n!=32)throw std::runtime_error("test key digest failed");std::ostringstream o;o<<std::hex<<std::setfill('0');for(auto b:d)o<<std::setw(2)<<static_cast<unsigned>(b);return o.str();}
 void resign_test_manifest(const std::filesystem::path&,const std::filesystem::path&);
 void generate_backup_encryption_key(const std::filesystem::path& path,unsigned char seed) {
  std::filesystem::create_directories(path.parent_path());std::array<unsigned char,32> key{};
@@ -2662,7 +2663,18 @@ int main() {
             const auto rotated=root/"backup-image-rotated";
             shardkv::backup::create(src,rotated,key_b_priv,encryption_b);
             shardkv::backup::verify(rotated,key_b_pub,encryption_b);
-            // Rotation is forward-only: old archives remain recoverable with their original key pair.
+            const auto keyring=root/"backup-keyring";std::filesystem::create_directories(keyring);::chmod(keyring.c_str(),S_IRUSR|S_IWUSR|S_IXUSR);
+            std::filesystem::copy_file(encryption_a,keyring/(backup_test_key_id(encryption_a)+".key"));
+            std::filesystem::copy_file(encryption_b,keyring/(backup_test_key_id(encryption_b)+".key"));
+            shardkv::backup::verify_with_keyring(rotated,key_b_pub,keyring);
+            const auto keyring_restore=root/"backup-keyring-restore";shardkv::backup::restore_with_keyring(rotated,keyring_restore,key_b_pub,keyring);
+            { shardkv::Engine e(keyring_restore/"engine");require(e.get("backup-key")==std::optional<std::string>("durable-value"),"keyring must auto-select the signed encryption key"); }
+            const auto legacy_v3=root/"backup-legacy-v3";std::filesystem::copy(backup,legacy_v3,std::filesystem::copy_options::recursive);
+            {std::ifstream in(legacy_v3/"MANIFEST.sha256",std::ios::binary);std::string data((std::istreambuf_iterator<char>(in)),{});auto nl=data.find('\\n');data.replace(0,nl,"SHARDKV-BACKUP-3");std::ofstream out(legacy_v3/"MANIFEST.sha256",std::ios::binary|std::ios::trunc);out<<data;}
+            resign_test_manifest(legacy_v3,key_a_priv);shardkv::backup::verify(legacy_v3,key_a_pub,encryption_a);
+            bool legacy_auto_rejected=false;try{shardkv::backup::verify_with_keyring(legacy_v3,key_a_pub,keyring);}catch(const std::runtime_error&){legacy_auto_rejected=true;}
+            require(legacy_auto_rejected,"legacy v3 backup must remain explicit-key only");std::filesystem::remove_all(legacy_v3);
+                        // Rotation is forward-only: old archives remain recoverable with their original key pair.
             const auto old_after_rotation=root/"backup-old-after-rotation";
             shardkv::backup::verify(backup,key_a_pub,encryption_a);
             shardkv::backup::restore(backup,old_after_rotation,key_a_pub,encryption_a);

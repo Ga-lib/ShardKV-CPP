@@ -11,4 +11,6 @@ void verify(const std::filesystem::path& backup_directory, const std::filesystem
             const std::filesystem::path& encryption_key);
 void restore(const std::filesystem::path& backup_directory, const std::filesystem::path& destination,
              const std::filesystem::path& trusted_public_key, const std::filesystem::path& encryption_key);
+void verify_with_keyring(const std::filesystem::path& backup_directory, const std::filesystem::path& trusted_public_key, const std::filesystem::path& keyring_directory);
+void restore_with_keyring(const std::filesystem::path& backup_directory, const std::filesystem::path& destination, const std::filesystem::path& trusted_public_key, const std::filesystem::path& keyring_directory);
 }

@@ -91,6 +91,20 @@ The \`shardkv-backup\` utility copies a **stopped node's complete data directory
 
 Verification now pins the signed manifest bytes once, rejects symlinked metadata, and uses those exact parsed entries throughout restore. Each encrypted payload is opened without following symlinks; its SHA-256 is computed over the exact bytes consumed by AES-GCM, closing the verify/restore time-of-check-to-time-of-use gap. Restored files are created exclusively with mode 0600 inside a private staging directory.
 
+New backups use manifest format `SHARDKV-BACKUP-4`. The signed manifest header contains a non-secret key ID, calculated as SHA-256 of the raw 32-byte encryption key. Restore can use this ID to select one exact key from a local keyring.
+
+Create a keyring directory owned by the backup operator with mode `0700`. Store each key as `<sha256-key-id>.key`; each key file must remain mode `0600`, have one hard link, and be owned by the process user. Keep old keys until all backups encrypted with them expire.
+
+```bash
+umask 077
+mkdir -m 700 ./backup-keyring
+# Store each raw key as ./backup-keyring/<sha256-key-id>.key
+./build/shardkv-backup verify ./backups/raft-n1 --trusted-key ./backup-trusted-public.pem --keyring ./backup-keyring
+./build/shardkv-backup restore ./backups/raft-n1 ./raft-n1-restored --trusted-key ./backup-trusted-public.pem --keyring ./backup-keyring
+```
+
+The tool verifies the Ed25519 signature before trusting the key ID. It loads only the exact matching key file; it never tries every key. Missing or insecure key files fail closed. Existing `SHARDKV-BACKUP-3` backups remain compatible through the explicit `--encryption-key` option. Since v3 has no key ID, automatic selection is unavailable for those archives.
+
 The 32-byte encryption key is a separate raw key file. It must be a regular file owned by the effective process user, have no group/other permissions (normally mode 0600), contain exactly 32 bytes, and have one hard link. The utility opens it without following symlinks and rejects insecure key files. Keep this key separate from both the backup directory and the Ed25519 signing key. Do not place either secret in source control, logs, or the backup itself. Use a secret manager or tightly restricted host file in deployments. Back up the encryption key securely: losing it makes encrypted backups unrecoverable. There is no key derivation, escrow, recovery phrase, or server-side recovery path in this format.
 
 **Safe encryption-key rollover (manual, backup-preserving):**
