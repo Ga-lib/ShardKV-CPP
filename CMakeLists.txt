@@ -9,6 +9,7 @@ find_package(Threads REQUIRED)
 find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS SSL Crypto)
 
 add_library(shardkv
+    src/backup/backup.cpp
     src/storage/engine.cpp
     src/network/protocol.cpp
     src/replication/replica_log.cpp

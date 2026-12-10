@@ -85,6 +85,19 @@ Use a distinct certificate and private key for each node. Each certificate must 
 
 If all three TLS variables are unset, the node falls back to plaintext Raft transport for development compatibility unless `SHARDKV_RAFT_REQUIRE_TLS=1` is set. That flag makes startup fail closed when peer TLS credentials are missing. Set it on every production node. A partial or empty TLS configuration always fails startup; it does not silently downgrade. **Do not use plaintext mode on an untrusted network.** mTLS protects Raft peer RPCs only. It does not encrypt or authenticate the client TCP listener, provide application-user authorization, encrypt data at rest, or secure the host. Keep client ports behind a trusted network boundary and protect data directories and private keys.
 
+## Offline Raft node backup and restore
+
+The `shardkv-backup` utility copies a **stopped node's complete data directory** into a new backup directory. It refuses to run while the node's engine lock is held. It excludes only ephemeral lock/socket and temporary files, writes a SHA-256 manifest, fsyncs the manifest and directory, and publishes the backup by atomic rename. Verification rejects missing, added, resized, or modified durable files. Restore verifies the source first, stages the restored files, verifies the staged copy, and atomically publishes to a destination that must not already exist.
+
+Stop the Raft process on each node before backing it up. To capture a cluster-wide consistent point, stop writes and stop **all** nodes first, back up each node data directory, then restart the cluster. Store the backups off-host and protect them as sensitive data. Restore each node into a fresh data directory; do not restore over a running or existing node directory. This is an offline per-node image workflow, not an online distributed snapshot coordinator.
+
+```bash
+# Build includes shardkv-backup
+./build/shardkv-backup create ./raft-n1 ./backups/raft-n1
+./build/shardkv-backup verify ./backups/raft-n1
+./build/shardkv-backup restore ./backups/raft-n1 ./raft-n1-restored
+```
+
 ## Raft cluster (experimental)
 
 Build includes `shardkv-raft-node`, which combines a Raft RPC listener and a client TCP listener. Each node needs a unique ID, data directory, client port, Raft port, and a peer endpoint registry. Peer arguments use `peer-id@host:raft-port`. The registry may include prospective voters; active voters are recovered from the durable committed configuration.
