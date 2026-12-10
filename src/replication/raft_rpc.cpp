@@ -43,14 +43,14 @@ struct Reader{
 };
 class RpcStream {
 public:
- RpcStream(int fd,const RaftRpcTlsClientConfig* c):fd_(fd){if(c){if(!c->context||c->ca_file.empty()||c->expected_peer_id.empty())throw std::invalid_argument("incomplete outbound mTLS config");tls_=std::make_unique<RaftTlsSession>(c->context,fd_);fd_=-1;tls_->handshake(false);verify_peer(c->expected_peer_id,c->ca_file);}}
- RpcStream(int fd,const RaftRpcTlsServerConfig* c):fd_(-1){if(c){if(!c->context||c->ca_file.empty())throw std::invalid_argument("incomplete inbound mTLS config");int copy=::dup(fd);if(copy<0)throw std::runtime_error("cannot duplicate Raft TLS socket");tls_=std::make_unique<RaftTlsSession>(c->context,copy);tls_->handshake(true);}else fd_=-1;}
- ~RpcStream(){if(fd_>=0)::close(fd_);} RpcStream(const RpcStream&)=delete;RpcStream& operator=(const RpcStream&)=delete;
+ RpcStream(int fd,const RaftRpcTlsClientConfig* c):fd_(fd),owns_fd_(true){if(c){if(!c->context||c->ca_file.empty()||c->expected_peer_id.empty())throw std::invalid_argument("incomplete outbound mTLS config");tls_=std::make_unique<RaftTlsSession>(c->context,fd_);fd_=-1;owns_fd_=false;tls_->handshake(false);verify_peer(c->expected_peer_id,c->ca_file);}}
+ RpcStream(int fd,const RaftRpcTlsServerConfig* c):fd_(fd){if(c){if(!c->context||c->ca_file.empty())throw std::invalid_argument("incomplete inbound mTLS config");int copy=::dup(fd);if(copy<0)throw std::runtime_error("cannot duplicate Raft TLS socket");tls_=std::make_unique<RaftTlsSession>(c->context,copy);fd_=-1;tls_->handshake(true);}}
+ ~RpcStream(){if(owns_fd_&&fd_>=0)::close(fd_);} RpcStream(const RpcStream&)=delete;RpcStream& operator=(const RpcStream&)=delete;
  bool read(void* data,std::size_t n){auto*p=static_cast<char*>(data);std::size_t d=0;while(d<n){int r=0;if(tls_)r=tls_->read(p+d,static_cast<int>(std::min<std::size_t>(n-d,INT_MAX)));else{auto x=::recv(fd_,p+d,n-d,0);if(x<=0)return false;r=static_cast<int>(x);}if(r<=0)return false;d+=static_cast<std::size_t>(r);}return true;}
  bool write(const void* data,std::size_t n){auto*p=static_cast<const char*>(data);std::size_t d=0;while(d<n){int r=0;if(tls_)r=tls_->write(p+d,static_cast<int>(std::min<std::size_t>(n-d,INT_MAX)));else{auto x=::send(fd_,p+d,n-d,MSG_NOSIGNAL);if(x<=0)return false;r=static_cast<int>(x);}if(r<=0)return false;d+=static_cast<std::size_t>(r);}return true;}
  void verify_peer(const std::string&id,const std::filesystem::path&ca){if(!tls_)return;std::unique_ptr<X509,decltype(&X509_free)>cert(tls_->peer_certificate(),X509_free);verify_raft_certificate_chain(cert.get(),ca);verify_raft_certificate_identity(cert.get(),id);}
  int fd()const noexcept{return fd_;}
-private:int fd_{-1};std::unique_ptr<RaftTlsSession>tls_;
+private:int fd_{-1};bool owns_fd_{false};std::unique_ptr<RaftTlsSession>tls_;
 };
 bool read_all(RpcStream&s,void*d,std::size_t n){return s.read(d,n);}
 bool write_all(RpcStream&s,const void*d,std::size_t n){return s.write(d,n);}
