@@ -165,8 +165,8 @@ void RaftLog::publish(std::uint64_t base_index,std::uint64_t base_term,const std
   test_hooks::maybe_fail(test_hooks::FailurePoint::Rename,"injected Raft log rename failure");
 #endif
   std::filesystem::rename(temp,path_,ec);
-    if(encryption_enabled_) ++storage_generation_;
   if(ec)throw std::filesystem::filesystem_error("publish Raft log failed",temp,path_,ec);
+  if(encryption_enabled_) ++storage_generation_;
  } catch(...) {
   (void)fd.close();
   std::error_code ignored;
