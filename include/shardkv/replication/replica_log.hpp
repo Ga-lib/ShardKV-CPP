@@ -29,10 +29,21 @@ public:
     [[nodiscard]] ApplyResult apply(std::uint64_t sequence, Operation operation,
                                     std::string_view key, std::string_view value = {});
     [[nodiscard]] std::uint64_t last_sequence() const;
+    // Re-encrypt every retained record with the active key and atomically publish
+    // the next durable log generation. Returns the number of records rewritten.
+    [[nodiscard]] std::size_t compact();
+    [[nodiscard]] std::uint64_t generation() const;
 
     static constexpr std::uint32_t max_field_size = 1024U * 1024U;
 
 private:
+    struct Record {
+        std::uint64_t sequence{};
+        Operation operation{};
+        std::string key;
+        std::string value;
+        std::uint32_t checksum{};
+    };
     void recover();
 
     std::filesystem::path path_;
@@ -45,6 +56,8 @@ private:
     mutable std::mutex mutex_;
     std::uint64_t last_sequence_{0};
     std::vector<std::uint32_t> record_checksums_;
+    std::vector<Record> records_;
+    std::uint64_t generation_{0};
     bool append_failed_{false};
 };
 
