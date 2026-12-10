@@ -28,7 +28,7 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
                                        std::chrono::milliseconds election_max,
                                        std::chrono::milliseconds heartbeat,
                                        std::size_t snapshot_threshold, RaftSnapshotTransferStore* transfers,
-                                       RaftConfigurationStore* configurations)
+                                       RaftConfigurationStore* configurations,std::optional<RaftTlsConfig> tls_config)
     : node_id_(std::move(id)),peers_(std::move(peers)),node_(node),log_(log),
       progress_(progress),state_machine_(machine),snapshots_(snapshots),transfers_(transfers),configurations_(configurations),snapshot_threshold_(snapshot_threshold),election_timer_(election_min,election_max),
       heartbeat_(heartbeat),tls_config_(std::move(tls_config)) {
@@ -47,6 +47,15 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
     if (active_peers.size() != node_.peer_count())
         throw std::invalid_argument("runtime endpoint registry is missing a configured Raft voter");
     peers_ = std::move(active_peers);
+    if(tls_config_) {
+        if(tls_config_->node_id!=node_id_) throw std::invalid_argument("Raft TLS certificate node ID must match runtime node ID");
+        tls_client_context_=std::make_unique<RaftTlsContext>(*tls_config_,RaftTlsRole::Client);
+        tls_server_context_=std::make_unique<RaftTlsContext>(*tls_config_,RaftTlsRole::Server);
+        rpc_tls_server_={tls_server_context_->native_handle(),tls_config_->ca_file};
+        rpc_server_=std::make_unique<RaftRpcServer>(port,node_,snapshots_,transfers_,8,128,&rpc_tls_server_);
+    } else {
+        rpc_server_=std::make_unique<RaftRpcServer>(port,node_,snapshots_,transfers_);
+    }
     synchronize_committed_configuration();
 }
 RaftClusterRuntime::~RaftClusterRuntime(){stop();}\nstd::optional<RaftRpcTlsClientConfig> RaftClusterRuntime::client_tls_for(const std::string& peer_id) const {\n    if(!tls_config_) return std::nullopt;\n    return RaftRpcTlsClientConfig{tls_client_context_->native_handle(),tls_config_->ca_file,peer_id};\n}
