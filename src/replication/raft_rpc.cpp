@@ -1,6 +1,7 @@
 #include "shardkv/replication/raft_rpc.hpp"
 #include "shardkv/replication/raft_tls.hpp"
 #include <climits>
+#include <optional>
 #include <filesystem>
 #include "shardkv/network/server_runtime.hpp"
 #include <arpa/inet.h>
@@ -121,17 +122,18 @@ int connect_endpoint(const RaftEndpoint&e,double timeout_seconds,int connect_tim
  throw std::runtime_error("Raft RPC peer unavailable");
 }
 std::vector<std::uint8_t> call(const RaftEndpoint&e,const std::vector<std::uint8_t>&body,
-                               double timeout_seconds=1.0,int connect_timeout_ms=750){
- int fd=connect_endpoint(e,timeout_seconds,connect_timeout_ms);auto frame=envelope("SKR1",body);
- const bool sent=write_all(fd,frame.data(),frame.size());std::vector<std::uint8_t>response;
- const bool got=sent&&recv_frame(fd,"SKS1",response);::close(fd);
+                               double timeout_seconds=1.0,int connect_timeout_ms=750,const RaftRpcTlsClientConfig* tls=nullptr){
+ int fd=connect_endpoint(e,timeout_seconds,connect_timeout_ms);RpcStream stream(fd,tls);auto frame=envelope("SKR1",body);
+ const bool sent=write_all(stream,frame.data(),frame.size());std::vector<std::uint8_t>response;
+ const bool got=sent&&recv_frame(stream,"SKS1",response);
  if(!got)throw std::runtime_error("invalid or missing Raft RPC response");
  return response;
 }
 void serve_one(int fd,RaftNode&node,RaftSnapshotStore&snapshots,RaftSnapshotTransferStore*transfers,const RaftRpcTlsServerConfig* tls){
  timeval tv{3,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+ std::unique_ptr<RpcStream> stream;try{stream=std::make_unique<RpcStream>(fd,tls);}catch(...){return;}
  std::vector<std::uint8_t>body;
- if(!recv_frame(fd,"SKR1",body,true))return;
+ if(!recv_frame(*stream,"SKR1",body,true))return;
  std::vector<std::uint8_t>response;
  try{
   Reader r{body};const auto type=r.byte();
@@ -173,7 +175,7 @@ void serve_one(int fd,RaftNode&node,RaftSnapshotStore&snapshots,RaftSnapshotTran
 RequestVoteResponse send_request_vote(const RaftEndpoint&e,const RequestVoteRequest&q){
  auto b=call(e,encode_vote(q),0.25,100);Reader r{b};if(r.byte()!=0x81)throw std::runtime_error("unexpected Raft vote response");RequestVoteResponse x; x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid vote response boolean");x.vote_granted=v!=0;r.finish();return x;
 }
-AppendEntriesResponse send_append_entries(const RaftEndpoint&e,const AppendEntriesRequest&q,std::chrono::milliseconds timeout){
+AppendEntriesResponse send_append_entries(const RaftEndpoint&e,const AppendEntriesRequest&q,std::chrono::milliseconds timeout,const RaftRpcTlsClientConfig* tls){
  if(timeout<=std::chrono::milliseconds::zero())throw std::invalid_argument("Raft AppendEntries timeout must be positive");
  auto b=call(e,encode_append(q),std::chrono::duration<double>(timeout).count(),100,tls);Reader r{b};if(r.byte()!=0x82)throw std::runtime_error("unexpected Raft append response");AppendEntriesResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid append response boolean");x.success=v!=0;x.match_index=r.u64();r.finish();return x;
 }
@@ -193,7 +195,7 @@ SnapshotTransferChunkResponse send_snapshot_chunk(const RaftEndpoint&e,std::uint
  auto b=call(e,body,10,750,tls);Reader r{b};if(r.byte()!=0x85)throw std::runtime_error("unexpected snapshot chunk response");
  SnapshotTransferChunkResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid snapshot chunk response boolean");x.success=v!=0;x.durable_offset=r.u64();r.finish();return x;
 }
-SnapshotTransferFinishResponse send_finish_snapshot(const RaftEndpoint&e,std::uint64_t term,const std::string&leader,const std::string&id){
+SnapshotTransferFinishResponse send_finish_snapshot(const RaftEndpoint&e,std::uint64_t term,const std::string&leader,const std::string&id,const RaftRpcTlsClientConfig* tls){
  std::vector<std::uint8_t>body{6};put64(body,term);put_string(body,leader);put_string(body,id);auto b=call(e,body,60,750,tls);Reader r{b};if(r.byte()!=0x86)throw std::runtime_error("unexpected snapshot finish response");
  SnapshotTransferFinishResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid snapshot finish response boolean");x.success=v!=0;x.last_included_index=r.u64();r.finish();return x;
 }
