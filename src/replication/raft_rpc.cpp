@@ -1,4 +1,7 @@
 #include "shardkv/replication/raft_rpc.hpp"
+#include "shardkv/replication/raft_tls.hpp"
+#include <climits>
+#include <filesystem>
 #include "shardkv/network/server_runtime.hpp"
 #include <arpa/inet.h>
 #include <array>
@@ -37,25 +40,36 @@ struct Reader{
  std::string str(){auto n=u32();if(n>kMaxString)throw std::runtime_error("Raft RPC string exceeds limit");need(n);std::string s(reinterpret_cast<const char*>(b.data()+p),n);p+=n;return s;}
  void finish(){if(p!=b.size())throw std::runtime_error("trailing bytes in Raft RPC payload");}
 };
-bool read_all(int fd,void*data,std::size_t n){auto*p=static_cast<char*>(data);std::size_t d=0;while(d<n){auto r=::recv(fd,p+d,n-d,0);if(r<=0)return false;d+=static_cast<std::size_t>(r);}return true;}
-bool write_all(int fd,const void*data,std::size_t n){auto*p=static_cast<const char*>(data);std::size_t d=0;while(d<n){auto r=::send(fd,p+d,n-d,MSG_NOSIGNAL);if(r<=0)return false;d+=static_cast<std::size_t>(r);}return true;}
+class RpcStream {
+public:
+ RpcStream(int fd,const RaftRpcTlsClientConfig* c):fd_(fd){if(c){if(!c->context||c->ca_file.empty()||c->expected_peer_id.empty())throw std::invalid_argument("incomplete outbound mTLS config");tls_=std::make_unique<RaftTlsSession>(c->context,fd_);fd_=-1;tls_->handshake(false);verify_peer(c->expected_peer_id,c->ca_file);}}
+ RpcStream(int fd,const RaftRpcTlsServerConfig* c):fd_(-1){if(c){if(!c->context||c->ca_file.empty())throw std::invalid_argument("incomplete inbound mTLS config");int copy=::dup(fd);if(copy<0)throw std::runtime_error("cannot duplicate Raft TLS socket");tls_=std::make_unique<RaftTlsSession>(c->context,copy);tls_->handshake(true);}else fd_=fd;}
+ ~RpcStream(){if(fd_>=0)::close(fd_);} RpcStream(const RpcStream&)=delete;RpcStream& operator=(const RpcStream&)=delete;
+ bool read(void* data,std::size_t n){auto*p=static_cast<char*>(data);std::size_t d=0;while(d<n){int r=0;if(tls_)r=tls_->read(p+d,static_cast<int>(std::min<std::size_t>(n-d,INT_MAX)));else{auto x=::recv(fd_,p+d,n-d,0);if(x<=0)return false;r=static_cast<int>(x);}if(r<=0)return false;d+=static_cast<std::size_t>(r);}return true;}
+ bool write(const void* data,std::size_t n){auto*p=static_cast<const char*>(data);std::size_t d=0;while(d<n){int r=0;if(tls_)r=tls_->write(p+d,static_cast<int>(std::min<std::size_t>(n-d,INT_MAX)));else{auto x=::send(fd_,p+d,n-d,MSG_NOSIGNAL);if(x<=0)return false;r=static_cast<int>(x);}if(r<=0)return false;d+=static_cast<std::size_t>(r);}return true;}
+ void verify_peer(const std::string&id,const std::filesystem::path&ca){if(!tls_)return;std::unique_ptr<X509,decltype(&X509_free)>cert(tls_->peer_certificate(),X509_free);verify_raft_certificate_chain(cert.get(),ca);verify_raft_certificate_identity(cert.get(),id);}
+ int fd()const noexcept{return fd_;}
+private:int fd_{-1};std::unique_ptr<RaftTlsSession>tls_;
+};
+bool read_all(RpcStream&s,void*d,std::size_t n){return s.read(d,n);}
+bool write_all(RpcStream&s,const void*d,std::size_t n){return s.write(d,n);}
 std::vector<std::uint8_t> envelope(const char magic[4],const std::vector<std::uint8_t>&body){
  if(body.empty()||body.size()>kMaxRpcFrame)throw std::length_error("Raft RPC frame size outside bounds");
  std::vector<std::uint8_t> f(magic,magic+4);put32(f,static_cast<std::uint32_t>(body.size()));
  f.insert(f.end(),body.begin(),body.end());put32(f,crc32(body.data(),body.size()));return f;
 }
-bool recv_frame(int fd,const char magic[4],std::vector<std::uint8_t>&body,bool server_side=false){
- std::array<std::uint8_t,8>h{};if(!read_all(fd,h.data(),h.size()))return false;
+bool recv_frame(RpcStream& stream,const char magic[4],std::vector<std::uint8_t>&body,bool server_side=false){
+ std::array<std::uint8_t,8>h{};if(!read_all(stream,h.data(),h.size()))return false;
  if(std::memcmp(h.data(),magic,4)!=0)return false;
  const auto n=get32(h.data()+4);if(n==0||n>kMaxRpcFrame)return false;
  std::vector<std::uint8_t> all(n+4);
- if(!read_all(fd,all.data(),1))return false;
+ if(!read_all(stream,all.data(),1))return false;
  if(server_side) {
   timeval tv{all[0]==3?60:3,0};
   (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
   (void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
  }
- if(n+3>0&&!read_all(fd,all.data()+1,n+3))return false;
+ if(n+3>0&&!read_all(stream,all.data()+1,n+3))return false;
  if(crc32(all.data(),n)!=get32(all.data()+n))return false;
  body.assign(all.begin(),all.begin()+n);return true;
 }
@@ -114,17 +128,17 @@ std::vector<std::uint8_t> call(const RaftEndpoint&e,const std::vector<std::uint8
  if(!got)throw std::runtime_error("invalid or missing Raft RPC response");
  return response;
 }
-void serve_one(int fd,RaftNode&node,RaftSnapshotStore&snapshots,RaftSnapshotTransferStore*transfers){
+void serve_one(int fd,RaftNode&node,RaftSnapshotStore&snapshots,RaftSnapshotTransferStore*transfers,const RaftRpcTlsServerConfig* tls){
  timeval tv{3,0};(void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));(void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
  std::vector<std::uint8_t>body;
  if(!recv_frame(fd,"SKR1",body,true))return;
  std::vector<std::uint8_t>response;
  try{
   Reader r{body};const auto type=r.byte();
-  if(type==1){RequestVoteRequest q;q.term=r.u64();q.candidate_id=r.str();q.last_log_index=r.u64();q.last_log_term=r.u64();r.finish();response=encode_vote_response(node.handle_request_vote(q));}
-  else if(type==2){AppendEntriesRequest q;q.term=r.u64();q.leader_id=r.str();q.prev_log_index=r.u64();q.prev_log_term=r.u64();q.leader_commit=r.u64();const auto n=r.u32();if(n>1024)throw std::length_error("AppendEntries batch exceeds limit");q.entries.reserve(n);for(std::uint32_t i=0;i<n;++i)q.entries.push_back({r.u64(),r.str()});r.finish();response=encode_append_response(node.handle_append_entries(q));}
+  if(type==1){RequestVoteRequest q;q.term=r.u64();q.candidate_id=r.str();stream->verify_peer(q.candidate_id,tls?tls->ca_file:std::filesystem::path{});q.last_log_index=r.u64();q.last_log_term=r.u64();r.finish();response=encode_vote_response(node.handle_request_vote(q));}
+  else if(type==2){AppendEntriesRequest q;q.term=r.u64();q.leader_id=r.str();stream->verify_peer(q.leader_id,tls?tls->ca_file:std::filesystem::path{});q.prev_log_index=r.u64();q.prev_log_term=r.u64();q.leader_commit=r.u64();const auto n=r.u32();if(n>1024)throw std::length_error("AppendEntries batch exceeds limit");q.entries.reserve(n);for(std::uint32_t i=0;i<n;++i)q.entries.push_back({r.u64(),r.str()});r.finish();response=encode_append_response(node.handle_append_entries(q));}
   else if(type==3){
-   InstallSnapshotRequest q;q.term=r.u64();q.leader_id=r.str();
+   InstallSnapshotRequest q;q.term=r.u64();q.leader_id=r.str();stream->verify_peer(q.leader_id,tls?tls->ca_file:std::filesystem::path{});
    q.snapshot.last_included_index=r.u64();q.snapshot.last_included_term=r.u64();
    const auto n=r.u64();if(n>256ULL*1024ULL*1024ULL||n>body.size())throw std::length_error("snapshot RPC payload exceeds limit");
    r.need(static_cast<std::size_t>(n));
@@ -132,13 +146,13 @@ void serve_one(int fd,RaftNode&node,RaftSnapshotStore&snapshots,RaftSnapshotTran
    r.p+=static_cast<std::size_t>(n);r.finish();
    response=encode_install_response(node.handle_install_snapshot(q,snapshots));
   } else if(type==4){
-   const auto term=r.u64();const auto leader=r.str();auto id=r.str();const auto index=r.u64();const auto snapshot_term=r.u64();const auto total=r.u64();const auto checksum=r.u32();r.finish();
+   const auto term=r.u64();const auto leader=r.str();stream->verify_peer(leader,tls?tls->ca_file:std::filesystem::path{});auto id=r.str();const auto index=r.u64();const auto snapshot_term=r.u64();const auto total=r.u64();const auto checksum=r.u32();r.finish();
    if(!transfers)throw std::runtime_error("chunked snapshot transfer is disabled");
    const bool accepted=node.observe_leader_contact(leader,term);SnapshotTransferStatus status{};
    if(accepted)status=transfers->begin(std::move(id),index,snapshot_term,total,checksum);
    response={0x84};put64(response,node.current_term());response.push_back(accepted?1:0);put64(response,accepted?status.durable_offset:0);
   } else if(type==5){
-   const auto term=r.u64();const auto leader=r.str();const auto id=r.str();const auto offset=r.u64();const auto n=r.u32();
+   const auto term=r.u64();const auto leader=r.str();stream->verify_peer(leader,tls?tls->ca_file:std::filesystem::path{});const auto id=r.str();const auto offset=r.u64();const auto n=r.u32();
    if(n==0||n>RaftSnapshotTransferStore::max_chunk_bytes)throw std::length_error("snapshot chunk exceeds 1 MiB");
    r.need(n);std::vector<std::uint8_t>bytes(body.begin()+static_cast<std::ptrdiff_t>(r.p),body.begin()+static_cast<std::ptrdiff_t>(r.p+n));r.p+=n;r.finish();
    if(!transfers)throw std::runtime_error("chunked snapshot transfer is disabled");
@@ -146,14 +160,14 @@ void serve_one(int fd,RaftNode&node,RaftSnapshotStore&snapshots,RaftSnapshotTran
    if(accepted)status=transfers->append(id,offset,bytes);
    response={0x85};put64(response,node.current_term());response.push_back(accepted?1:0);put64(response,accepted?status.durable_offset:0);
   } else if(type==6){
-   const auto term=r.u64();const auto leader=r.str();const auto id=r.str();r.finish();
+   const auto term=r.u64();const auto leader=r.str();stream->verify_peer(leader,tls?tls->ca_file:std::filesystem::path{});const auto id=r.str();r.finish();
    if(!transfers)throw std::runtime_error("chunked snapshot transfer is disabled");
    const bool accepted=node.observe_leader_contact(leader,term);RaftSnapshot snapshot{};InstallSnapshotResponse installed{};
    if(accepted){snapshot=transfers->finish_unpublished(id);installed=node.handle_install_snapshot({term,leader,snapshot},snapshots);}
    response={0x86};put64(response,node.current_term());response.push_back(accepted&&installed.success?1:0);put64(response,accepted?snapshot.last_included_index:0);
   } else throw std::runtime_error("unknown Raft RPC method");
  }catch(const std::exception&e){response={0xff};put_string(response,e.what());}
- auto frame=envelope("SKS1",response);(void)write_all(fd,frame.data(),frame.size());
+ auto frame=envelope("SKS1",response);(void)write_all(*stream,frame.data(),frame.size());
 }
 }
 RequestVoteResponse send_request_vote(const RaftEndpoint&e,const RequestVoteRequest&q){
@@ -161,35 +175,35 @@ RequestVoteResponse send_request_vote(const RaftEndpoint&e,const RequestVoteRequ
 }
 AppendEntriesResponse send_append_entries(const RaftEndpoint&e,const AppendEntriesRequest&q,std::chrono::milliseconds timeout){
  if(timeout<=std::chrono::milliseconds::zero())throw std::invalid_argument("Raft AppendEntries timeout must be positive");
- auto b=call(e,encode_append(q),std::chrono::duration<double>(timeout).count(),100);Reader r{b};if(r.byte()!=0x82)throw std::runtime_error("unexpected Raft append response");AppendEntriesResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid append response boolean");x.success=v!=0;x.match_index=r.u64();r.finish();return x;
+ auto b=call(e,encode_append(q),std::chrono::duration<double>(timeout).count(),100,tls);Reader r{b};if(r.byte()!=0x82)throw std::runtime_error("unexpected Raft append response");AppendEntriesResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid append response boolean");x.success=v!=0;x.match_index=r.u64();r.finish();return x;
 }
 InstallSnapshotResponse send_install_snapshot(const RaftEndpoint&e,const InstallSnapshotRequest&q){
  auto b=call(e,encode_install_snapshot(q),60.0);Reader r{b};if(r.byte()!=0x83)throw std::runtime_error("unexpected InstallSnapshot response");
  InstallSnapshotResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid InstallSnapshot response boolean");
  x.success=v!=0;x.last_included_index=r.u64();r.finish();return x;
 }
-SnapshotTransferBeginResponse send_begin_snapshot(const RaftEndpoint&e,std::uint64_t term,const std::string&leader,const SnapshotTransferStatus&d){
+SnapshotTransferBeginResponse send_begin_snapshot(const RaftEndpoint&e,std::uint64_t term,const std::string&leader,const SnapshotTransferStatus&d,const RaftRpcTlsClientConfig* tls){
  std::vector<std::uint8_t>body{4};put64(body,term);put_string(body,leader);put_string(body,d.transfer_id);put64(body,d.last_included_index);put64(body,d.last_included_term);put64(body,d.total_bytes);put32(body,d.checksum);
- auto b=call(e,body);Reader r{b};if(r.byte()!=0x84)throw std::runtime_error("unexpected snapshot begin response");
+ auto b=call(e,body,1.0,750,tls);Reader r{b};if(r.byte()!=0x84)throw std::runtime_error("unexpected snapshot begin response");
  SnapshotTransferBeginResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid snapshot begin response boolean");x.success=v!=0;x.durable_offset=r.u64();r.finish();return x;
 }
-SnapshotTransferChunkResponse send_snapshot_chunk(const RaftEndpoint&e,std::uint64_t term,const std::string&leader,const std::string&id,std::uint64_t offset,std::span<const std::uint8_t>bytes){
+SnapshotTransferChunkResponse send_snapshot_chunk(const RaftEndpoint&e,std::uint64_t term,const std::string&leader,const std::string&id,std::uint64_t offset,std::span<const std::uint8_t>bytes,const RaftRpcTlsClientConfig* tls){
  if(bytes.empty()||bytes.size()>RaftSnapshotTransferStore::max_chunk_bytes)throw std::length_error("snapshot chunk exceeds 1 MiB");
  std::vector<std::uint8_t>body{5};put64(body,term);put_string(body,leader);put_string(body,id);put64(body,offset);put32(body,static_cast<std::uint32_t>(bytes.size()));body.insert(body.end(),bytes.begin(),bytes.end());
- auto b=call(e,body,10);Reader r{b};if(r.byte()!=0x85)throw std::runtime_error("unexpected snapshot chunk response");
+ auto b=call(e,body,10,750,tls);Reader r{b};if(r.byte()!=0x85)throw std::runtime_error("unexpected snapshot chunk response");
  SnapshotTransferChunkResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid snapshot chunk response boolean");x.success=v!=0;x.durable_offset=r.u64();r.finish();return x;
 }
 SnapshotTransferFinishResponse send_finish_snapshot(const RaftEndpoint&e,std::uint64_t term,const std::string&leader,const std::string&id){
- std::vector<std::uint8_t>body{6};put64(body,term);put_string(body,leader);put_string(body,id);auto b=call(e,body,60);Reader r{b};if(r.byte()!=0x86)throw std::runtime_error("unexpected snapshot finish response");
+ std::vector<std::uint8_t>body{6};put64(body,term);put_string(body,leader);put_string(body,id);auto b=call(e,body,60,750,tls);Reader r{b};if(r.byte()!=0x86)throw std::runtime_error("unexpected snapshot finish response");
  SnapshotTransferFinishResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid snapshot finish response boolean");x.success=v!=0;x.last_included_index=r.u64();r.finish();return x;
 }
 struct RaftRpcServer::Impl{
- std::uint16_t requested_port;std::uint16_t bound_port{0};RaftNode&node;RaftSnapshotStore&snapshots;RaftSnapshotTransferStore*transfers;std::size_t worker_count,queue_limit;
+ std::uint16_t requested_port;std::uint16_t bound_port{0};RaftNode&node;RaftSnapshotStore&snapshots;RaftSnapshotTransferStore*transfers;std::size_t worker_count,queue_limit;std::optional<RaftRpcTlsServerConfig> tls;
  std::atomic<bool>stopping{false};int listener{-1};std::thread accept_thread;
  std::unique_ptr<shardkv::network::TcpWorkerPool>pool;
- Impl(std::uint16_t p,RaftNode&n,RaftSnapshotStore&s,RaftSnapshotTransferStore*t,std::size_t w,std::size_t q):requested_port(p),node(n),snapshots(s),transfers(t),worker_count(w),queue_limit(q){}
+ Impl(std::uint16_t p,RaftNode&n,RaftSnapshotStore&s,RaftSnapshotTransferStore*t,std::size_t w,std::size_t q,const RaftRpcTlsServerConfig* config):requested_port(p),node(n),snapshots(s),transfers(t),worker_count(w),queue_limit(q){if(config)tls=*config;}
 };
-RaftRpcServer::RaftRpcServer(std::uint16_t p,RaftNode&n,RaftSnapshotStore&s,RaftSnapshotTransferStore*t,std::size_t w,std::size_t q):impl_(std::make_unique<Impl>(p,n,s,t,w,q)){
+RaftRpcServer::RaftRpcServer(std::uint16_t p,RaftNode&n,RaftSnapshotStore&s,RaftSnapshotTransferStore*t,std::size_t w,std::size_t q,const RaftRpcTlsServerConfig* tls):impl_(std::make_unique<Impl>(p,n,s,t,w,q,tls)){
  if(!w||!q)throw std::invalid_argument("Raft RPC worker and queue limits must be positive");
 }
 RaftRpcServer::~RaftRpcServer(){stop();}
@@ -201,7 +215,7 @@ void RaftRpcServer::start(){
  if(::bind(i.listener,reinterpret_cast<sockaddr*>(&a),sizeof(a))<0||::listen(i.listener,128)<0){auto e=errno;::close(i.listener);i.listener=-1;throw std::runtime_error(std::string("Raft RPC bind/listen failed: ")+std::strerror(e));}
  socklen_t n=sizeof(a);if(::getsockname(i.listener,reinterpret_cast<sockaddr*>(&a),&n)<0){auto e=errno;::close(i.listener);i.listener=-1;throw std::runtime_error(std::string("Raft RPC getsockname failed: ")+std::strerror(e));}
  i.bound_port=ntohs(a.sin_port);
- i.pool=std::make_unique<shardkv::network::TcpWorkerPool>(i.worker_count,i.queue_limit,[&i](int fd){serve_one(fd,i.node,i.snapshots,i.transfers);});
+ i.pool=std::make_unique<shardkv::network::TcpWorkerPool>(i.worker_count,i.queue_limit,[&i](int fd){serve_one(fd,i.node,i.snapshots,i.transfers,i.tls?&*i.tls:nullptr);});
  i.stopping=false;
  const int listen_fd=i.listener;
  i.accept_thread=std::thread([&i,listen_fd]{

@@ -1,5 +1,6 @@
 #pragma once
 #include "shardkv/replication/raft_node.hpp"
+#include "shardkv/replication/raft_tls.hpp"
 #include "shardkv/replication/raft_snapshot_transfer.hpp"
 #include <filesystem>
 #include <span>
