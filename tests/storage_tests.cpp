@@ -3544,7 +3544,7 @@ int main() {
                 original.assign(std::istreambuf_iterator<char>(in),{});
             }
             const std::array<unsigned char,8> magic{'S','K','V','W','A','L','2',0};
-            require(original.size()>36&&std::equal(magic.begin(),magic.end(),original.begin()),
+            require(original.size()>40&&std::equal(magic.begin(),magic.end(),original.begin()),
                     "encrypted WAL must publish its versioned authenticated header");
             const std::string disk_bytes(original.begin(),original.end());
             require(disk_bytes.find("must-not-appear-in-plaintext")==std::string::npos,
@@ -3554,7 +3554,7 @@ int main() {
                 // Simulate process death during a frame append: the length and
                 // part of its nonce reached disk, but ciphertext/tag did not.
                 std::ofstream tail(wal_path,std::ios::binary|std::ios::app);
-                tail.write(reinterpret_cast<const char*>(original.data()+36),12);
+                tail.write(reinterpret_cast<const char*>(original.data()+40),12);
                 require(static_cast<bool>(tail),"fault injection must append a partial encrypted frame");
             }
             {
@@ -3570,6 +3570,10 @@ int main() {
                 shardkv::Engine recovered(encrypted_dir);
                 require(recovered.get("after-crash")=="new-frame",
                         "new encrypted appends after torn-tail repair must survive another restart");
+                recovered.flush();
+                require(std::filesystem::file_size(wal_path)==40,
+                        "encrypted WAL flush must publish a fresh authenticated generation header");
+                recovered.put("after-flush","fresh-generation");
             }
 
             const auto tampered_dir=root/"encrypted-wal-tampered";
