@@ -167,7 +167,8 @@ def main():
                     response, replacement = request_current_leader(remaining, replacement, f"GET bench:{index}", timeout=8.0)
                     if response != f"VALUE value:{index}":
                         raise RuntimeError(f"committed key bench:{index} missing after failover")
-                response, replacement = request_current_leader(remaining, replacement, "GET after-failover", timeout=8.0)\n                if response != "VALUE durable":
+                response, replacement = request_current_leader(remaining, replacement, "GET after-failover", timeout=8.0)
+                if response != "VALUE durable":
                     raise RuntimeError("post-failover write was not readable")
                 print("failover=passed committed_data=verified replacement_leader=verified")
         finally:
