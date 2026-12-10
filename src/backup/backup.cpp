@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <sys/syscall.h>
+#include <sys/stat.h>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -21,7 +22,7 @@ namespace fs=std::filesystem;
 namespace {
 struct Lock {
  int fd{-1};
- explicit Lock(const fs::path& p){fd=::open(p.c_str(),O_RDWR|O_CREAT,0600);if(fd<0)throw std::system_error(errno,std::generic_category(),"open node lock");if(::flock(fd,LOCK_EX|LOCK_NB)<0){int e=errno;::close(fd);fd=-1;throw std::runtime_error(e==EWOULDBLOCK||e==EAGAIN?"node is running; stop it before backup":"cannot acquire node lock");}}
+ explicit Lock(const fs::path& p){fd=::open(p.c_str(),O_RDWR|O_CREAT|O_NOFOLLOW,0600);if(fd<0)throw std::system_error(errno,std::generic_category(),"open node lock");struct stat st{};if(::fstat(fd,&st)<0||!S_ISREG(st.st_mode)){int e=errno?errno:EINVAL;::close(fd);fd=-1;throw std::system_error(e,std::generic_category(),"node lock is not a regular file");}if(::flock(fd,LOCK_EX|LOCK_NB)<0){int e=errno;::close(fd);fd=-1;throw std::runtime_error(e==EWOULDBLOCK||e==EAGAIN?"node is running; stop it before backup":"cannot acquire node lock");}}
  ~Lock(){if(fd>=0){(void)::flock(fd,LOCK_UN);(void)::close(fd);}}
 };
 void sync_dir(const fs::path&p){int fd=::open(p.c_str(),O_RDONLY|O_DIRECTORY);if(fd<0)throw std::system_error(errno,std::generic_category(),"open directory");int r=::fsync(fd),e=errno;::close(fd);if(r<0)throw std::system_error(e,std::generic_category(),"fsync directory");}
@@ -94,10 +95,10 @@ void copy_tree(const fs::path&from,const fs::path&to){for(fs::recursive_director
 }
 void create(const fs::path&src,const fs::path&dst){
  if(!fs::is_directory(src)||!fs::is_directory(src/"engine"))throw std::runtime_error("node data directory or engine directory missing");
- auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);
  const auto source=fs::canonical(src);const auto destination=fs::weakly_canonical(dst);
  reject_overlap(source,destination);
  if(fs::exists(dst)||fs::is_symlink(fs::symlink_status(dst)))throw std::runtime_error("backup destination already exists");
+ auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);
  Lock lock(source/"engine"/".shardkv.lock");
  auto stage=make_stage(parent,dst.filename().string()+".staging");
  try{copy_tree(source,stage);sync_tree_dirs(stage);manifest(stage);verify_impl(stage);
@@ -107,9 +108,9 @@ void create(const fs::path&src,const fs::path&dst){
 void verify(const fs::path&p){verify_impl(p);}
 void restore(const fs::path&src,const fs::path&dst){
  verify(src);auto entries=read_manifest(src);
- auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);
  reject_overlap(fs::canonical(src),fs::weakly_canonical(dst));
  if(fs::exists(dst)||fs::is_symlink(fs::symlink_status(dst)))throw std::runtime_error("restore destination must not exist");
+ auto parent=dst.parent_path().empty()?fs::path("."):dst.parent_path();fs::create_directories(parent);
  auto stage=make_stage(parent,dst.filename().string()+".restore");
  try{
   for(auto&[n,z]:entries){(void)z;auto p=fs::path(n);auto to=stage/p;fs::create_directories(to.parent_path());fs::copy_file(src/p,to);sync_file(to);}
