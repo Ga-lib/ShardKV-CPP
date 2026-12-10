@@ -245,8 +245,8 @@ int main(int argc,char**argv){
         shardkv::replication::AppendEntriesHandler append(metadata,log,commit,machine);
         shardkv::replication::RaftNode node(node_id,peer_ids,metadata,log,append,configurations);
         shardkv::replication::RaftReplicationProgress progress(node_id,peer_ids,log,commit);
-        shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots,
-            std::chrono::milliseconds(1000),std::chrono::milliseconds(2000),std::chrono::milliseconds(100),4096,&transfers,&configurations);
+        auto raft_tls=shardkv::replication::RaftTlsConfig::from_environment(node_id);\n        if(!raft_tls) throw std::invalid_argument("Raft mTLS is mandatory: set SHARDKV_RAFT_TLS_CA, SHARDKV_RAFT_TLS_CERT, and SHARDKV_RAFT_TLS_KEY");\n        shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots,
+            std::chrono::milliseconds(1000),std::chrono::milliseconds(2000),std::chrono::milliseconds(100),4096,&transfers,&configurations,std::move(raft_tls));
         shardkv::network::install_shutdown_handlers();runtime.start();
         LocalAdminSocket admin_socket(directory/"raft-admin.sock");
         const int listener=::socket(AF_INET,SOCK_STREAM,0);if(listener<0)throw std::runtime_error("client socket creation failed");

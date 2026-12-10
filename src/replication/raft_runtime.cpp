@@ -31,7 +31,7 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
                                        RaftConfigurationStore* configurations)
     : node_id_(std::move(id)),peers_(std::move(peers)),node_(node),log_(log),
       progress_(progress),state_machine_(machine),snapshots_(snapshots),transfers_(transfers),configurations_(configurations),snapshot_threshold_(snapshot_threshold),election_timer_(election_min,election_max),
-      heartbeat_(heartbeat),rpc_server_(std::make_unique<RaftRpcServer>(port,node_,snapshots_,transfers_)) {
+      heartbeat_(heartbeat),tls_config_(std::move(tls_config)) {
     if(node_id_.empty()||heartbeat_<=std::chrono::milliseconds::zero()||snapshot_threshold_==0)
         throw std::invalid_argument("invalid Raft runtime identity or heartbeat interval");
     std::unordered_set<std::string> ids;
@@ -49,7 +49,7 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
     peers_ = std::move(active_peers);
     synchronize_committed_configuration();
 }
-RaftClusterRuntime::~RaftClusterRuntime(){stop();}
+RaftClusterRuntime::~RaftClusterRuntime(){stop();}\nstd::optional<RaftRpcTlsClientConfig> RaftClusterRuntime::client_tls_for(const std::string& peer_id) const {\n    if(!tls_config_) return std::nullopt;\n    return RaftRpcTlsClientConfig{tls_client_context_->native_handle(),tls_config_->ca_file,peer_id};\n}
 void RaftClusterRuntime::start(){
     std::lock_guard lock(mutex_);
     if(started_)throw std::logic_error("Raft runtime already started");
@@ -403,11 +403,11 @@ void RaftClusterRuntime::start_snapshot_transfer(const RaftPeerConfig& peer,Raft
         task->worker=std::thread([this,peer,snapshot=std::move(snapshot),term,task]() mutable {
             try {
                 if(node_.role()!=RaftRole::Leader||node_.current_term()!=term){task->done.store(true,std::memory_order_release);return;}
-                if(transfers_) {
+                const auto rpc_tls=client_tls_for(peer.id);\n                const auto* tls=rpc_tls?&*rpc_tls:nullptr;\n                if(transfers_) {
                     const auto checksum=snapshot_crc32(snapshot.state);
                     const auto transfer_id=snapshot_transfer_id(term,snapshot,checksum);
                     SnapshotTransferStatus descriptor{transfer_id,snapshot.last_included_index,snapshot.last_included_term,static_cast<std::uint64_t>(snapshot.state.size()),0,checksum};
-                    const auto begun=send_begin_snapshot(peer.endpoint,term,node_id_,descriptor);
+                    const auto begun=send_begin_snapshot(peer.endpoint,term,node_id_,descriptor,tls);
                     if(begun.term>term)task->higher_term=begun.term;
                     else if(begun.success&&begun.durable_offset<=descriptor.total_bytes) {
                         std::uint64_t offset=begun.durable_offset;bool valid=true;
@@ -415,19 +415,19 @@ void RaftClusterRuntime::start_snapshot_transfer(const RaftPeerConfig& peer,Raft
                             if(node_.role()!=RaftRole::Leader||node_.current_term()!=term){valid=false;break;}
                             const auto count=std::min<std::uint64_t>(RaftSnapshotTransferStore::max_chunk_bytes,descriptor.total_bytes-offset);
                             const auto chunk=std::span<const std::uint8_t>(snapshot.state.data()+static_cast<std::ptrdiff_t>(offset),static_cast<std::size_t>(count));
-                            const auto ack=send_snapshot_chunk(peer.endpoint,term,node_id_,transfer_id,offset,chunk);
+                            const auto ack=send_snapshot_chunk(peer.endpoint,term,node_id_,transfer_id,offset,chunk,tls);
                             if(ack.term>term){task->higher_term=ack.term;valid=false;break;}
                             if(!ack.success||ack.durable_offset!=offset+count){valid=false;break;}
                             offset=ack.durable_offset;
                         }
                         if(valid&&node_.role()==RaftRole::Leader&&node_.current_term()==term) {
-                            const auto finished=send_finish_snapshot(peer.endpoint,term,node_id_,transfer_id);
+                            const auto finished=send_finish_snapshot(peer.endpoint,term,node_id_,transfer_id,tls);
                             if(finished.term>term)task->higher_term=finished.term;
                             else if(finished.success&&finished.last_included_index==snapshot.last_included_index)task->installed_index=snapshot.last_included_index;
                         }
                     }
                 } else {
-                    const auto installed=send_install_snapshot(peer.endpoint,{term,node_id_,snapshot});
+                    const auto installed=send_install_snapshot(peer.endpoint,{term,node_id_,snapshot},tls);
                     if(installed.term>term)task->higher_term=installed.term;
                     else if(installed.success&&installed.last_included_index==snapshot.last_included_index)task->installed_index=snapshot.last_included_index;
                 }
