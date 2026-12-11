@@ -4,42 +4,95 @@ set -euo pipefail
 usage() {
   cat >&2 <<'USAGE'
 Usage:
-  shardkv-rotate-certificates.sh <nodes.csv> <ca.crt> <ca.key> <crl.pem> <systemd-unit> [validity-days]
+  shardkv-rotate-certificates.sh <nodes.csv> <ca.crt> <ca.key> <crl.pem> <systemd-unit> [validity-days] [renew-before-days]
 
-CSV format (one node per line):
+CSV format:
   node-id,ssh-target,certificate-directory
 
-The remote directory receives node.crt, node.key, ca.crt, and crl.pem.
-The private key is generated on the node and never copied to the issuer.
-After staging all files, the script atomically renames each file and sends
-SIGHUP to the service's main process. Configure ShardKV TLS environment
-paths to these files before using this workflow.
+The node private key and CSR are generated remotely. The CA private key never
+leaves the issuer. A node is renewed only when its certificate is missing,
+untrusted, revoked, or within the renewal window. Updated CA/CRL files are
+distributed and SIGHUP is sent when their contents change.
 USAGE
   exit 2
 }
-[[ $# -ge 5 && $# -le 6 ]] || usage
-nodes=$1 ca_cert=$2 ca_key=$3 crl=$4 service=$5 days="${6:-30}"
-[[ -r "$nodes" && -r "$ca_cert" && -r "$ca_key" && -r "$crl" ]] || { echo "input file missing or unreadable" >&2; exit 2; }
-[[ "$days" =~ ^[0-9]+$ ]] && (( days >= 1 && days <= 397 )) || { echo "validity-days must be 1..397" >&2; exit 2; }
+[[ $# -ge 5 && $# -le 7 ]] || usage
+nodes=$1 ca_cert=$2 ca_key=$3 crl=$4 service=$5
+days="${6:-90}" renew_before_days="${7:-30}"
+[[ -r "$nodes" && -r "$ca_cert" && -r "$ca_key" && -r "$crl" ]] || {
+  echo "input file missing or unreadable" >&2; exit 2;
+}
+[[ "$days" =~ ^[0-9]+$ ]] && (( days >= 1 && days <= 397 )) || {
+  echo "validity-days must be 1..397" >&2; exit 2;
+}
+[[ "$renew_before_days" =~ ^[0-9]+$ ]] && (( renew_before_days >= 1 && renew_before_days <= 180 )) || {
+  echo "renew-before-days must be 1..180" >&2; exit 2;
+}
 [[ "$service" =~ ^[A-Za-z0-9_.@:-]+$ ]] || { echo "invalid systemd unit name" >&2; exit 2; }
-openssl x509 -in "$ca_cert" -noout >/dev/null
+openssl x509 -in "$ca_cert" -noout -checkend 86400 >/dev/null
 openssl crl -in "$crl" -noout -verify -CAfile "$ca_cert" >/dev/null
 next=$(openssl crl -in "$crl" -noout -nextupdate | sed 's/^nextUpdate=//')
-[[ -n "$next" ]] && (( $(date -u -d "$next" +%s) > $(date -u +%s) )) || { echo "CRL is expired or has no nextUpdate" >&2; exit 2; }
+[[ -n "$next" ]] && (( $(date -u -d "$next" +%s) > $(date -u +%s) )) || {
+  echo "CRL is expired or has no nextUpdate" >&2; exit 2;
+}
 
 tmp=$(mktemp -d)
 chmod 700 "$tmp"
 trap 'rm -rf "$tmp"' EXIT
+ids="$tmp/node-ids"
 while IFS=, read -r node_id target cert_dir extra || [[ -n "${node_id:-}" ]]; do
   [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
   [[ -z "${extra:-}" && "$node_id" =~ ^[A-Za-z0-9._-]{1,64}$ &&
      "$target" =~ ^[A-Za-z0-9_.@:-]+$ && "$cert_dir" =~ ^/[A-Za-z0-9_./-]+$ ]] || {
        echo "invalid node row in CSV" >&2; exit 2;
      }
-  echo "Issuing certificate for $node_id on $target"
+  printf '%s\n' "$node_id" >>"$ids"
+done <"$nodes"
+[[ -s "$ids" && $(sort -u "$ids" | wc -l) -eq $(wc -l <"$ids") ]] || {
+  echo "node list is empty or contains duplicate IDs" >&2; exit 2;
+}
+
+renew_seconds=$((renew_before_days * 86400))
+while IFS=, read -r node_id target cert_dir extra || [[ -n "${node_id:-}" ]]; do
+  [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
+  echo "Checking certificate lifecycle for $node_id on $target"
+  ssh "$target" "set -eu; install -d -m 700 '$cert_dir'"
+  scp "$ca_cert" "$target:$cert_dir/ca.crt.next"
+  scp "$crl" "$target:$cert_dir/crl.pem.next"
+
+  state=$(ssh "$target" "set -eu
+    if test -r '$cert_dir/node.crt' && test -r '$cert_dir/node.key' &&
+       openssl verify -crl_check -CAfile '$cert_dir/ca.crt.next' -CRLfile '$cert_dir/crl.pem.next' '$cert_dir/node.crt' >/dev/null 2>&1 &&
+       openssl x509 -in '$cert_dir/node.crt' -noout -checkend $renew_seconds >/dev/null 2>&1; then
+      changed=0
+      if ! cmp -s '$cert_dir/ca.crt.next' '$cert_dir/ca.crt'; then
+        mv -f '$cert_dir/ca.crt.next' '$cert_dir/ca.crt'; changed=1
+      else rm -f '$cert_dir/ca.crt.next'; fi
+      if ! cmp -s '$cert_dir/crl.pem.next' '$cert_dir/crl.pem'; then
+        mv -f '$cert_dir/crl.pem.next' '$cert_dir/crl.pem'; changed=1
+      else rm -f '$cert_dir/crl.pem.next'; fi
+      if test "$changed" -eq 1; then
+        systemctl kill --signal=HUP --kill-whom=main '$service'
+        echo TRUST_UPDATED
+      else
+        echo CURRENT
+      fi
+    else
+      echo RENEW
+    fi")
+  if [[ "$state" == CURRENT ]]; then
+    echo "$node_id certificate remains valid; no reload required"
+    continue
+  fi
+  if [[ "$state" == TRUST_UPDATED ]]; then
+    echo "$node_id trust bundle/CRL updated and reload signal sent"
+    continue
+  fi
+  [[ "$state" == RENEW ]] || { echo "unexpected remote certificate state: $state" >&2; exit 1; }
+
   ssh "$target" "set -eu
     umask 077
-    install -d -m 700 '$cert_dir'
+    rm -f '$cert_dir/node.key.next' '$cert_dir/node.csr.next'
     openssl req -new -newkey rsa:3072 -nodes \
       -keyout '$cert_dir/node.key.next' -out '$cert_dir/node.csr.next' \
       -subj '/CN=$node_id'
@@ -55,8 +108,6 @@ EXT
     -CAcreateserial -days "$days" -sha256 -extfile "$tmp/$node_id.ext" \
     -out "$tmp/$node_id.crt"
   scp "$tmp/$node_id.crt" "$target:$cert_dir/node.crt.next"
-  scp "$ca_cert" "$target:$cert_dir/ca.crt.next"
-  scp "$crl" "$target:$cert_dir/crl.pem.next"
   ssh "$target" "set -eu
     chmod 600 '$cert_dir/node.key.next'
     chmod 644 '$cert_dir/node.crt.next' '$cert_dir/ca.crt.next' '$cert_dir/crl.pem.next'
@@ -66,5 +117,5 @@ EXT
     mv -f '$cert_dir/crl.pem.next' '$cert_dir/crl.pem'
     rm -f '$cert_dir/node.csr.next'
     systemctl kill --signal=HUP --kill-whom=main '$service'"
-  echo "Reload signal sent to $node_id"
+  echo "$node_id certificate renewed and reload signal sent"
 done <"$nodes"
