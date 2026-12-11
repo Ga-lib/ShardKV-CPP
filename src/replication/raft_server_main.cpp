@@ -79,6 +79,14 @@ std::string handle_admin_command(const std::string& line, const std::string& nod
             " peer_count=" + std::to_string(runtime.peer_count()) +
             " members=" + std::to_string(config.members().size());
     }
+    if (verb == "LIVE_SNAPSHOT") {
+        if (!runtime.is_leader()) return "ERROR live snapshot must run on the current leader";
+        std::string destination;
+        if (!(input >> destination) || (input >> extra))
+            return "ERROR expected one snapshot destination path";
+        const auto index=runtime.create_live_snapshot_bundle(destination);
+        return "OK snapshot_index=" + std::to_string(index) + " destination=" + destination;
+    }
     if (verb != "LEARNER_STATUS" && !runtime.is_leader())
         return "ERROR membership mutations must run on the current leader";
     if (!(input >> id) || (input >> extra)) return "ERROR expected exactly one node ID";
@@ -113,7 +121,7 @@ std::string handle_admin_command(const std::string& line, const std::string& nod
         runtime.change_configuration({members.begin(), members.end()}, std::move(endpoints));
         return "OK voter removed through joint consensus";
     }
-    return "ERROR supported commands: STATUS, ADD_LEARNER, LEARNER_STATUS, PROMOTE, REMOVE";
+    return "ERROR supported commands: STATUS, LIVE_SNAPSHOT, ADD_LEARNER, LEARNER_STATUS, PROMOTE, REMOVE";
 }
 
 class LocalAdminSocket {
