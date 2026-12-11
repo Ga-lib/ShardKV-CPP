@@ -48,6 +48,21 @@ int main(){
 
         shardkv::network::ClientTlsConfig config{ca_cert,server_cert,server_key};
         shardkv::network::ClientTlsContext server(config);
+        {
+            const auto previous=server.snapshot();
+            const auto saved_cert=root/"server.crt.saved";
+            std::filesystem::rename(server_cert,saved_cert);
+            {std::ofstream invalid(server_cert);invalid<<"not a certificate";}
+            bool bad_reload_rejected=false;
+            try { server.reload(); } catch(const std::exception&) { bad_reload_rejected=true; }
+            require(bad_reload_rejected&&server.snapshot().get()==previous.get(),
+                    "failed client TLS reload must retain the previous live context");
+            std::filesystem::remove(server_cert);
+            std::filesystem::rename(saved_cert,server_cert);
+            server.reload();
+            require(server.snapshot().get()!=previous.get(),
+                    "successful client TLS reload must publish a replacement context");
+        }
         SSL_CTX* raw_client=SSL_CTX_new(TLS_client_method());
         require(raw_client!=nullptr,"client TLS context allocation must succeed");
         std::unique_ptr<SSL_CTX,decltype(&SSL_CTX_free)> client(raw_client,SSL_CTX_free);
