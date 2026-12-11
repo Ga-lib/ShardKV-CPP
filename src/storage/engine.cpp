@@ -387,7 +387,7 @@ std::string read_wal_key_id(const std::filesystem::path& path) {
     if(::fstat(fd,&st)<0) throw std::system_error(errno,std::generic_category(),"stat Engine WAL key-ID sidecar");
     if(!S_ISREG(st.st_mode)||st.st_size<=0||st.st_size>64)
         throw std::runtime_error("Engine WAL key-ID sidecar must be a regular file of 1 to 64 bytes");
-    std::string id(static_cast<std::size_t>(st.st_size),'\\0');
+    std::string id(static_cast<std::size_t>(st.st_size),'\0');
     std::size_t offset=0;
     while(offset<id.size()) {
         const auto n=::read(fd,id.data()+offset,id.size()-offset);
