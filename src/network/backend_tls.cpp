@@ -97,7 +97,7 @@ void verify_backend_identity(SSL* session,const std::string& expected_node_id) {
         const auto* uri=name->d.uniformResourceIdentifier;
         const auto* bytes=ASN1_STRING_get0_data(uri);
         const int length=ASN1_STRING_length(uri);
-        if(length<=0||std::memchr(bytes,'\\0',static_cast<std::size_t>(length)))
+        if(length<=0||std::memchr(bytes,'\0',static_cast<std::size_t>(length)))
             throw std::runtime_error("gateway backend certificate contains malformed URI SAN");
         const std::string value(reinterpret_cast<const char*>(bytes),static_cast<std::size_t>(length));
         if(value.rfind("spiffe://shardkv/backend/",0)==0) {
