@@ -21,6 +21,9 @@ def create_tls_material(root, node_ids):
          "-keyout", str(ca_key), "-out", str(ca_cert), "-days", "2",
          "-subj", "/CN=ShardKV-Raft-Benchmark-CA"],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    storage_key = root / "raft-storage.key"
+    storage_key.write_bytes(os.urandom(32))
+    os.chmod(storage_key, 0o600)
     materials = {}
     for node_id in node_ids:
         key = root / f"{node_id}.key"
@@ -48,6 +51,7 @@ def create_tls_material(root, node_ids):
             "SHARDKV_RAFT_TLS_CA": str(ca_cert),
             "SHARDKV_RAFT_TLS_CERT": str(cert),
             "SHARDKV_RAFT_TLS_KEY": str(key),
+            "SHARDKV_WAL_KEY_FILE": str(storage_key),
         })
         materials[node_id] = env
     return materials
@@ -95,13 +99,17 @@ def partition_follower(node, block):
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         raise
 
-def admin_status(node):
+def admin_command(node, command):
     path = node["directory"] / "raft-admin.sock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(2.0)
+        sock.settimeout(90.0)
         sock.connect(str(path))
-        sock.sendall(b"STATUS\n")
+        sock.sendall((command + "\n").encode())
         return sock.recv(4096).decode().strip()
+
+
+def admin_status(node):
+    return admin_command(node, "STATUS")
 
 
 def wait_for_node_caught_up(node, minimum_index, timeout=15.0):
@@ -272,6 +280,24 @@ def main():
                 f"latency_us_p99={percentile(samples_us, 0.99):.1f} "
                 f"measured_operation_latency_sum_seconds={elapsed_s:.3f} "
                 f"benchmark_scope=three_node_raft_loopback")
+            # Force a cluster-wide snapshot at one committed NOOP barrier.
+            bundle = root / "live-snapshot-bundle"
+            snapshot_reply = admin_command(current, f"LIVE_SNAPSHOT {bundle}")
+            if not snapshot_reply.startswith("OK snapshot_index="):
+                raise RuntimeError(f"live cluster snapshot failed: {snapshot_reply}")
+            snapshot_index = int(snapshot_reply.split("snapshot_index=", 1)[1].split()[0])
+            metadata = (bundle / "snapshot.meta").read_text(encoding="utf-8")
+            if f"last_included_index={snapshot_index}" not in metadata or not (bundle / "raft-snapshot.bin").is_file():
+                raise RuntimeError("live snapshot bundle is missing its barrier metadata or snapshot payload")
+            for node in nodes:
+                if not (node["directory"] / "raft-snapshot.bin").is_file():
+                    raise RuntimeError(f"node {node['id']} did not persist the cluster snapshot")
+                status = admin_status(node)
+                fields = dict(item.split("=", 1) for item in status.split()[1:] if "=" in item)
+                if int(fields.get("last_applied", "0")) < snapshot_index:
+                    raise RuntimeError(f"node {node['id']} did not apply the live snapshot barrier")
+            print(f"live_snapshot=passed barrier_index={snapshot_index} nodes=3")
+
             # Exercise the real HTTP probes and Prometheus scrape on every node.
             for node in nodes:
                 health = metrics_request(node["metrics"], "/healthz")
