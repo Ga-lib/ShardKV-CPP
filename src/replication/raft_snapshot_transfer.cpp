@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <unistd.h>
 #include <sys/stat.h>
