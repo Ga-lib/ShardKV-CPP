@@ -2629,15 +2629,15 @@ int main() {
         const auto replica_csr=replica_tls_dir/"node.csr";
         const auto replica_cert=replica_tls_dir/"node.crt";
         const auto replica_ext=replica_tls_dir/"node.ext";
-        const auto quote=[](const std::filesystem::path& p){return std::string("\\\"")+p.string()+"\\\"";};
+        const auto quote=[](const std::filesystem::path& p){return std::string("'")+p.string()+"'";};
         if(std::system(("openssl req -x509 -newkey rsa:2048 -nodes -keyout "+quote(replica_ca_key)+
             " -out "+quote(replica_ca_cert)+" -days 2 -subj /CN=ShardKV-Replica-Test-CA >/dev/null 2>&1").c_str())!=0 ||
            std::system(("openssl req -newkey rsa:2048 -nodes -keyout "+quote(replica_key)+
             " -out "+quote(replica_csr)+" -subj /CN=test-replica >/dev/null 2>&1").c_str())!=0)
             throw std::runtime_error("generate replica mTLS test CA and key");
         { std::ofstream ext(replica_ext); ext <<
-            "basicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature,keyEncipherment\\n"
-            "extendedKeyUsage=clientAuth,serverAuth\\nsubjectAltName=URI:spiffe://shardkv/raft/node/test-replica\\n"; }
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=clientAuth,serverAuth\nsubjectAltName=URI:spiffe://shardkv/raft/node/test-replica\n"; }
         if(std::system(("openssl x509 -req -in "+quote(replica_csr)+" -CA "+quote(replica_ca_cert)+
             " -CAkey "+quote(replica_ca_key)+" -CAcreateserial -out "+quote(replica_cert)+
             " -days 2 -sha256 -extfile "+quote(replica_ext)+" >/dev/null 2>&1").c_str())!=0 ||
