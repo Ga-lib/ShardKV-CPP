@@ -68,6 +68,10 @@ recovery logs, and the exact test binary and commit. A process kill, guest
 shutdown, reboot command, or container restart is not a physical power-loss
 event.
 
+## Starter manifests
+
+Copy and edit the [multi-host manifest template](examples/multi-host-evidence-manifest.example.json) or [power-loss manifest template](examples/power-loss-evidence-manifest.example.json). Replace every placeholder, add all referenced raw files, and calculate each file's SHA-256 digest before validation. Template values are not test results.
+
 ## Validate a collected bundle
 
 Run from the repository root:
