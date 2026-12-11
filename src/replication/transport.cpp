@@ -37,7 +37,11 @@ std::optional<RaftTlsConfig> replica_tls_config(const std::string& node_id) {
     if(!ca&&!cert&&!key) return std::nullopt;
     if(!ca||!*ca||!cert||!*cert||!key||!*key)
         throw std::invalid_argument("replica mTLS requires SHARDKV_REPLICA_TLS_CA, SHARDKV_REPLICA_TLS_CERT, and SHARDKV_REPLICA_TLS_KEY together");
-    RaftTlsConfig config{node_id,ca,cert,key};
+    RaftTlsConfig config;
+    config.node_id=node_id;
+    config.ca_file=ca;
+    config.certificate_file=cert;
+    config.private_key_file=key;
     config.validate();
     return config;
 }
