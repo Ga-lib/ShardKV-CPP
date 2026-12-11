@@ -19,6 +19,7 @@ struct ClientTlsConfig {
     std::filesystem::path ca_file;
     std::filesystem::path certificate_file;
     std::filesystem::path private_key_file;
+    std::filesystem::path crl_file;
     static std::optional<ClientTlsConfig> from_environment();
     void validate() const;
 };
