@@ -524,14 +524,14 @@ void Engine::append_wal(Op op,std::string_view key,std::string_view value) {
         close_error=EIO;
     }
 #endif
+    if(created) {
+        try { sync_directory(directory_); }
+        catch(...) { recovery_required_=true; throw; }
+    }
     if(!written||sync_result<0||close_failed) {
         recovery_required_=true;
         const int saved=!written?write_error:(sync_result<0?sync_error:close_error);
         throw std::system_error(saved?saved:EIO,std::generic_category(),"append/fsync/close WAL; restart required");
-    }
-    if(created) {
-        try { sync_directory(directory_); }
-        catch(...) { recovery_required_=true; throw; }
     }
 }
 
