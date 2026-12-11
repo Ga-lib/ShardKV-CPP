@@ -468,8 +468,10 @@ Engine::~Engine() {
 void Engine::append_wal(Op op,std::string_view key,std::string_view value) {
     if(recovery_required_)
         throw std::runtime_error("engine requires restart to complete snapshot recovery");
+    if(key.empty()||key.size()>kMaxField||(op==Op::Put&&value.size()>kMaxField))
+        throw std::length_error("WAL key or value exceeds the configured field limit");
     std::vector<std::uint8_t> record;
-    record.reserve(1+8+key.size()+value.size());
+    record.reserve(1+4+key.size()+(op==Op::Put?4+value.size():0));
     record.push_back(static_cast<std::uint8_t>(op));
     append_field(record,key);
     if(op==Op::Put) append_field(record,value);
@@ -490,15 +492,36 @@ void Engine::append_wal(Op op,std::string_view key,std::string_view value) {
         wal_sequence_=next_sequence;
         return;
     }
-    const int fd=::open(wal_path_.c_str(),O_WRONLY|O_CREAT|O_APPEND,0644);
+    int fd=::open(wal_path_.c_str(),O_WRONLY|O_APPEND|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,
+                  S_IRUSR|S_IWUSR);
+    bool created=fd>=0;
+    if(fd<0&&errno==EEXIST)
+        fd=::open(wal_path_.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC|O_NOFOLLOW);
     if(fd<0) throw std::system_error(errno,std::generic_category(),"open WAL");
+    struct stat wal_stat{};
+    if(::fstat(fd,&wal_stat)<0||!S_ISREG(wal_stat.st_mode)||::fchmod(fd,S_IRUSR|S_IWUSR)<0) {
+        const int saved=errno?errno:EINVAL;
+        (void)::close(fd);
+        throw std::system_error(saved,std::generic_category(),"validate and restrict WAL file");
+    }
     const bool written=write_all(fd,record.data(),record.size());
+    const int write_error=errno;
     const int sync_result=written?::fsync(fd):-1;
-    const int saved=errno;
-    ::close(fd);
-    if(!written||sync_result<0) {
+    const int sync_error=errno;
+    const int close_result=::close(fd);
+    int close_error=errno;
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+    if(const char* fail=std::getenv("SHARDKV_TEST_ENGINE_WAL_CLOSE");fail&&*fail=='1')
+        close_error=EIO;
+#endif
+    if(!written||sync_result<0||close_result<0||close_error==EIO) {
         recovery_required_=true;
-        throw std::system_error(saved,std::generic_category(),"append/fsync WAL; restart required");
+        const int saved=!written?write_error:(sync_result<0?sync_error:(close_error?close_error:EIO));
+        throw std::system_error(saved?saved:EIO,std::generic_category(),"append/fsync/close WAL; restart required");
+    }
+    if(created) {
+        try { sync_directory(directory_); }
+        catch(...) { recovery_required_=true; throw; }
     }
 }
 
