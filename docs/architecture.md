@@ -28,7 +28,7 @@ Voter membership is stored as stable or joint configuration. A committed configu
 
 Set `SHARDKV_RAFT_TLS_CA`, `SHARDKV_RAFT_TLS_CERT`, and `SHARDKV_RAFT_TLS_KEY` on every Raft node to enable mTLS. Each node requires its own CA-signed certificate with URI SAN `spiffe://shardkv/raft/node/<node-id>`; the private key must be owned by the service user and have no group/other permissions. The three variables are all-or-none. If all are absent, plaintext peer transport remains enabled for local development compatibility unless `SHARDKV_RAFT_REQUIRE_TLS=1` is set. This flag makes the node refuse startup without complete mTLS credentials and should be set on every production node. Do not expose plaintext Raft ports to untrusted networks.
 
-mTLS is limited to Raft peer traffic. The client TCP listener has no client authentication or TLS, and storage is not encrypted at rest. The local admin socket is a host-local trust boundary, not remote authorization. Deploy behind a trusted network boundary until those capabilities are implemented.
+The Raft peer transport and legacy ReplicaLog transport use mTLS when configured; the legacy ReplicaLog transport is mandatory mTLS-only. The separate standalone client TCP listener has no client authentication or TLS. Storage encryption is configured independently. The local admin socket is a host-local trust boundary, not remote authorization. Deploy behind a trusted network boundary until those capabilities are implemented.
 
 ## Legacy replica transport authentication
 
