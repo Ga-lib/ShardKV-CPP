@@ -64,7 +64,7 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build --parallel 2
-      - name: Exercise delay, packet loss, and SIGKILL leader recovery
+      - name: Run sustained mixed workload under delay, packet loss, and reordering
         run: |
           sudo tc qdisc add dev lo root netem delay 5ms 2ms loss 0.5% reorder 0.1% 50%
           trap 'sudo tc qdisc del dev lo root 2>/dev/null || true' EXIT
@@ -72,7 +72,7 @@ jobs:
             --binary ./build/shardkv-raft-node --operations 500 \
             --skip-live-snapshot
           sudo tc qdisc del dev lo root
-      - name: Repeat follower partition and live-snapshot fail-closed checks
+      - name: Test follower partition, live-snapshot rejection, catch-up, and SIGKILL failover
         run: |
           sudo python3 benchmarks/raft_cluster_benchmark.py \
             --binary ./build/shardkv-raft-node --backup-binary ./build/shardkv-backup --admin-binary ./build/shardkv-raft-admin --operations 100 \
