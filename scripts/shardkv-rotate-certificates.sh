@@ -64,7 +64,17 @@ while IFS=, read -r node_id target cert_dir extra || [[ -n "${node_id:-}" ]]; do
   scp "$crl" "$target:$cert_dir/crl.pem.next"
 
   state=$(ssh "$target" "set -eu
+    cert_san=''
+    cert_public=''
+    key_public=''
+    if test -r '$cert_dir/node.crt' && test -r '$cert_dir/node.key'; then
+      cert_san=\$(openssl x509 -in '$cert_dir/node.crt' -noout -ext subjectAltName 2>/dev/null | sed -n '2,\$p' | tr -d '[:space:]' || true)
+      cert_public=\$(openssl x509 -in '$cert_dir/node.crt' -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | awk '{print \$1}' || true)
+      key_public=\$(openssl pkey -in '$cert_dir/node.key' -pubout -outform DER 2>/dev/null | sha256sum | awk '{print \$1}' || true)
+    fi
     if test -r '$cert_dir/node.crt' && test -r '$cert_dir/node.key' &&
+       test "\$cert_san" = 'URI:spiffe://shardkv/raft/node/$node_id' &&
+       test -n "\$cert_public" && test "\$cert_public" = "\$key_public" &&
        openssl verify -crl_check -CAfile '$cert_dir/ca.crt.next' -CRLfile '$cert_dir/crl.pem.next' '$cert_dir/node.crt' >/dev/null 2>&1 &&
        openssl x509 -in '$cert_dir/node.crt' -noout -checkend $renew_seconds >/dev/null 2>&1; then
       changed=0
