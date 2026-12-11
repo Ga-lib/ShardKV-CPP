@@ -2644,9 +2644,9 @@ int main() {
             " -days 2 -sha256 -extfile "+quote(replica_ext)+" >/dev/null 2>&1").c_str())!=0 ||
            ::chmod(replica_key.c_str(),S_IRUSR|S_IWUSR)<0)
             throw std::runtime_error("issue replica mTLS test certificate");
-        if(::setenv("SHARDKV_RAFT_TLS_CA",replica_ca_cert.c_str(),1)<0 ||
-           ::setenv("SHARDKV_RAFT_TLS_CERT",replica_cert.c_str(),1)<0 ||
-           ::setenv("SHARDKV_RAFT_TLS_KEY",replica_key.c_str(),1)<0 ||
+        if(::setenv("SHARDKV_REPLICA_TLS_CA",replica_ca_cert.c_str(),1)<0 ||
+           ::setenv("SHARDKV_REPLICA_TLS_CERT",replica_cert.c_str(),1)<0 ||
+           ::setenv("SHARDKV_REPLICA_TLS_KEY",replica_key.c_str(),1)<0 ||
            ::setenv("SHARDKV_REPLICA_NODE_ID","test-replica",1)<0 ||
            ::setenv("SHARDKV_REPLICA_PEER_ID","test-replica",1)<0)
             throw std::runtime_error("configure replica mTLS integration test");
