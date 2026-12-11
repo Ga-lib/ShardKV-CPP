@@ -308,6 +308,8 @@ int main(int argc,char**argv){
                 throw std::runtime_error("production mode requires client mTLS and SHARDKV_CLIENT_REQUIRE_MTLS=1");
             if (!raft_tls || !shardkv::network::environment_is_one("SHARDKV_RAFT_REQUIRE_TLS"))
                 throw std::runtime_error("production mode requires Raft peer mTLS and SHARDKV_RAFT_REQUIRE_TLS=1");
+            if (raft_tls->crl_file.empty())
+                throw std::runtime_error("production mode requires SHARDKV_RAFT_TLS_CRL for peer certificate revocation");
             if (!shardkv::network::storage_encryption_key_configured())
                 throw std::runtime_error("production mode requires SHARDKV_WAL_KEY_FILE for encrypted storage");
             const char* crl=std::getenv("SHARDKV_CLIENT_TLS_CRL");
