@@ -15,6 +15,8 @@
 #include "shardkv/replication/append_entries.hpp"
 #include <arpa/inet.h>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <chrono>
@@ -39,6 +41,22 @@
 namespace {
 volatile std::sig_atomic_t reload_requested=0;
 void handle_reload(int) { reload_requested=1; }
+
+constexpr std::array<double,7> client_latency_bounds{0.001,0.005,0.01,0.05,0.1,0.5,1.0};
+std::array<std::atomic<std::uint64_t>,client_latency_bounds.size()> client_latency_buckets{};
+std::atomic<std::uint64_t> client_requests_total{0};
+std::atomic<std::uint64_t> client_errors_total{0};
+std::atomic<double> client_request_duration_seconds_sum{0.0};
+const auto process_started=std::chrono::steady_clock::now();
+
+void record_client_request(std::chrono::steady_clock::time_point started,bool failed) {
+    const double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+    client_requests_total.fetch_add(1,std::memory_order_relaxed);
+    if(failed)client_errors_total.fetch_add(1,std::memory_order_relaxed);
+    client_request_duration_seconds_sum.fetch_add(seconds,std::memory_order_relaxed);
+    for(std::size_t i=0;i<client_latency_bounds.size();++i)
+        if(seconds<=client_latency_bounds[i])client_latency_buckets[i].fetch_add(1,std::memory_order_relaxed);
+}
 std::uint16_t parse_port(const char* text) {
     char* end=nullptr;const auto value=std::strtol(text,&end,10);
     if(!end||*end!='\0'||value<1||value>65535)throw std::invalid_argument("port must be between 1 and 65535");
@@ -231,6 +249,7 @@ void serve_client(int fd,shardkv::Engine& engine,
             auto line=pending.substr(0,newline);
             if(!line.empty()&&line.back()=='\r') line.pop_back();
             pending.erase(0,newline+1);
+            const auto request_started=std::chrono::steady_clock::now();
             std::string response;
             try {
                 const auto command=shardkv::parse_command(line);
@@ -250,6 +269,7 @@ void serve_client(int fd,shardkv::Engine& engine,
                 if(n<=0) return;
                 sent+=static_cast<std::size_t>(n);
             }
+            record_client_request(request_started,response.rfind("ERROR ",0)==0);
         }
     }
 }
@@ -296,7 +316,15 @@ void serve_metrics(int fd,const shardkv::replication::RaftClusterRuntime& runtim
     } else if(first=="GET /metrics HTTP/1.1"||first=="GET /metrics HTTP/1.0") {
         const auto commit=runtime.commit_index(),applied=runtime.last_applied();
         const auto lag=commit>applied?commit-applied:0;
-        body="# HELP shardkv_raft_up Process is serving its metrics endpoint.\n"
+        body="# HELP shardkv_process_uptime_seconds Process uptime in seconds.\n"
+             "# TYPE shardkv_process_uptime_seconds gauge\nshardkv_process_uptime_seconds "+std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now()-process_started).count())+"\n"
+             "# HELP shardkv_client_requests_total Client commands completed with a response.\n"
+             "# TYPE shardkv_client_requests_total counter\nshardkv_client_requests_total "+std::to_string(client_requests_total.load(std::memory_order_relaxed))+"\n"
+             "# HELP shardkv_client_errors_total Client commands completed with an ERROR response.\n"
+             "# TYPE shardkv_client_errors_total counter\nshardkv_client_errors_total "+std::to_string(client_errors_total.load(std::memory_order_relaxed))+"\n"
+             "# HELP shardkv_client_request_duration_seconds Client command handling duration in seconds.\n"
+             "# TYPE shardkv_client_request_duration_seconds histogram\n"
+             "# HELP shardkv_raft_up Process is serving its metrics endpoint.\n"
              "# TYPE shardkv_raft_up gauge\nshardkv_raft_up 1\n"
              "# HELP shardkv_raft_ready Node is caught up and has a known leader.\n"
              "# TYPE shardkv_raft_ready gauge\nshardkv_raft_ready "+std::string(raft_ready(runtime)?"1\n":"0\n")+
@@ -312,6 +340,11 @@ void serve_metrics(int fd,const shardkv::replication::RaftClusterRuntime& runtim
              "# TYPE shardkv_raft_apply_lag gauge\nshardkv_raft_apply_lag "+std::to_string(lag)+"\n"
              "# HELP shardkv_raft_peer_count Configured remote voter peers.\n"
              "# TYPE shardkv_raft_peer_count gauge\nshardkv_raft_peer_count "+std::to_string(runtime.peer_count())+"\n";
+        for(std::size_t i=0;i<client_latency_bounds.size();++i)
+            body+="shardkv_client_request_duration_seconds_bucket{le=\\\""+std::to_string(client_latency_bounds[i])+"\\\"} "+std::to_string(client_latency_buckets[i].load(std::memory_order_relaxed))+"\\n";
+        body+="shardkv_client_request_duration_seconds_bucket{le=\\\"+Inf\\\"} "+std::to_string(client_requests_total.load(std::memory_order_relaxed))+"\\n"+
+              "shardkv_client_request_duration_seconds_sum "+std::to_string(client_request_duration_seconds_sum.load(std::memory_order_relaxed))+"\\n"+
+              "shardkv_client_request_duration_seconds_count "+std::to_string(client_requests_total.load(std::memory_order_relaxed))+"\\n";
     } else {
         status="404 Not Found";body="not found\n";
     }
