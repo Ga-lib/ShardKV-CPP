@@ -61,7 +61,7 @@ std::string forward(const Node& node,const std::string& command,SSL_CTX* backend
         }
         try {
             shardkv::network::verify_backend_identity(tls.get(),node.id);
-            const std::string request=command+"\\n";
+            const std::string request=command+"\n";
             std::size_t sent=0;
             while(sent<request.size()) {
                 const int n=SSL_write(tls.get(),request.data()+sent,static_cast<int>(request.size()-sent));
@@ -73,7 +73,7 @@ std::string forward(const Node& node,const std::string& command,SSL_CTX* backend
                 const int n=SSL_read(tls.get(),buffer,static_cast<int>(sizeof(buffer)));
                 if(n<=0) break;
                 response.append(buffer,static_cast<std::size_t>(n));
-                const auto newline=response.find('\\n');
+                const auto newline=response.find('\n');
                 if(newline!=std::string::npos) { response.resize(newline); ::close(fd); return response; }
             }
         } catch(...) {
