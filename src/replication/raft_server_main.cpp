@@ -245,7 +245,6 @@ void serve_client(int fd,shardkv::Engine& engine,
         }
     }
 }
-}
 
 int create_metrics_listener() {
     const char* configured=std::getenv("SHARDKV_METRICS_PORT");
