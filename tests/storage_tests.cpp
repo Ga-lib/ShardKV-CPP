@@ -1548,8 +1548,22 @@ void test_resumable_snapshot_staging(const std::filesystem::path& root) {
         const bool had_key=prior_key&&*prior_key,had_ring=prior_ring&&*prior_ring;
         const std::string saved_key=had_key?prior_key:"",saved_ring=had_ring?prior_ring:"";
         if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0||
-           ::setenv("SHARDKV_WAL_KEYRING_FILE",keyring_path.c_str(),1)<0)
+           ::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0)
+            throw std::runtime_error("prepare legacy plaintext transfer metadata fixture");
+        const auto legacy_path=root/"legacy-plaintext-resumable-snapshot.bin";
+        {
+            RaftSnapshotTransferStore legacy(legacy_path);
+            const std::vector<std::uint8_t> legacy_data{'o','l','d'};
+            (void)legacy.begin("legacy-transfer",2,1,legacy_data.size(),checksum(legacy_data));
+            (void)legacy.append("legacy-transfer",0,legacy_data);
+        }
+        if(::setenv("SHARDKV_WAL_KEYRING_FILE",keyring_path.c_str(),1)<0)
             throw std::runtime_error("enable transfer metadata encryption");
+        bool plaintext_transfer_rejected=false;
+        try { RaftSnapshotTransferStore invalid(legacy_path); }
+        catch(const std::runtime_error&) { plaintext_transfer_rejected=true; }
+        require(plaintext_transfer_rejected,
+                "encrypted mode must reject legacy plaintext transfer checkpoints");
         const auto encrypted_path=root/"encrypted-resumable-snapshot.bin";
         const std::vector<std::uint8_t> data{'m','e','t','a'};
         {
