@@ -1,4 +1,5 @@
 #include "shardkv/storage/engine.hpp"
+#include "shardkv/replication/detail/encrypted_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +30,9 @@ constexpr std::uint32_t kMaxField = 16U * 1024U * 1024U;
 constexpr std::uint64_t kMaxSnapshotBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t kMaxWalBytes = 1024ULL * 1024ULL * 1024ULL;
 constexpr std::array<char,4> kSnapshotMagic{'S','K','S','1'};
-constexpr std::array<unsigned char,8> kEncryptedSnapshotMagic{'S','K','V','S','N','P','2',0};
+constexpr std::array<unsigned char,8> kEncryptedSnapshotMagicV2{'S','K','V','S','N','P','2',0};
+constexpr std::array<std::uint8_t,8> kEncryptedSnapshotMagicV2V3{'S','K','V','S','N','P','3',0};
+constexpr std::string_view kEngineSnapshotContextV3="ShardKV Engine snapshot v3";
 constexpr std::size_t kSnapshotNonceSize=12;
 constexpr std::size_t kSnapshotTagSize=16;
 
@@ -261,8 +264,8 @@ std::vector<std::uint8_t> encrypt_snapshot(
     if(RAND_bytes(nonce.data(),static_cast<int>(nonce.size()))!=1)
         throw std::runtime_error("secure snapshot nonce generation failed");
     std::vector<std::uint8_t> envelope;
-    envelope.reserve(kEncryptedSnapshotMagic.size()+nonce.size()+plain.size()+kSnapshotTagSize);
-    envelope.insert(envelope.end(),kEncryptedSnapshotMagic.begin(),kEncryptedSnapshotMagic.end());
+    envelope.reserve(kEncryptedSnapshotMagicV2.size()+nonce.size()+plain.size()+kSnapshotTagSize);
+    envelope.insert(envelope.end(),kEncryptedSnapshotMagicV2.begin(),kEncryptedSnapshotMagicV2.end());
     envelope.insert(envelope.end(),nonce.begin(),nonce.end());
     const auto cipher_offset=envelope.size();
     envelope.resize(cipher_offset+plain.size());
@@ -273,8 +276,8 @@ std::vector<std::uint8_t> encrypt_snapshot(
     if(EVP_EncryptInit_ex(raw,EVP_aes_256_gcm(),nullptr,nullptr,nullptr)!=1||
        EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_IVLEN,static_cast<int>(nonce.size()),nullptr)!=1||
        EVP_EncryptInit_ex(raw,nullptr,nullptr,key.data(),nonce.data())!=1||
-       EVP_EncryptUpdate(raw,nullptr,&produced,kEncryptedSnapshotMagic.data(),
-                         static_cast<int>(kEncryptedSnapshotMagic.size()))!=1||
+       EVP_EncryptUpdate(raw,nullptr,&produced,kEncryptedSnapshotMagicV2.data(),
+                         static_cast<int>(kEncryptedSnapshotMagicV2.size()))!=1||
        EVP_EncryptUpdate(raw,envelope.data()+cipher_offset,&produced,plain.data(),
                          static_cast<int>(plain.size()))!=1||
        EVP_EncryptFinal_ex(raw,envelope.data()+cipher_offset+produced,&final_size)!=1||
@@ -289,14 +292,14 @@ std::vector<std::uint8_t> encrypt_snapshot(
 }
 std::vector<std::uint8_t> decrypt_snapshot(
     const std::array<unsigned char,32>& key,const std::vector<std::uint8_t>& envelope) {
-    constexpr std::size_t overhead=kEncryptedSnapshotMagic.size()+kSnapshotNonceSize+kSnapshotTagSize;
+    constexpr std::size_t overhead=kEncryptedSnapshotMagicV2.size()+kSnapshotNonceSize+kSnapshotTagSize;
     if(envelope.size()<overhead||
-       !std::equal(kEncryptedSnapshotMagic.begin(),kEncryptedSnapshotMagic.end(),envelope.begin()))
+       !std::equal(kEncryptedSnapshotMagicV2.begin(),kEncryptedSnapshotMagicV2.end(),envelope.begin()))
         throw std::runtime_error("invalid encrypted snapshot envelope");
     const auto cipher_size=envelope.size()-overhead;
     if(cipher_size<16||cipher_size>static_cast<std::size_t>(std::numeric_limits<int>::max()))
         throw std::length_error("encrypted snapshot size is outside the AES-GCM envelope limits");
-    const auto* nonce=envelope.data()+kEncryptedSnapshotMagic.size();
+    const auto* nonce=envelope.data()+kEncryptedSnapshotMagicV2.size();
     const auto* cipher=nonce+kSnapshotNonceSize;
     const auto* tag=cipher+cipher_size;
     std::vector<std::uint8_t> plain(cipher_size);
@@ -307,8 +310,8 @@ std::vector<std::uint8_t> decrypt_snapshot(
     if(EVP_DecryptInit_ex(raw,EVP_aes_256_gcm(),nullptr,nullptr,nullptr)!=1||
        EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_IVLEN,static_cast<int>(kSnapshotNonceSize),nullptr)!=1||
        EVP_DecryptInit_ex(raw,nullptr,nullptr,key.data(),nonce)!=1||
-       EVP_DecryptUpdate(raw,nullptr,&produced,kEncryptedSnapshotMagic.data(),
-                         static_cast<int>(kEncryptedSnapshotMagic.size()))!=1||
+       EVP_DecryptUpdate(raw,nullptr,&produced,kEncryptedSnapshotMagicV2.data(),
+                         static_cast<int>(kEncryptedSnapshotMagicV2.size()))!=1||
        EVP_DecryptUpdate(raw,plain.data(),&produced,cipher,static_cast<int>(cipher_size))!=1||
        EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_TAG,static_cast<int>(kSnapshotTagSize),
                            const_cast<unsigned char*>(tag))!=1||
@@ -567,8 +570,8 @@ void Engine::load_snapshot() {
     if(::close(fd)<0)
         throw std::system_error(errno,std::generic_category(),"close snapshot after recovery read");
 
-    const bool encrypted_snapshot=bytes.size()>=kEncryptedSnapshotMagic.size()&&
-        std::equal(kEncryptedSnapshotMagic.begin(),kEncryptedSnapshotMagic.end(),bytes.begin());
+    const bool encrypted_snapshot=bytes.size()>=kEncryptedSnapshotMagicV2.size()&&
+        std::equal(kEncryptedSnapshotMagicV2.begin(),kEncryptedSnapshotMagicV2.end(),bytes.begin());
     if(wal_encryption_enabled_&&!encrypted_snapshot)
         throw std::runtime_error("plaintext snapshot refused while encryption is enabled; perform an explicit offline snapshot migration");
     if(encrypted_snapshot) {
