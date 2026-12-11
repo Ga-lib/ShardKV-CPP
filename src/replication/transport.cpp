@@ -169,8 +169,8 @@ void run_replica_server(std::uint16_t port,const std::string& data_directory) {
     const char* local_id=std::getenv("SHARDKV_REPLICA_NODE_ID");
     const char* peer_id=std::getenv("SHARDKV_REPLICA_PEER_ID");
     if(!local_id||!*local_id||!peer_id||!*peer_id) throw std::runtime_error("replica mTLS requires SHARDKV_REPLICA_NODE_ID and SHARDKV_REPLICA_PEER_ID");
-    auto tls_config=RaftTlsConfig::from_environment(local_id);
-    if(!tls_config) throw std::runtime_error("replica mTLS is mandatory; configure SHARDKV_RAFT_TLS_CA/CERT/KEY");
+    auto tls_config=replica_tls_config(local_id);
+    if(!tls_config) throw std::runtime_error("replica mTLS is mandatory; configure SHARDKV_REPLICA_TLS_CA/CERT/KEY");
     RaftTlsContext tls_context(*tls_config,RaftTlsRole::Server);
     Engine engine(data_directory+"/data");
     ReplicaLog log(data_directory+"/replica.wal",engine);
