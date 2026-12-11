@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -87,6 +88,8 @@ void serve_client(int client, shardkv::Engine* engine,
 }
 
 int main(int argc, char** argv) {
+    // OpenSSL's socket BIO writes do not use MSG_NOSIGNAL.
+    (void)std::signal(SIGPIPE,SIG_IGN);
     if (argc != 1 && argc != 3 && argc != 5) {
         std::cerr << "usage: shardkv-server [data-dir [listen-port [follower-host follower-port]]]\n";
         return 2;
