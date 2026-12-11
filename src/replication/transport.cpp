@@ -27,6 +27,8 @@
 namespace shardkv::replication {
 namespace {
 constexpr std::uint32_t kMaxFrame = 2U * ReplicaLog::max_field_size + 17U;
+// Replica credentials are intentionally isolated from SHARDKV_RAFT_TLS_* so
+// enabling async replication cannot silently alter Raft cluster identities.
 std::optional<RaftTlsConfig> replica_tls_config(const std::string& node_id) {
     const char* ca=std::getenv("SHARDKV_REPLICA_TLS_CA");
     const char* cert=std::getenv("SHARDKV_REPLICA_TLS_CERT");
