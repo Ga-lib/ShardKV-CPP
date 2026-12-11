@@ -49,6 +49,30 @@ while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
     fi"
 done <"$nodes"
 
+restore_complete=0
+publishing=0
+cleanup_restore() {
+  local status=$?
+  if (( restore_complete == 0 )); then
+    while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
+      [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
+      ssh "$target" "set -eu
+        if systemctl is-active --quiet '$service'; then
+          echo 'service became active during snapshot restore; manual inspection required' >&2
+          exit 1
+        fi
+        rm -f '$data_dir/raft-snapshot.bin.next' '$data_dir/snapshot.meta.next'
+        if test '$publishing' -eq 1; then
+          rm -f '$data_dir/raft-snapshot.bin' '$data_dir/snapshot.meta'
+          sync -f '$data_dir'
+        fi" >/dev/null 2>&1 || echo "warning: could not clean incomplete restore on $node_id ($target)" >&2
+    done <"$nodes"
+  fi
+  rm -f "$tmp"
+  exit "$status"
+}
+trap cleanup_restore EXIT
+
 # Stage the complete payload on every node before publishing any node.
 while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
   [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
@@ -56,7 +80,22 @@ while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
   scp "$meta" "$target:$data_dir/snapshot.meta.next"
 done <"$nodes"
 
-# Publish only after every target has both staged files.
+# Recheck every target after staging and before publishing any node.
+while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
+  [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
+  ssh "$target" "set -eu
+    if systemctl is-active --quiet '$service'; then
+      echo 'refusing to publish snapshot while $service is active' >&2
+      exit 1
+    fi
+    test -s '$data_dir/raft-snapshot.bin.next'
+    test -s '$data_dir/snapshot.meta.next'"
+done <"$nodes"
+
+# If any publish step fails, the EXIT trap removes staged and already-published
+# snapshot files from every still-stopped target, returning the cluster to empty
+# data directories rather than leaving a mixed-generation restore.
+publishing=1
 while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
   [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
   ssh "$target" "set -eu
@@ -72,4 +111,5 @@ while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
     sync -f '$data_dir'"
   echo "installed snapshot on $node_id ($target)"
 done <"$nodes"
+restore_complete=1
 echo "snapshot installed on every configured node; provision the matching storage keyring and peer TLS identities before starting nodes"
