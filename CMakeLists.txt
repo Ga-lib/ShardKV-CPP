@@ -13,6 +13,7 @@ add_library(shardkv
     src/storage/engine.cpp
     src/network/protocol.cpp
     src/network/client_tls.cpp
+    src/network/backend_tls.cpp
     src/replication/replica_log.cpp
     src/replication/outbox.cpp
     src/replication/raft_metadata.cpp
@@ -75,6 +76,9 @@ if(BUILD_TESTING)
     add_executable(shardkv-client-tls-tests tests/client_tls_tests.cpp)
     target_link_libraries(shardkv-client-tls-tests PRIVATE shardkv)
     add_test(NAME shardkv-client-tls-tests COMMAND shardkv-client-tls-tests)
+    add_executable(shardkv-backend-tls-tests tests/backend_tls_tests.cpp)
+    target_link_libraries(shardkv-backend-tls-tests PRIVATE shardkv)
+    add_test(NAME shardkv-backend-tls-tests COMMAND shardkv-backend-tls-tests)
 endif()
 
 option(SHARDKV_BUILD_BENCHMARKS "Build the standalone storage benchmark" OFF)
