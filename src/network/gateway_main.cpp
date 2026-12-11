@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -172,6 +173,8 @@ std::vector<Node> read_nodes(const std::string& path) {
 }
 
 int main(int argc,char** argv) {
+    // OpenSSL's socket BIO writes do not use MSG_NOSIGNAL.
+    (void)std::signal(SIGPIPE,SIG_IGN);
     if(argc!=3) {
         std::cerr<<"usage: shardkv-gateway <nodes.csv> <listen-port>\n";
         return 2;
