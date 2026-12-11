@@ -126,13 +126,14 @@ Raft peer RPCs support mutual TLS (mTLS). Configure all three variables on **eve
 export SHARDKV_RAFT_TLS_CA=/secure/path/cluster-ca.pem
 export SHARDKV_RAFT_TLS_CERT=/secure/path/node-n1-chain.pem
 export SHARDKV_RAFT_TLS_KEY=/secure/path/node-n1-key.pem
+export SHARDKV_RAFT_TLS_CRL=/secure/path/raft-revocations.pem
 export SHARDKV_RAFT_REQUIRE_TLS=1
 chmod 600 "$SHARDKV_RAFT_TLS_KEY"
 ```
 
 Use a distinct certificate and private key for each node. Each certificate must chain to the configured CA and contain exactly the node identity URI SAN `spiffe://shardkv/raft/node/<node-id>`; the node ID in the SAN must match the process ID. Certificates must be valid for both client and server authentication. Private keys must be owned by the process user and inaccessible to group/others. Set the corresponding node-specific certificate/key paths on each process, while using the same trusted CA.
 
-If all three TLS variables are unset, the node falls back to plaintext Raft transport for development compatibility unless `SHARDKV_RAFT_REQUIRE_TLS=1` is set. That flag makes startup fail closed when peer TLS credentials are missing. Set it on every production node. A partial or empty TLS configuration always fails startup; it does not silently downgrade. **Do not use plaintext mode on an untrusted network.** The Raft client listener supports role-based client mTLS; set `SHARDKV_CLIENT_REQUIRE_MTLS=1` to reject missing client credentials. Production mode requires client mTLS, Raft peer mTLS, encrypted storage, and configured client-certificate CRLs. Gateway backend mTLS is mandatory. These controls do not secure the host or replace OS isolation, key custody, monitoring, and tested recovery procedures.
+If all three TLS variables are unset, the node falls back to plaintext Raft transport for development compatibility unless `SHARDKV_RAFT_REQUIRE_TLS=1` is set. That flag makes startup fail closed when peer TLS credentials are missing. Set it on every production node. Production mode also requires `SHARDKV_RAFT_TLS_CRL` and enables full-chain revocation checking. A partial or empty TLS configuration always fails startup; it does not silently downgrade. **Do not use plaintext mode on an untrusted network.** The Raft client listener supports role-based client mTLS; set `SHARDKV_CLIENT_REQUIRE_MTLS=1` to reject missing client credentials. Production mode requires client mTLS, Raft peer mTLS, encrypted storage, and configured client-certificate CRLs. Gateway backend mTLS is mandatory. These controls do not secure the host or replace OS isolation, key custody, monitoring, and tested recovery procedures.
 
 ## Offline Raft node backup and restore
 
