@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -101,7 +102,7 @@ void handle_client(int fd, ReplicaLog& log, SSL_CTX* tls_context, const std::fil
         const auto* p=reinterpret_cast<const char*>(body.data()+17);
         try { const auto result=log.apply(seq,op,std::string_view(p,key_len),std::string_view(p+key_len,value_len)); reply(tls,result,log.last_sequence()); }
         catch (...) { reply(tls,ApplyResult::Gap,log.last_sequence()); }
-    } catch (...) { /* invalid certificates, plaintext clients, and TLS errors are closed */ }
+    } catch (const std::exception& error) { std::fprintf(stderr,"replica TLS connection rejected: %s\\n",error.what()); }
 }
 std::vector<std::uint8_t> make_frame(std::uint64_t seq,Operation op,std::string_view key,std::string_view value) {
     if(key.empty() || key.size()>ReplicaLog::max_field_size || value.size()>ReplicaLog::max_field_size)
