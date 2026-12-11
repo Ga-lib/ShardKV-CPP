@@ -34,12 +34,14 @@ public:
     RaftTlsContext& operator=(const RaftTlsContext&) = delete;
 
     [[nodiscard]] SSL_CTX* native_handle() const noexcept { return context_.get(); }
+    // Keeps the immutable context alive across concurrent credential replacement.
+    [[nodiscard]] std::shared_ptr<SSL_CTX> snapshot() const noexcept { return context_; }
 
 private:
     struct ContextDeleter {
         void operator()(SSL_CTX* context) const noexcept;
     };
-    std::unique_ptr<SSL_CTX, ContextDeleter> context_;
+    std::shared_ptr<SSL_CTX> context_;
 };
 
 class RaftTlsSession {
