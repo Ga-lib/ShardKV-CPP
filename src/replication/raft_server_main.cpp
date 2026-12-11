@@ -277,40 +277,40 @@ void serve_metrics(int fd,const shardkv::replication::RaftClusterRuntime& runtim
     const auto count=::recv(fd,request,sizeof(request)-1,0);
     if(count<=0){::close(fd);return;}
     const std::string line(request,static_cast<std::size_t>(count));
-    const auto end=line.find("\\r\\n");
+    const auto end=line.find("\r\n");
     const auto first=line.substr(0,end);
     std::string status="200 OK",body;
     if(first=="GET /healthz HTTP/1.1"||first=="GET /healthz HTTP/1.0") {
-        body="ok\\n";
+        body="ok\n";
     } else if(first=="GET /readyz HTTP/1.1"||first=="GET /readyz HTTP/1.0") {
         const bool ready=raft_ready(runtime);
         if(!ready)status="503 Service Unavailable";
-        body=ready?"ready\\n":"not ready\\n";
+        body=ready?"ready\n":"not ready\n";
     } else if(first=="GET /metrics HTTP/1.1"||first=="GET /metrics HTTP/1.0") {
         const auto commit=runtime.commit_index(),applied=runtime.last_applied();
         const auto lag=commit>applied?commit-applied:0;
-        body="# HELP shardkv_raft_up Process is serving its metrics endpoint.\\n"
-             "# TYPE shardkv_raft_up gauge\\nshardkv_raft_up 1\\n"
-             "# HELP shardkv_raft_ready Node is caught up and has a known leader.\\n"
-             "# TYPE shardkv_raft_ready gauge\\nshardkv_raft_ready "+std::string(raft_ready(runtime)?"1\\n":"0\\n")+
-             "# HELP shardkv_raft_is_leader Whether this node is the current leader.\\n"
-             "# TYPE shardkv_raft_is_leader gauge\\nshardkv_raft_is_leader "+std::string(runtime.is_leader()?"1\\n":"0\\n")+
-             "# HELP shardkv_raft_term Current Raft term.\\n"
-             "# TYPE shardkv_raft_term gauge\\nshardkv_raft_term "+std::to_string(runtime.current_term())+"\\n"
-             "# HELP shardkv_raft_commit_index Highest committed log index.\\n"
-             "# TYPE shardkv_raft_commit_index gauge\\nshardkv_raft_commit_index "+std::to_string(commit)+"\\n"
-             "# HELP shardkv_raft_last_applied Highest state-machine applied index.\\n"
-             "# TYPE shardkv_raft_last_applied gauge\\nshardkv_raft_last_applied "+std::to_string(applied)+"\\n"
-             "# HELP shardkv_raft_apply_lag Committed entries not yet applied.\\n"
-             "# TYPE shardkv_raft_apply_lag gauge\\nshardkv_raft_apply_lag "+std::to_string(lag)+"\\n"
-             "# HELP shardkv_raft_peer_count Configured remote voter peers.\\n"
-             "# TYPE shardkv_raft_peer_count gauge\\nshardkv_raft_peer_count "+std::to_string(runtime.peer_count())+"\\n";
+        body="# HELP shardkv_raft_up Process is serving its metrics endpoint.\n"
+             "# TYPE shardkv_raft_up gauge\nshardkv_raft_up 1\n"
+             "# HELP shardkv_raft_ready Node is caught up and has a known leader.\n"
+             "# TYPE shardkv_raft_ready gauge\nshardkv_raft_ready "+std::string(raft_ready(runtime)?"1\n":"0\n")+
+             "# HELP shardkv_raft_is_leader Whether this node is the current leader.\n"
+             "# TYPE shardkv_raft_is_leader gauge\nshardkv_raft_is_leader "+std::string(runtime.is_leader()?"1\n":"0\n")+
+             "# HELP shardkv_raft_term Current Raft term.\n"
+             "# TYPE shardkv_raft_term gauge\nshardkv_raft_term "+std::to_string(runtime.current_term())+"\n"
+             "# HELP shardkv_raft_commit_index Highest committed log index.\n"
+             "# TYPE shardkv_raft_commit_index gauge\nshardkv_raft_commit_index "+std::to_string(commit)+"\n"
+             "# HELP shardkv_raft_last_applied Highest state-machine applied index.\n"
+             "# TYPE shardkv_raft_last_applied gauge\nshardkv_raft_last_applied "+std::to_string(applied)+"\n"
+             "# HELP shardkv_raft_apply_lag Committed entries not yet applied.\n"
+             "# TYPE shardkv_raft_apply_lag gauge\nshardkv_raft_apply_lag "+std::to_string(lag)+"\n"
+             "# HELP shardkv_raft_peer_count Configured remote voter peers.\n"
+             "# TYPE shardkv_raft_peer_count gauge\nshardkv_raft_peer_count "+std::to_string(runtime.peer_count())+"\n";
     } else {
-        status="404 Not Found";body="not found\\n";
+        status="404 Not Found";body="not found\n";
     }
-    const auto response="HTTP/1.1 "+status+"\\r\\nContent-Type: text/plain; version=0.0.4; charset=utf-8"+
-        "\\r\\nContent-Length: "+std::to_string(body.size())+
-        "\\r\\nConnection: close\\r\\n\\r\\n"+body;
+    const auto response="HTTP/1.1 "+status+"\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8"+
+        "\r\nContent-Length: "+std::to_string(body.size())+
+        "\r\nConnection: close\r\n\r\n"+body;
     std::size_t sent=0;
     while(sent<response.size()) {
         const auto n=::send(fd,response.data()+sent,response.size()-sent,MSG_NOSIGNAL);
