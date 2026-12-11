@@ -31,7 +31,7 @@ constexpr std::uint64_t kMaxSnapshotBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t kMaxWalBytes = 1024ULL * 1024ULL * 1024ULL;
 constexpr std::array<char,4> kSnapshotMagic{'S','K','S','1'};
 constexpr std::array<unsigned char,8> kEncryptedSnapshotMagicV2{'S','K','V','S','N','P','2',0};
-constexpr std::array<std::uint8_t,8> kEncryptedSnapshotMagicV2V3{'S','K','V','S','N','P','3',0};
+constexpr std::array<std::uint8_t,8> kEncryptedSnapshotMagicV3{'S','K','V','S','N','P','3',0};
 constexpr std::string_view kEngineSnapshotContextV3="ShardKV Engine snapshot v3";
 constexpr std::size_t kSnapshotNonceSize=12;
 constexpr std::size_t kSnapshotTagSize=16;
