@@ -323,6 +323,23 @@ follower-replication mode is also blocked. This gate is a safety interlock,
 not a production-readiness certification; do not unset it to bypass these
 limitations in a production deployment.
 
+### Legacy replica transport mTLS
+
+The legacy asynchronous ReplicaLog TCP transport now requires mutual TLS; it has
+no plaintext mode or downgrade fallback. Configure the existing
+`SHARDKV_RAFT_TLS_CA`, `SHARDKV_RAFT_TLS_CERT`, and `SHARDKV_RAFT_TLS_KEY`
+files on each sender and receiver. The certificate URI SAN identifies the
+local node as `spiffe://shardkv/raft/node/<node-id>`. Set
+`SHARDKV_REPLICA_NODE_ID` to that local certificate identity and
+`SHARDKV_REPLICA_PEER_ID` to the one authorized remote node identity. On a
+sender, the peer ID is the receiver; on a receiver, it is the authorized
+sender. Each connection validates the CA chain and exact peer URI SAN before
+reading or applying a replication frame. Missing or partial credentials,
+plaintext clients, untrusted certificates, and mismatched identities fail
+closed. This legacy single-upstream mode does not provide dynamic peer
+authorization; deploy a distinct receiver endpoint and identity policy for
+each authorized sender.
+
 ### ReplicaLog key rotation and compaction
 
 `ReplicaLog::compact()` rewrites every retained record under the configured active key into a new checksummed `SKG1` generation. It fsyncs the temporary generation, atomically renames it over the active log, then fsyncs the containing directory before returning success. Before rename, the prior generation remains authoritative. If the process or machine stops after rename but before directory fsync completes, recovery may observe either complete generation; retain every historical key until compaction returns successfully and a subsequent restart using only the active key succeeds. After any compaction error, restart before further writes; the in-memory instance deliberately blocks writes because its descriptor may refer to the replaced inode. This procedure applies only to ReplicaLog; Engine WAL, Raft state, snapshots, and backups have separate key dependencies.
