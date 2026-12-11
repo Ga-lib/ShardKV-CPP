@@ -213,12 +213,18 @@ node-b,127.0.0.1,7002
 node-c,127.0.0.1,7003
 ```
 
-Start the gateway:
+Start the gateway only after provisioning its backend mTLS identity and the matching backend certificates:
 
 ```bash
+export SHARDKV_GATEWAY_BACKEND_TLS_CA=/secure/pki/shardkv-ca.crt
+export SHARDKV_GATEWAY_BACKEND_TLS_CERT=/secure/pki/gateway-client.crt
+export SHARDKV_GATEWAY_BACKEND_TLS_KEY=/secure/pki/gateway-client.key
+chmod 600 "$SHARDKV_GATEWAY_BACKEND_TLS_KEY"
 ./build/shardkv-gateway ./nodes.csv 7000
 nc 127.0.0.1 7000
 ```
+
+Backend certificates must be signed by the configured CA and contain exactly one URI SAN of the form `spiffe://shardkv/backend/<node-id>`, where `<node-id>` exactly matches the ID in `nodes.csv`. The gateway presents its client certificate during every backend handshake; configure it with a client-auth certificate accepted by each backend. The gateway verifies the CA chain and exact backend URI SAN before sending a command. Backend TLS uses TLS 1.2 or newer. Missing or partial gateway credentials, untrusted or expired certificates, absent/duplicate/wrong backend identities, handshake failures, and plaintext-only backends fail closed. There is no backend plaintext fallback. The gateway's client-facing listener may still use its separate client TLS configuration; without it, that listener is loopback-only.
 
 The gateway routes SET/GET/DELETE by key to the ring owner. PING is answered locally; FLUSH is sent to the node selected by the reserved control key. All gateway processes must share identical node configuration. Configuration changes require coordinated restarts.
 
@@ -316,8 +322,7 @@ requires client mTLS (`SHARDKV_CLIENT_REQUIRE_MTLS=1` and the three
 `SHARDKV_CLIENT_TLS_*` files) plus encrypted storage
 (`SHARDKV_WAL_KEY_FILE`). The Raft node additionally requires peer mTLS
 (`SHARDKV_RAFT_REQUIRE_TLS=1` and the three `SHARDKV_RAFT_TLS_*` files).
-The gateway deliberately refuses production mode because gateway-to-backend
-mTLS/identity validation is absent. The legacy replica transport requires mTLS
+The gateway requires backend mTLS and exact backend identity validation at startup. The legacy replica transport requires mTLS
 and encrypted ReplicaLog storage in production mode. The legacy server
 follower-replication mode is also blocked. This gate is a safety interlock,
 not a production-readiness certification; do not unset it to bypass these
