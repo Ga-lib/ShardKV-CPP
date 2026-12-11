@@ -5156,6 +5156,45 @@ int main() {
             if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
                 throw std::runtime_error("disable encrypted outbox test key");
         }
+        const auto backend_tls_dir=root/"gateway-backend-pki";
+        std::filesystem::create_directories(backend_tls_dir);
+        const auto backend_ca_key=backend_tls_dir/"ca.key";
+        const auto backend_ca_cert=backend_tls_dir/"ca.crt";
+        const auto gateway_client_key=backend_tls_dir/"gateway.key";
+        const auto gateway_client_csr=backend_tls_dir/"gateway.csr";
+        const auto gateway_client_cert=backend_tls_dir/"gateway.crt";
+        const auto gateway_client_ext=backend_tls_dir/"gateway.ext";
+        const auto backend_a_key=backend_tls_dir/"node-a.key";
+        const auto backend_a_csr=backend_tls_dir/"node-a.csr";
+        const auto backend_a_cert=backend_tls_dir/"node-a.crt";
+        const auto backend_a_ext=backend_tls_dir/"node-a.ext";
+        const auto backend_b_key=backend_tls_dir/"node-b.key";
+        const auto backend_b_csr=backend_tls_dir/"node-b.csr";
+        const auto backend_b_cert=backend_tls_dir/"node-b.crt";
+        const auto backend_b_ext=backend_tls_dir/"node-b.ext";
+        auto run_tls_command=[](const std::string& command) {
+            if(std::system(command.c_str())!=0) throw std::runtime_error("gateway integration TLS certificate generation failed");
+        };
+        run_tls_command("openssl req -x509 -newkey rsa:2048 -nodes -keyout "+backend_ca_key.string()+
+            " -out "+backend_ca_cert.string()+" -days 2 -subj /CN=ShardKV-Gateway-Integration-CA >/dev/null 2>&1");
+        auto issue_gateway_certificate=[&](const std::filesystem::path& key,const std::filesystem::path& csr,
+                const std::filesystem::path& cert,const std::filesystem::path& ext,const std::string& name,
+                const std::string& uri,const std::string& usage) {
+            run_tls_command("openssl req -newkey rsa:2048 -nodes -keyout "+key.string()+" -out "+csr.string()+
+                " -subj /CN="+name+" >/dev/null 2>&1");
+            {std::ofstream output(ext);output<<"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage="
+                <<usage<<"\nsubjectAltName=URI:"<<uri<<"\n";}
+            run_tls_command("openssl x509 -req -in "+csr.string()+" -CA "+backend_ca_cert.string()+
+                " -CAkey "+backend_ca_key.string()+" -CAcreateserial -out "+cert.string()+
+                " -days 2 -sha256 -extfile "+ext.string()+" >/dev/null 2>&1");
+        };
+        issue_gateway_certificate(gateway_client_key,gateway_client_csr,gateway_client_cert,gateway_client_ext,
+            "gateway","spiffe://shardkv/client/admin/gateway","clientAuth");
+        issue_gateway_certificate(backend_a_key,backend_a_csr,backend_a_cert,backend_a_ext,
+            "node-a","spiffe://shardkv/backend/node-a","serverAuth");
+        issue_gateway_certificate(backend_b_key,backend_b_csr,backend_b_cert,backend_b_ext,
+            "node-b","spiffe://shardkv/backend/node-b","serverAuth");
+        run_tls_command("chmod 600 "+gateway_client_key.string()+" "+backend_a_key.string()+" "+backend_b_key.string());
         const auto node_a_port=unused_port();
         const auto node_b_port=unused_port();
         const auto gateway_port=unused_port();
@@ -5167,24 +5206,36 @@ int main() {
             config<<"node-a,127.0.0.1,"<<node_a_port<<"\n";
             config<<"node-b,127.0.0.1,"<<node_b_port<<"\n";
         }
-        const auto launch_server=[&](const std::string& directory,std::uint16_t port) {
+        const auto launch_server=[&](const std::string& directory,std::uint16_t port,
+                                     const std::filesystem::path& certificate,const std::filesystem::path& private_key) {
             const auto port_text=std::to_string(port);
             const pid_t child=::fork();
             if(child<0) throw std::runtime_error("fork failed for storage node");
             if(child==0) {
+                (void)::setenv("SHARDKV_CLIENT_TLS_CA",backend_ca_cert.c_str(),1);
+                (void)::setenv("SHARDKV_CLIENT_TLS_CERT",certificate.c_str(),1);
+                (void)::setenv("SHARDKV_CLIENT_TLS_KEY",private_key.c_str(),1);
+                (void)::setenv("SHARDKV_CLIENT_REQUIRE_MTLS","1",1);
                 ::execl("./shardkv-server","shardkv-server",directory.c_str(),port_text.c_str(),static_cast<char*>(nullptr));
                 _exit(127);
             }
             gateway_children.push_back(child);
             bool ready=false;
             for(int attempt=0;attempt<30&&!ready;++attempt) {
-                try { ready=request(port,"PING")=="PONG"; }
+                try { const int fd=connect_idle(port);::close(fd);ready=true; }
                 catch(...) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
             }
-            require(ready,"storage node should become ready");
+            require(ready,"mTLS storage node should become ready");
         };
-        launch_server(node_a_dir,node_a_port);
-        launch_server(node_b_dir,node_b_port);
+        launch_server(node_a_dir,node_a_port,backend_a_cert,backend_a_key);
+        launch_server(node_b_dir,node_b_port,backend_b_cert,backend_b_key);
+        (void)::unsetenv("SHARDKV_CLIENT_TLS_CA");
+        (void)::unsetenv("SHARDKV_CLIENT_TLS_CERT");
+        (void)::unsetenv("SHARDKV_CLIENT_TLS_KEY");
+        (void)::unsetenv("SHARDKV_CLIENT_REQUIRE_MTLS");
+        (void)::setenv("SHARDKV_GATEWAY_BACKEND_TLS_CA",backend_ca_cert.c_str(),1);
+        (void)::setenv("SHARDKV_GATEWAY_BACKEND_TLS_CERT",gateway_client_cert.c_str(),1);
+        (void)::setenv("SHARDKV_GATEWAY_BACKEND_TLS_KEY",gateway_client_key.c_str(),1);
         const auto config_text=node_config.string();
         const auto gateway_port_text=std::to_string(gateway_port);
         const pid_t gateway_pid=::fork();
@@ -5222,6 +5273,9 @@ int main() {
         ::close(stalled_node_a_client);
         ::close(stalled_node_b_client);
         gateway_children.clear();
+        (void)::unsetenv("SHARDKV_GATEWAY_BACKEND_TLS_CA");
+        (void)::unsetenv("SHARDKV_GATEWAY_BACKEND_TLS_CERT");
+        (void)::unsetenv("SHARDKV_GATEWAY_BACKEND_TLS_KEY");
 
         bool unavailable=false;
         try {
