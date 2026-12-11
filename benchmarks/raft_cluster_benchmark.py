@@ -188,14 +188,23 @@ def request_current_leader(nodes, current, command, timeout=8.0):
     while time.monotonic() < deadline:
         response = request(current["client"], command, timeout=min(8.0, max(0.5, deadline-time.monotonic())), host=current["host"])
         prefix = "NOT_LEADER leader_id="
-        if not response.startswith(prefix):
-            return response, current
-        leader_id = response[len(prefix):].strip()
-        redirected = next((node for node in nodes if node["id"] == leader_id), None)
-        if redirected is None:
+        if response.startswith(prefix):
+            leader_id = response[len(prefix):].strip()
+            redirected = next((node for node in nodes if node["id"] == leader_id), None)
+            current = redirected if redirected is not None else wait_for_leader(
+                nodes, max(0.5, deadline-time.monotonic()))
+            continue
+        transient_errors = (
+            "ERROR linearizable read could not confirm a quorum",
+            "ERROR linearizable read timed out",
+            "ERROR Raft leadership lost before proposal committed",
+            "ERROR Raft proposal timed out before quorum commit",
+        )
+        if response.startswith(transient_errors):
             current = wait_for_leader(nodes, max(0.5, deadline-time.monotonic()))
-        else:
-            current = redirected
+            time.sleep(0.05)
+            continue
+        return response, current
     raise RuntimeError("timed out following Raft leader redirects")
 
 
