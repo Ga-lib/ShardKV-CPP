@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
             if (!client_tls || !shardkv::network::environment_is_one("SHARDKV_CLIENT_REQUIRE_MTLS"))
                 throw std::runtime_error("production mode requires client mTLS and SHARDKV_CLIENT_REQUIRE_MTLS=1");
             if (!shardkv::network::storage_encryption_key_configured())
-                throw std::runtime_error("production mode requires SHARDKV_WAL_KEY_FILE for encrypted storage");
+                throw std::runtime_error("production mode requires SHARDKV_WAL_KEY_FILE or SHARDKV_WAL_KEYRING_FILE for encrypted storage");
             const char* crl=std::getenv("SHARDKV_CLIENT_TLS_CRL");
             if(!crl||!*crl)
                 throw std::runtime_error("production mode requires SHARDKV_CLIENT_TLS_CRL for client certificate revocation");
