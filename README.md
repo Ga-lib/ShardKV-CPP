@@ -239,7 +239,7 @@ directory:
   --encryption-key /secure/backup-encryption.key
 ```
 
-Prepare a CSV containing exactly the snapshot's voter membership:
+Prepare a CSV containing every snapshot voter and learner:
 `node-id,ssh-target,empty-data-directory`. Stop every target service and
 ensure each target directory is empty. Then install the snapshot:
 
