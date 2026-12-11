@@ -31,7 +31,7 @@ tmp=$(mktemp -d)
 chmod 700 "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 while IFS=, read -r node_id target cert_dir extra || [[ -n "${node_id:-}" ]]; do
-  [[ -z "${node_id:-}" || "$node_id" == #* ]] && continue
+  [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
   [[ -z "${extra:-}" && "$node_id" =~ ^[A-Za-z0-9._-]{1,64}$ &&
      "$target" =~ ^[A-Za-z0-9_.@:-]+$ && "$cert_dir" =~ ^/[A-Za-z0-9_./-]+$ ]] || {
        echo "invalid node row in CSV" >&2; exit 2;
