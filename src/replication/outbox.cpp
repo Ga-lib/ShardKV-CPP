@@ -22,12 +22,6 @@ constexpr std::array<std::uint8_t,8> kOutboxEncryptedMagic{'S','K','V','O','U','
 constexpr std::array<std::uint8_t,8> kAckEncryptedMagic{'S','K','V','A','C','K','0','2'};
 constexpr std::uint64_t kMaxOutboxBytes=512ULL*1024ULL*1024ULL;
 constexpr std::uint32_t kMaxField = 1024U * 1024U;
-void put32(std::ostream& out, std::uint32_t value) {
-    for (int shift=24; shift>=0; shift-=8) out.put(static_cast<char>((value >> shift) & 0xffU));
-}
-void put64(std::ostream& out, std::uint64_t value) {
-    for (int shift=56; shift>=0; shift-=8) out.put(static_cast<char>((value >> shift) & 0xffU));
-}
 bool get32(std::istream& in, std::uint32_t& value) {
     value=0;
     for(int i=0;i<4;++i){const int c=in.get();if(c==EOF)return false;value=(value<<8U)|static_cast<unsigned char>(c);}
@@ -48,12 +42,6 @@ std::vector<std::uint8_t> body_for(const OutboxRecord& r) {
     body.insert(body.end(),r.key.begin(),r.key.end());
     body.insert(body.end(),r.value.begin(),r.value.end());
     return body;
-}
-void sync_file(const std::filesystem::path& path) {
-    const int fd=::open(path.c_str(),O_WRONLY);
-    if(fd<0)throw std::system_error(errno,std::generic_category(),"open file for fsync");
-    const int result=::fsync(fd);const int saved=errno;::close(fd);
-    if(result<0)throw std::system_error(saved,std::generic_category(),"fsync file");
 }
 void sync_directory(const std::filesystem::path& path) {
     const auto directory=path.parent_path().empty()?std::filesystem::path("."):path.parent_path();
