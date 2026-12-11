@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily ShardKV certificate renewal and CRL distribution
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+Unit=shardkv-cert-rotation.service
+
+[Install]
+WantedBy=timers.target
