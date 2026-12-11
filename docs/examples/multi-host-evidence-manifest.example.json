@@ -14,7 +14,8 @@
   "leader_crash_and_recovery": true,
   "witness": {
     "independent_host": "REPLACE-WITH-WITNESS-HOST",
-    "acknowledged_writes_reconciled": true
+    "acknowledged_writes_reconciled": true,
+    "signature_algorithm": "Ed25519"
   },
   "artifacts": [
     {"path": "hosts/inventory.txt", "sha256": "REPLACE-WITH-64-CHAR-SHA256"},
