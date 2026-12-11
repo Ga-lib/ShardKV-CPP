@@ -845,18 +845,51 @@ EngineStats Engine::stats() const {
 
 void Engine::flush() {
     std::lock_guard lock(mutex_);
+    flush_locked();
+}
+
+void Engine::flush_locked() {
+    if(recovery_required_)
+        throw std::runtime_error("engine requires restart to complete snapshot recovery");
     const auto boundary=std::filesystem::exists(wal_path_)?std::filesystem::file_size(wal_path_):0;
     write_snapshot(boundary);
     try {
         truncate_file(wal_path_);
-        if(wal_encryption_enabled_) { wal_generation_=initialize_encrypted_wal(wal_path_,wal_key_); wal_sequence_=0; }
+        if(wal_encryption_enabled_) {
+            wal_generation_=initialize_encrypted_wal(wal_path_,wal_key_);
+            wal_sequence_=0;
+            persist_wal_key_id(wal_key_id_path_,active_wal_key_id_);
+        }
         sync_directory(directory_);
         write_snapshot(0);
+        needs_key_rotation_=false;
         recovery_required_=false;
     } catch(...) {
         recovery_required_=true;
         throw;
     }
+}
+
+void Engine::rotate_encryption_key() {
+    const char* ring_path=std::getenv("SHARDKV_WAL_KEYRING_FILE");
+    if(!ring_path||!*ring_path)
+        throw std::runtime_error("Engine key rotation requires SHARDKV_WAL_KEYRING_FILE");
+    auto replacement=replication::detail::load_storage_keyring();
+    if(!replacement.enabled||replacement.active_id.empty())
+        throw std::runtime_error("Engine key rotation requires a valid active storage keyring");
+    std::lock_guard lock(mutex_);
+    for(const auto& [id,key]:wal_keys_) {
+        (void)key;
+        if(!replacement.keys.contains(id))
+            throw std::runtime_error("retain historical Engine key ID "+id+" until rotation and restart verification complete");
+    }
+    wal_keys_=replacement.keys;
+    active_wal_key_id_=replacement.active_id;
+    wal_key_=wal_keys_.at(active_wal_key_id_);
+    wal_encryption_enabled_=true;
+    needs_key_rotation_=true;
+    for(auto& entry:replacement.keys) OPENSSL_cleanse(entry.second.data(),entry.second.size());
+    flush_locked();
 }
 
 
@@ -880,6 +913,7 @@ void Engine::replace_all(std::vector<std::pair<std::string,std::string>> values)
         if(wal_encryption_enabled_) {
             wal_generation_=initialize_encrypted_wal(wal_path_,wal_key_);
             wal_sequence_=0;
+            persist_wal_key_id(wal_key_id_path_,active_wal_key_id_);
         }
         sync_directory(directory_);
         write_snapshot(0);
