@@ -10,8 +10,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Validate cluster backup script syntax
-        run: bash -n scripts/shardkv-cluster-backup.sh
+      - name: Validate operational script syntax
+        run: |
+          bash -n scripts/shardkv-cluster-backup.sh
+          bash -n scripts/shardkv-cert-expiry-metrics.sh
+          bash -n scripts/shardkv-rotate-certificates.sh
+          bash -n scripts/shardkv-live-cluster-backup.sh
+          bash -n scripts/shardkv-install-live-snapshot.sh
       - name: Test offline cluster backup orchestration
         run: bash tests/cluster_backup_script_tests.sh
       - name: Configure
