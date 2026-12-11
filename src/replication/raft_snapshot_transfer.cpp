@@ -160,7 +160,7 @@ void RaftSnapshotTransferStore::recover(){
   if(encrypted)throw std::runtime_error("encrypted snapshot transfer metadata requires the storage keyring");
  }
  if(b.size()<4||!std::equal(kMetaMagic.begin(),kMetaMagic.end(),b.begin()))throw std::runtime_error("invalid transfer metadata magic");
- const auto n=get32(b.data()+4);if(n==0||n>128||size!=4+4+n+8*4+4+4)throw std::runtime_error("invalid transfer metadata fields");
+ const auto n=get32(b.data()+4);if(n==0||n>128||b.size()!=4+4+n+8*4+4+4)throw std::runtime_error("invalid transfer metadata fields");
  const auto stored=get32(b.data()+b.size()-4);if(crc(b.data(),b.size()-4)!=stored)throw std::runtime_error("transfer metadata checksum mismatch");
  SnapshotTransferStatus x; x.transfer_id.assign(reinterpret_cast<const char*>(b.data()+8),n);
  std::size_t p=8+n;x.last_included_index=get64(b.data()+p);p+=8;x.last_included_term=get64(b.data()+p);p+=8;
