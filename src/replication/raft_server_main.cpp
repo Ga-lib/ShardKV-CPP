@@ -311,7 +311,7 @@ int main(int argc,char**argv){
             if (raft_tls->crl_file.empty())
                 throw std::runtime_error("production mode requires SHARDKV_RAFT_TLS_CRL for peer certificate revocation");
             if (!shardkv::network::storage_encryption_key_configured())
-                throw std::runtime_error("production mode requires SHARDKV_WAL_KEY_FILE for encrypted storage");
+                throw std::runtime_error("production mode requires SHARDKV_WAL_KEY_FILE or SHARDKV_WAL_KEYRING_FILE for encrypted storage");
             const char* crl=std::getenv("SHARDKV_CLIENT_TLS_CRL");
             if(!crl||!*crl)
                 throw std::runtime_error("production mode requires SHARDKV_CLIENT_TLS_CRL for client certificate revocation");
