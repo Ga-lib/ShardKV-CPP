@@ -13,6 +13,13 @@
 
 namespace shardkv {
 
+struct EngineStats {
+    std::uint64_t key_count{0};
+    std::uint64_t wal_bytes{0};
+    std::uint64_t snapshot_wal_boundary{0};
+    bool encryption_enabled{false};
+};
+
 class Engine {
 public:
     explicit Engine(std::filesystem::path directory);
@@ -27,6 +34,7 @@ public:
     // Atomically replace the complete keyspace and durably reset the WAL.
     void replace_all(std::vector<std::pair<std::string, std::string>> values);
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> scan() const;
+    [[nodiscard]] EngineStats stats() const;
 
 private:
     enum class Op : unsigned char { Put = 1, Delete = 2 };
