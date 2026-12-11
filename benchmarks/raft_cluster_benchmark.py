@@ -57,14 +57,20 @@ def create_tls_material(root, node_ids):
     return materials
 
 
-def reserve_port():
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    return sock.getsockname()[1], sock
+def reserve_port(host="127.0.0.1", used_ports=None):
+    used_ports = used_ports if used_ports is not None else set()
+    while True:
+        sock = socket.socket()
+        sock.bind((host, 0))
+        port = sock.getsockname()[1]
+        if port not in used_ports:
+            used_ports.add(port)
+            return port, sock
+        sock.close()
 
 
-def request(port, command, timeout=3.0):
-    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+def request(port, command, timeout=3.0, host="127.0.0.1"):
+    with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
         sock.sendall((command + "\n").encode())
         data = bytearray()
@@ -82,20 +88,22 @@ def partition_follower(node, block):
     """Drop new Raft TCP connections to one node; requires root/iptables."""
     action = "-I" if block else "-D"
     rules = [
-        ("INPUT", "--dport", str(node["raft"])),
-        ("OUTPUT", "--dport", str(node["raft"])),
+        ("INPUT", "-i", "lo", "-s", node["host"]),
+        ("OUTPUT", "-o", "lo", "-d", node["host"]),
     ]
     applied = []
     try:
-        for chain, port_match, port in rules:
-            command = ["iptables", action, chain, "-p", "tcp", port_match, port, "-j", "DROP"]
+        for chain, interface_flag, interface, address_flag, address in rules:
+            command = ["iptables", action, chain, interface_flag, interface,
+                       address_flag, address, "-j", "DROP"]
             subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            applied.append((chain, port_match, port))
+            applied.append((chain, interface_flag, interface, address_flag, address))
     except Exception:
         if block:
-            for chain, port_match, port in reversed(applied):
+            for chain, interface_flag, interface, address_flag, address in reversed(applied):
                 subprocess.run(
-                    ["iptables", "-D", chain, "-p", "tcp", port_match, port, "-j", "DROP"],
+                    ["iptables", "-D", chain, interface_flag, interface,
+                     address_flag, address, "-j", "DROP"],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         raise
 
@@ -153,7 +161,7 @@ def leader(nodes):
         if node["process"].poll() is not None:
             continue
         try:
-            info = parse_info(request(node["client"], "INFO", timeout=0.5))
+            info = parse_info(request(node["client"], "INFO", timeout=0.5, host=node["host"]))
             if info.get("role") == "leader":
                 leaders.append(node)
         except (OSError, RuntimeError, ValueError):
@@ -178,7 +186,7 @@ def request_current_leader(nodes, current, command, timeout=8.0):
     """Follow Raft's NOT_LEADER redirect if leadership changes mid-workload."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        response = request(current["client"], command, timeout=min(8.0, max(0.5, deadline-time.monotonic())))
+        response = request(current["client"], command, timeout=min(8.0, max(0.5, deadline-time.monotonic())), host=current["host"])
         prefix = "NOT_LEADER leader_id="
         if not response.startswith(prefix):
             return response, current
@@ -220,22 +228,29 @@ def main():
         root = pathlib.Path(root)
         nodes = []
         port_reservations = {}
+        used_ports = set()
         node_ids = [f"bench-{index}" for index in range(3)]
         tls_environments = create_tls_material(root, node_ids)
+        node_hosts = ["127.0.0.1", "127.0.0.2", "127.0.0.3"]
         for index in range(3):
+            host = node_hosts[index]
             nodes.append({
                 "id": f"bench-{index}",
+                "host": host,
                 "client": None,
                 "raft": None,
                 "metrics": None,
                 "directory": root / f"node-{index}",
                 "log": root / f"node-{index}.log",
             })
-            nodes[-1]["client"], port_reservations[nodes[-1]["client"]] = reserve_port()
-            nodes[-1]["raft"], port_reservations[nodes[-1]["raft"]] = reserve_port()
-            nodes[-1]["metrics"], port_reservations[nodes[-1]["metrics"]] = reserve_port()
+            nodes[-1]["client"], client_socket = reserve_port(host, used_ports)
+            port_reservations[nodes[-1]["client"]] = client_socket
+            nodes[-1]["raft"], raft_socket = reserve_port(host, used_ports)
+            port_reservations[nodes[-1]["raft"]] = raft_socket
+            nodes[-1]["metrics"], metrics_socket = reserve_port("127.0.0.1", used_ports)
+            port_reservations[nodes[-1]["metrics"]] = metrics_socket
         for node in nodes:
-            peers = [f'{peer["id"]}@127.0.0.1:{peer["raft"]}'
+            peers = [f'{peer["id"]}@{peer["host"]}:{peer["raft"]}'
                      for peer in nodes if peer is not node]
             command = [binary, node["id"], str(node["directory"]),
                        str(node["client"]), str(node["raft"]), *peers]
@@ -245,6 +260,8 @@ def main():
             port_reservations.pop(node["metrics"]).close()
             node_env = dict(tls_environments[node["id"]])
             node_env["SHARDKV_METRICS_PORT"] = str(node["metrics"])
+            node_env["SHARDKV_RAFT_BIND_ADDRESS"] = node["host"]
+            node_env["SHARDKV_CLIENT_BIND_ADDRESS"] = node["host"]
             node["process"] = subprocess.Popen(
                 command, stdout=log_file, stderr=subprocess.STDOUT,
                 env=node_env)
