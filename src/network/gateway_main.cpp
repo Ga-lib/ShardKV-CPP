@@ -2,6 +2,7 @@
 #include "shardkv/routing/partitioner.hpp"
 #include "shardkv/network/server_runtime.hpp"
 #include "shardkv/network/client_tls.hpp"
+#include "shardkv/network/backend_tls.hpp"
 #include "shardkv/network/production_guard.hpp"
 #include <openssl/ssl.h>
 
@@ -28,17 +29,8 @@
 namespace {
 using shardkv::routing::Node;
 
-bool send_all(int fd,const std::string& data) {
-    std::size_t sent=0;
-    while(sent<data.size()) {
-        const auto n=::send(fd,data.data()+sent,data.size()-sent,MSG_NOSIGNAL);
-        if(n<=0)return false;
-        sent+=static_cast<std::size_t>(n);
-    }
-    return true;
-}
-
-std::string forward(const Node& node,const std::string& command) {
+std::string forward(const Node& node,const std::string& command,SSL_CTX* backend_tls) {
+    if(!backend_tls) throw std::runtime_error("gateway backend mTLS context is unavailable");
     addrinfo hints{};hints.ai_family=AF_UNSPEC;hints.ai_socktype=SOCK_STREAM;
     addrinfo* addresses=nullptr;
     const auto service=std::to_string(node.port);
@@ -47,26 +39,43 @@ std::string forward(const Node& node,const std::string& command) {
     struct Guard {addrinfo* p;~Guard(){if(p)::freeaddrinfo(p);}} guard{addresses};
     for(auto* a=addresses;a;a=a->ai_next) {
         const int fd=::socket(a->ai_family,a->ai_socktype,a->ai_protocol);
-        if(fd<0)continue;
+        if(fd<0) continue;
         timeval timeout{3,0};
         (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
         (void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
-        if(::connect(fd,a->ai_addr,a->ai_addrlen)==0&&send_all(fd,command+"\n")) {
+        if(::connect(fd,a->ai_addr,a->ai_addrlen)!=0) { ::close(fd); continue; }
+        std::unique_ptr<SSL,decltype(&SSL_free)> tls(SSL_new(backend_tls),SSL_free);
+        if(!tls||SSL_set_fd(tls.get(),fd)!=1||SSL_connect(tls.get())!=1) {
+            ::close(fd);
+            continue;
+        }
+        try {
+            shardkv::network::verify_backend_identity(tls.get(),node.id);
+            const std::string request=command+"\\n";
+            std::size_t sent=0;
+            while(sent<request.size()) {
+                const int n=SSL_write(tls.get(),request.data()+sent,static_cast<int>(request.size()-sent));
+                if(n<=0) throw std::runtime_error("backend TLS request write failed");
+                sent+=static_cast<std::size_t>(n);
+            }
             std::string response;char buffer[1024];
             while(response.size()<1024*1024) {
-                const auto n=::recv(fd,buffer,sizeof(buffer),0);
-                if(n<=0)break;
+                const int n=SSL_read(tls.get(),buffer,static_cast<int>(sizeof(buffer)));
+                if(n<=0) break;
                 response.append(buffer,static_cast<std::size_t>(n));
-                const auto newline=response.find('\n');
-                if(newline!=std::string::npos){response.resize(newline);::close(fd);return response;}
+                const auto newline=response.find('\\n');
+                if(newline!=std::string::npos) { response.resize(newline); return response; }
             }
+        } catch(...) {
+            ::close(fd);
+            throw;
         }
         ::close(fd);
     }
-    throw std::runtime_error("backend unavailable");
+    throw std::runtime_error("backend mTLS connection or identity validation failed");
 }
 
-void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_context) {
+void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_context, SSL_CTX* backend_tls) {
     std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
     shardkv::network::ClientRole role = shardkv::network::ClientRole::Admin;
     if (tls_context) {
@@ -114,7 +123,7 @@ void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_
                            command.type==shardkv::Command::Type::Delete)
                             node=&router.owner(command.key);
                         else node=&router.owner("shardkv-control");
-                        response=forward(*node,line);
+                        response=forward(*node,line,backend_tls);
                     }
                 }
             } catch(const std::exception& error) {
@@ -160,8 +169,8 @@ int main(int argc,char** argv) {
     const int port=std::atoi(argv[2]);
     if(port<1||port>65535){std::cerr<<"listen port must be between 1 and 65535\n";return 2;}
     try {
-        if (shardkv::network::production_mode_enabled())
-            throw std::runtime_error("production mode is blocked: gateway-to-backend mTLS and backend identity validation are not implemented");
+        shardkv::network::BackendTlsContext backend_tls(
+            shardkv::network::BackendTlsConfig::from_environment());
         std::unique_ptr<shardkv::network::ClientTlsContext> client_tls;
         if (const auto config = shardkv::network::ClientTlsConfig::from_environment())
             client_tls = std::make_unique<shardkv::network::ClientTlsContext>(*config);
@@ -177,8 +186,9 @@ int main(int argc,char** argv) {
            ::listen(listener,128)<0){::close(listener);throw std::runtime_error("gateway bind/listen failed");}
         std::cout<<"ShardKV gateway listening on port "<<port<<std::endl;
         shardkv::network::install_shutdown_handlers();
-        shardkv::network::TcpWorkerPool workers(16,240,[&router,&client_tls](int client) {
-            serve(client,router,client_tls ? client_tls->native_handle() : nullptr);
+        shardkv::network::TcpWorkerPool workers(16,240,[&router,&client_tls,&backend_tls](int client) {
+            serve(client,router,client_tls ? client_tls->native_handle() : nullptr,
+                  backend_tls.native_handle());
         });
         while(!shardkv::network::shutdown_requested) {
             pollfd ready{listener,POLLIN,0};
