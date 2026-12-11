@@ -10,6 +10,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Validate cluster backup script syntax
+        run: bash -n scripts/shardkv-cluster-backup.sh
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSHARDKV_BUILD_BENCHMARKS=ON
       - name: Build
