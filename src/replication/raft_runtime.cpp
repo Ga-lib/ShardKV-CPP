@@ -200,11 +200,22 @@ std::uint64_t RaftClusterRuntime::create_live_snapshot_bundle(
             <<"last_included_index="<<snapshot.last_included_index<<"\n"
             <<"last_included_term="<<snapshot.last_included_term<<"\n";
         if(configurations_) {
-            const auto members=configurations_->configuration().members();
-            meta<<"members=";
-            bool first=true;
-            for(const auto& member:members){if(!first)meta<<",";meta<<member;first=false;}
-            meta<<"\n";
+            const auto configuration=configurations_->configuration();
+            const auto members=configuration.members();
+            std::set<std::string> all_nodes=members;
+            for(const auto& [learner,endpoint]:configuration.learners()) {
+                (void)endpoint;
+                all_nodes.insert(learner);
+            }
+            auto write_ids=[&meta](const char* label,const auto& ids) {
+                meta<<label;
+                bool first=true;
+                for(const auto& id:ids){if(!first)meta<<",";meta<<id;first=false;}
+                meta<<"\n";
+            };
+            write_ids("members=",members);
+            write_ids("learners=",configuration.learners());
+            write_ids("nodes=",all_nodes);
         }
         meta.flush();
         if(!meta)throw std::runtime_error("cannot write live snapshot metadata");
