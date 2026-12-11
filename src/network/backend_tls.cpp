@@ -25,7 +25,7 @@ void readable_file(const std::filesystem::path& path,const char* label) {
     if(path.empty()||::stat(path.c_str(),&st)!=0||!S_ISREG(st.st_mode)||::access(path.c_str(),R_OK)!=0)
         throw std::invalid_argument(std::string("gateway backend TLS ")+label+" must be a readable regular file");
 }
-void private_key_file(const std::filesystem::path& path) {
+void check_private_key_file(const std::filesystem::path& path) {
     struct stat st{};
     if(::stat(path.c_str(),&st)!=0||!S_ISREG(st.st_mode)||st.st_uid!=::geteuid()||
        (st.st_mode&0077)!=0||st.st_nlink!=1||::access(path.c_str(),R_OK)!=0)
@@ -47,7 +47,7 @@ BackendTlsConfig BackendTlsConfig::from_environment() {
 void BackendTlsConfig::validate() const {
     readable_file(ca_file,"CA file");
     readable_file(certificate_file,"client certificate");
-    private_key_file(private_key_file);
+    check_private_key_file(this->private_key_file);
     std::unique_ptr<BIO,decltype(&BIO_free)> key_bio(BIO_new_file(private_key_file.c_str(),"r"),BIO_free);
     if(!key_bio) throw std::runtime_error(ssl_error("cannot open gateway backend TLS private key"));
     std::unique_ptr<EVP_PKEY,decltype(&EVP_PKEY_free)> key(PEM_read_bio_PrivateKey(key_bio.get(),nullptr,nullptr,nullptr),EVP_PKEY_free);
