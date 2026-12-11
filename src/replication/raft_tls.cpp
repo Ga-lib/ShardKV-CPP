@@ -44,8 +44,9 @@ void require_readable_regular_file(const std::filesystem::path& path, const char
 
 void require_private_key_permissions(const std::filesystem::path& path) {
     struct stat info{};
-    if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
-        info.st_uid != ::geteuid() || (info.st_mode & (S_IRWXG | S_IRWXO)) != 0 ||
+    if (::lstat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_uid != ::geteuid() || info.st_nlink != 1 ||
+        (info.st_mode & (S_IRWXG | S_IRWXO)) != 0 ||
         ::access(path.c_str(), R_OK) != 0) {
         throw std::invalid_argument(
             "Raft TLS private key must be owned by this user and inaccessible to group/others");
