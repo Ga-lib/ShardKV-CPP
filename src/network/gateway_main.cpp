@@ -90,14 +90,17 @@ std::string forward(const Node& node,const std::string& command,
     throw std::runtime_error("backend mTLS connection or identity validation failed");
 }
 
-void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_context, const shardkv::network::BackendTlsContext& backend_tls) {
+void serve(int client,const shardkv::routing::Partitioner& router,
+           const shardkv::network::ClientTlsContext* client_tls,
+           const shardkv::network::BackendTlsContext& backend_tls) {
+    auto tls_context=client_tls?client_tls->snapshot():std::shared_ptr<SSL_CTX>{};
     std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
     shardkv::network::ClientRole role = shardkv::network::ClientRole::Admin;
     if (tls_context) {
         timeval handshake_timeout{10,0};
         (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&handshake_timeout,sizeof(handshake_timeout));
         (void)::setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&handshake_timeout,sizeof(handshake_timeout));
-        tls.reset(SSL_new(tls_context));
+        tls.reset(SSL_new(tls_context.get()));
         if (!tls || SSL_set_fd(tls.get(), client) != 1 || SSL_accept(tls.get()) != 1) return;
         try { role = shardkv::network::verify_client_identity(tls.get()).role; }
         catch (...) { return; }
@@ -216,8 +219,7 @@ int main(int argc,char** argv) {
         if(::sigaction(SIGHUP,&reload_action,nullptr)<0)
             throw std::runtime_error("cannot install gateway SIGHUP reload handler");
         shardkv::network::TcpWorkerPool workers(16,240,[&router,&client_tls,&backend_tls](int client) {
-            serve(client,router,client_tls ? client_tls->native_handle() : nullptr,
-                  backend_tls);
+            serve(client,router,client_tls.get(),backend_tls);
         });
         while(!shardkv::network::shutdown_requested) {
             pollfd ready{listener,POLLIN,0};
@@ -231,9 +233,10 @@ int main(int argc,char** argv) {
                 reload_requested=0;
                 try {
                     backend_tls.reload();
-                    std::cout<<"gateway backend mTLS credentials, trust roots, and CRL reloaded"<<std::endl;
+                    if(client_tls) client_tls->reload();
+                    std::cout<<"gateway backend and inbound client TLS credentials, trust roots, and CRLs reloaded"<<std::endl;
                 } catch(const std::exception& error) {
-                    std::cerr<<"gateway TLS reload rejected; retaining previous context: "<<error.what()<<std::endl;
+                    std::cerr<<"gateway TLS reload rejected; successfully swapped contexts remain active: "<<error.what()<<std::endl;
                 }
             }
             if(result==0) continue;
