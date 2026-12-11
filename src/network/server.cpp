@@ -118,6 +118,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("production mode requires client mTLS and SHARDKV_CLIENT_REQUIRE_MTLS=1");
             if (!shardkv::network::storage_encryption_key_configured())
                 throw std::runtime_error("production mode requires SHARDKV_WAL_KEY_FILE for encrypted storage");
+            const char* crl=std::getenv("SHARDKV_CLIENT_TLS_CRL");
+            if(!crl||!*crl)
+                throw std::runtime_error("production mode requires SHARDKV_CLIENT_TLS_CRL for client certificate revocation");
             if (argc == 5)
                 throw std::runtime_error("production mode blocks legacy plaintext follower replication; use the Raft transport");
         }
