@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <unistd.h>
+#include <sys/stat.h>
 
 namespace shardkv::replication {
 namespace {
@@ -18,7 +19,7 @@ constexpr std::uint64_t kMaxSnapshot = 256ULL * 1024ULL * 1024ULL;
 constexpr std::array<std::uint8_t,4> kMetaMagic{'S','K','T','1'};
 constexpr std::array<std::uint8_t,8> kEncryptedMetaMagic{'S','K','V','T','R','N','1',0};
 constexpr std::string_view kTransferMetadataContext="ShardKV Raft snapshot transfer metadata v1";
-void cleanse_keyring(StorageKeyring& ring) {
+void cleanse_keyring(detail::StorageKeyring& ring) {
  for(auto& entry:ring.keys) OPENSSL_cleanse(entry.second.data(),entry.second.size());
 }
 void put32(std::vector<std::uint8_t>& b,std::uint32_t v){for(int s=24;s>=0;s-=8)b.push_back(static_cast<std::uint8_t>(v>>s));}
@@ -144,19 +145,21 @@ void RaftSnapshotTransferStore::recover(){
  std::vector<std::uint8_t>b(static_cast<std::size_t>(st.st_size));
  try{if(!b.empty())read_all_at(fd,b.data(),b.size(),0);::close(fd);}catch(...){::close(fd);throw;}
  auto keyring=detail::load_storage_keyring();
+ std::uint64_t encrypted_generation=std::numeric_limits<std::uint64_t>::max();
  const bool encrypted=b.size()>=kEncryptedMetaMagic.size()&&
      std::equal(kEncryptedMetaMagic.begin(),kEncryptedMetaMagic.end(),b.begin());
  if(keyring.enabled) {
   if(!encrypted){cleanse_keyring(keyring);throw std::runtime_error("plaintext snapshot transfer metadata refused while storage encryption is enabled");}
   auto opened=detail::decrypt_storage_file_keyring(keyring,kEncryptedMetaMagic,
        kTransferMetadataContext,b,512);
+  encrypted_generation=opened.generation;
   cleanse_keyring(keyring);
   b=std::move(opened.plaintext);
  } else {
   cleanse_keyring(keyring);
   if(encrypted)throw std::runtime_error("encrypted snapshot transfer metadata requires the storage keyring");
  }
- if(!std::equal(kMetaMagic.begin(),kMetaMagic.end(),b.begin()))throw std::runtime_error("invalid transfer metadata magic");
+ if(b.size()<4||!std::equal(kMetaMagic.begin(),kMetaMagic.end(),b.begin()))throw std::runtime_error("invalid transfer metadata magic");
  const auto n=get32(b.data()+4);if(n==0||n>128||size!=4+4+n+8*4+4+4)throw std::runtime_error("invalid transfer metadata fields");
  const auto stored=get32(b.data()+b.size()-4);if(crc(b.data(),b.size()-4)!=stored)throw std::runtime_error("transfer metadata checksum mismatch");
  SnapshotTransferStatus x; x.transfer_id.assign(reinterpret_cast<const char*>(b.data()+8),n);
@@ -164,6 +167,8 @@ void RaftSnapshotTransferStore::recover(){
  x.total_bytes=get64(b.data()+p);p+=8;x.durable_offset=get64(b.data()+p);p+=8;x.checksum=get32(b.data()+p);
  if(x.last_included_index==0||x.last_included_term==0||x.total_bytes>kMaxSnapshot||x.durable_offset>x.total_bytes)
   throw std::runtime_error("invalid recovered transfer bounds");
+ if(encrypted_generation!=std::numeric_limits<std::uint64_t>::max()&&encrypted_generation!=x.durable_offset)
+  throw std::runtime_error("snapshot transfer metadata generation does not match durable offset");
  const auto actual=std::filesystem::file_size(data_path_);if(actual<x.durable_offset)throw std::runtime_error("staged snapshot is shorter than durable offset");
  int data=::open(data_path_.c_str(),O_RDWR);if(data<0)throw std::system_error(errno,std::generic_category(),"open recovered staging data");
  if(::ftruncate(data,static_cast<off_t>(x.durable_offset))<0){int e=errno;::close(data);throw std::system_error(e,std::generic_category(),"truncate uncommitted staging tail");}
