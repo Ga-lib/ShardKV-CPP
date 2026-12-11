@@ -235,40 +235,6 @@ std::vector<std::uint8_t> decrypt_wal_record(
     return plain;
 }
 
-std::vector<std::uint8_t> encrypt_snapshot(
-    const std::array<unsigned char,32>& key,const std::vector<std::uint8_t>& plain) {
-    if(plain.size()<16||plain.size()>static_cast<std::size_t>(std::numeric_limits<int>::max()))
-        throw std::length_error("snapshot size is outside the AES-GCM envelope limits");
-    std::array<unsigned char,kSnapshotNonceSize> nonce{};
-    if(RAND_bytes(nonce.data(),static_cast<int>(nonce.size()))!=1)
-        throw std::runtime_error("secure snapshot nonce generation failed");
-    std::vector<std::uint8_t> envelope;
-    envelope.reserve(kEncryptedSnapshotMagicV2.size()+nonce.size()+plain.size()+kSnapshotTagSize);
-    envelope.insert(envelope.end(),kEncryptedSnapshotMagicV2.begin(),kEncryptedSnapshotMagicV2.end());
-    envelope.insert(envelope.end(),nonce.begin(),nonce.end());
-    const auto cipher_offset=envelope.size();
-    envelope.resize(cipher_offset+plain.size());
-    EVP_CIPHER_CTX* raw=EVP_CIPHER_CTX_new();
-    if(!raw) throw std::runtime_error("snapshot AES-GCM context allocation failed");
-    struct Guard { EVP_CIPHER_CTX* p; ~Guard(){EVP_CIPHER_CTX_free(p);} } guard{raw};
-    int produced=0,final_size=0;
-    if(EVP_EncryptInit_ex(raw,EVP_aes_256_gcm(),nullptr,nullptr,nullptr)!=1||
-       EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_SET_IVLEN,static_cast<int>(nonce.size()),nullptr)!=1||
-       EVP_EncryptInit_ex(raw,nullptr,nullptr,key.data(),nonce.data())!=1||
-       EVP_EncryptUpdate(raw,nullptr,&produced,kEncryptedSnapshotMagicV2.data(),
-                         static_cast<int>(kEncryptedSnapshotMagicV2.size()))!=1||
-       EVP_EncryptUpdate(raw,envelope.data()+cipher_offset,&produced,plain.data(),
-                         static_cast<int>(plain.size()))!=1||
-       EVP_EncryptFinal_ex(raw,envelope.data()+cipher_offset+produced,&final_size)!=1||
-       static_cast<std::size_t>(produced+final_size)!=plain.size())
-        throw std::runtime_error("snapshot AES-GCM encryption failed");
-    const auto tag_offset=envelope.size();
-    envelope.resize(tag_offset+kSnapshotTagSize);
-    if(EVP_CIPHER_CTX_ctrl(raw,EVP_CTRL_GCM_GET_TAG,static_cast<int>(kSnapshotTagSize),
-                           envelope.data()+tag_offset)!=1)
-        throw std::runtime_error("snapshot AES-GCM tag extraction failed");
-    return envelope;
-}
 std::vector<std::uint8_t> decrypt_snapshot(
     const std::array<unsigned char,32>& key,const std::vector<std::uint8_t>& envelope) {
     constexpr std::size_t overhead=kEncryptedSnapshotMagicV2.size()+kSnapshotNonceSize+kSnapshotTagSize;
