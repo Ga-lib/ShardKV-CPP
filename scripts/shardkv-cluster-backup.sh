@@ -109,8 +109,8 @@ case "$mode" in
     echo "offline cluster backup created and signed: $destination"
     ;;
   verify)
-    [[ $# -eq 4 && "$2" == "--trusted-key" && "$3" == "--encryption-key" ]] || usage
-    backup="$1"; trusted="$3"; encryption="$4"
+    [[ $# -eq 5 && "$2" == "--trusted-key" && "$4" == "--encryption-key" ]] || usage
+    backup="$1"; trusted="$3"; encryption="$5"
     verify_cluster "$backup" "$trusted" "$encryption"
     echo "cluster manifest, node signatures, and encrypted payloads verified"
     ;;
