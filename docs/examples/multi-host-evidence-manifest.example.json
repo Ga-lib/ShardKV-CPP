@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "run_id": "REPLACE-WITH-UNIQUE-RUN-ID",
+  "commit": "REPLACE-WITH-FULL-GIT-COMMIT-SHA",
+  "started_at_utc": "YYYY-MM-DDTHH:MM:SSZ",
+  "hosts": [
+    {"hostname": "raft-node-1", "machine_id": "FROM-/etc/machine-id", "kernel": "uname -r", "raft_interface": "REPLACE"},
+    {"hostname": "raft-node-2", "machine_id": "FROM-/etc/machine-id", "kernel": "uname -r", "raft_interface": "REPLACE"},
+    {"hostname": "raft-node-3", "machine_id": "FROM-/etc/machine-id", "kernel": "uname -r", "raft_interface": "REPLACE"}
+  ],
+  "workload": {"duration_seconds": 1800},
+  "impairments": ["delay", "packet_loss", "reordering"],
+  "partition_and_heal": true,
+  "leader_crash_and_recovery": true,
+  "witness": {
+    "independent_host": "REPLACE-WITH-WITNESS-HOST",
+    "acknowledged_writes_reconciled": true
+  },
+  "artifacts": [
+    {"path": "hosts/inventory.txt", "sha256": "REPLACE-WITH-64-CHAR-SHA256"},
+    {"path": "witness/acknowledged-writes.jsonl", "sha256": "REPLACE-WITH-64-CHAR-SHA256"},
+    {"path": "metrics/cluster-metrics.tar.gz", "sha256": "REPLACE-WITH-64-CHAR-SHA256"},
+    {"path": "commands/network-chaos.log", "sha256": "REPLACE-WITH-64-CHAR-SHA256"},
+    {"path": "logs/node-logs.tar.gz", "sha256": "REPLACE-WITH-64-CHAR-SHA256"}
+  ]
+}
