@@ -3664,7 +3664,7 @@ int main() {
                     std::ifstream snapshot(snapshot_path,std::ios::binary);
                     snapshot_bytes.assign(std::istreambuf_iterator<char>(snapshot),{});
                 }
-                const std::array<unsigned char,8> snapshot_magic{'S','K','V','S','N','P','2',0};
+                const std::array<unsigned char,8> snapshot_magic{'S','K','V','S','N','P','3',0};
                 require(snapshot_bytes.size()>36&&
                         std::equal(snapshot_magic.begin(),snapshot_magic.end(),snapshot_bytes.begin()),
                         "encrypted Engine snapshot must use the authenticated envelope");
