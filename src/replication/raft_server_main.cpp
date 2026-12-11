@@ -341,10 +341,10 @@ void serve_metrics(int fd,const shardkv::replication::RaftClusterRuntime& runtim
              "# HELP shardkv_raft_peer_count Configured remote voter peers.\n"
              "# TYPE shardkv_raft_peer_count gauge\nshardkv_raft_peer_count "+std::to_string(runtime.peer_count())+"\n";
         for(std::size_t i=0;i<client_latency_bounds.size();++i)
-            body+="shardkv_client_request_duration_seconds_bucket{le=\\\""+std::to_string(client_latency_bounds[i])+"\\\"} "+std::to_string(client_latency_buckets[i].load(std::memory_order_relaxed))+"\\n";
-        body+="shardkv_client_request_duration_seconds_bucket{le=\\\"+Inf\\\"} "+std::to_string(client_requests_total.load(std::memory_order_relaxed))+"\\n"+
-              "shardkv_client_request_duration_seconds_sum "+std::to_string(client_request_duration_seconds_sum.load(std::memory_order_relaxed))+"\\n"+
-              "shardkv_client_request_duration_seconds_count "+std::to_string(client_requests_total.load(std::memory_order_relaxed))+"\\n";
+            body+="shardkv_client_request_duration_seconds_bucket{le=\""+std::to_string(client_latency_bounds[i])+"\"} "+std::to_string(client_latency_buckets[i].load(std::memory_order_relaxed))+"\n";
+        body+="shardkv_client_request_duration_seconds_bucket{le=\"+Inf\"} "+std::to_string(client_requests_total.load(std::memory_order_relaxed))+"\n"+
+              "shardkv_client_request_duration_seconds_sum "+std::to_string(client_request_duration_seconds_sum.load(std::memory_order_relaxed))+"\n"+
+              "shardkv_client_request_duration_seconds_count "+std::to_string(client_requests_total.load(std::memory_order_relaxed))+"\n";
     } else {
         status="404 Not Found";body="not found\n";
     }
