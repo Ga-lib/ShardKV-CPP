@@ -4521,6 +4521,38 @@ int main() {
         }
 
         {
+            const auto close_failure_dir=root/"wal-close-failure";
+            {
+                shardkv::Engine engine(close_failure_dir);
+                if(::setenv("SHARDKV_TEST_ENGINE_WAL_CLOSE","1",1)<0)
+                    throw std::runtime_error("cannot enable WAL close failure injection");
+                bool close_failure_reported=false;
+                try { engine.put("durable-before-reported-close-failure","value"); }
+                catch(const std::system_error&) { close_failure_reported=true; }
+                if(::unsetenv("SHARDKV_TEST_ENGINE_WAL_CLOSE")<0)
+                    throw std::runtime_error("cannot disable WAL close failure injection");
+                require(close_failure_reported,
+                        "WAL close failure must be reported to the caller");
+                bool restart_required=false;
+                try { engine.put("must-not-append","value"); }
+                catch(const std::runtime_error&) { restart_required=true; }
+                require(restart_required,
+                        "WAL close failure must force restart before subsequent writes");
+                struct stat wal_stat{};
+                require(::stat((close_failure_dir/"wal.log").c_str(),&wal_stat)==0&&
+                        S_ISREG(wal_stat.st_mode)&&(wal_stat.st_mode&0077)==0,
+                        "plaintext WAL must be a private regular file");
+            }
+            {
+                shardkv::Engine recovered(close_failure_dir);
+                require(recovered.get("durable-before-reported-close-failure")=="value",
+                        "restart must recover the fsynced WAL record after an ambiguous close failure");
+                require(!recovered.get("must-not-append").has_value(),
+                        "writes after an ambiguous WAL close failure must not be appended");
+            }
+        }
+
+        {
             shardkv::Engine engine(dir);
             engine.put("alpha", "one");
             engine.put("space", "two words");
