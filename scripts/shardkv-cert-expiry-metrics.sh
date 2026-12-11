@@ -78,7 +78,6 @@ done
 exec 1>&3
 if [[ -n "$metrics_file" ]]; then
   mkdir -p "$(dirname "$metrics_file")"
-  chmod 700 "$(dirname "$metrics_file")"
   install -m 600 "$tmp" "$metrics_file.tmp"
   mv -f "$metrics_file.tmp" "$metrics_file"
 else
