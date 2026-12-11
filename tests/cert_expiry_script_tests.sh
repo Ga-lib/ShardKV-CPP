@@ -4,7 +4,9 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/newcerts"
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$root/ca.key" \
-  -out "$root/ca.crt" -days 90 -subj /CN=ShardKV-Test-CA >/dev/null 2>&1
+  -out "$root/ca.crt" -days 90 -subj /CN=ShardKV-Test-CA \\
+  -addext 'basicConstraints=critical,CA:TRUE' \\
+  -addext 'keyUsage=critical,keyCertSign,cRLSign' >/dev/null 2>&1
 openssl req -newkey rsa:2048 -nodes -keyout "$root/node.key" \
   -out "$root/node.csr" -subj /CN=raft-test >/dev/null 2>&1
 cat >"$root/node.ext" <<'EXT'
