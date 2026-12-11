@@ -23,6 +23,9 @@ cat >"$root/bin/ssh" <<'SSH'
 set -euo pipefail
 target=$1
 shift
+if [[ -e "$REMOTE_ACTIVE_ROOT/$target.fail-publish" && "$*" == *"mv -f"* ]]; then
+  exit 1
+fi
 REMOTE_TARGET=$target bash -c "$*"
 SSH
 cat >"$root/bin/scp" <<'SCP'
@@ -33,6 +36,7 @@ destination=$2
 if [[ "$destination" == *:* ]]; then
   target=${destination%%:*}
   path=${destination#*:}
+  [[ -z "${FAIL_SCP_TARGET:-}" || "$FAIL_SCP_TARGET" != "$target" ]] || exit 1
   cp "$source" "$path"
 elif [[ "$source" == *:* ]]; then
   path=${source#*:}
@@ -57,6 +61,30 @@ for node in a b c; do
   cmp "$root/bundle/raft-snapshot.bin" "$root/node-$node/raft-snapshot.bin"
   cmp "$root/bundle/snapshot.meta" "$root/node-$node/snapshot.meta"
   [[ "$(stat -c '%a' "$root/node-$node/raft-snapshot.bin")" == 600 ]]
+done
+
+# A staging transfer failure must clean every staged partial file.
+rm -f "$root/node-"*/raft-snapshot.bin "$root/node-"*/snapshot.meta
+if FAIL_SCP_TARGET=testnode-b bash "$repo_root/scripts/shardkv-install-live-snapshot.sh" \
+  "$root/bundle" "$root/nodes.csv" shardkv-raft-node.service; then
+  echo "restore must fail when one node cannot stage its snapshot" >&2
+  exit 1
+fi
+for node in a b c; do
+  [[ -z "$(find "$root/node-$node" -mindepth 1 -maxdepth 1 -print -quit)" ]]
+done
+
+# A publish failure after an earlier node was published must roll back the
+# already-published node so the cluster is not left in a mixed generation.
+touch "$root/testnode-b.fail-publish"
+if bash "$repo_root/scripts/shardkv-install-live-snapshot.sh" \
+  "$root/bundle" "$root/nodes.csv" shardkv-raft-node.service; then
+  echo "restore must fail when one node cannot publish its snapshot" >&2
+  exit 1
+fi
+rm -f "$root/testnode-b.fail-publish"
+for node in a b c; do
+  [[ -z "$(find "$root/node-$node" -mindepth 1 -maxdepth 1 -print -quit)" ]]
 done
 
 # A running service on any target must abort the all-node preflight before
