@@ -102,7 +102,7 @@ separately and provision the matching key on every restore node.
 
 To restore, first verify and decrypt the signed bundle into a private staging
 directory with `shardkv-backup restore`. Prepare a CSV with exactly one row
-per voter:
+per configured voter and learner:
 
 ```text
 node-a,ops@raft-a,/srv/shardkv/node-a
@@ -118,7 +118,7 @@ bash scripts/shardkv-install-live-snapshot.sh \
   /secure/staging/restored-bundle nodes.csv shardkv-raft-node.service
 ```
 
-The helper checks that the CSV membership exactly matches the snapshot,
+The helper checks that the CSV membership exactly matches the snapshot's voter and learner set,
 preflights that all services are stopped and directories empty, and installs
 the snapshot file with restrictive permissions. Provision the matching storage
 keyring, each node's TLS identity, and the correct peer endpoint arguments
