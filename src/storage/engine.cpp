@@ -685,7 +685,9 @@ void Engine::recover() {
         bool header_authenticated=false;
         std::string matched_key_id;
         std::string last_key_error="no configured storage keys";
-        const auto preferred_key_id=read_wal_key_id(wal_key_id_path_);
+        std::string preferred_key_id;
+        try { preferred_key_id=read_wal_key_id(wal_key_id_path_); }
+        catch(const std::exception&) { preferred_key_id.clear(); }
         const auto try_key=[&](const std::string& id,const std::array<unsigned char,32>& key) {
             try {
                 wal_generation_=verify_encrypted_wal_header(key,header.data());
@@ -867,6 +869,7 @@ void Engine::rotate_encryption_key() {
         if(!replacement.keys.contains(id))
             throw std::runtime_error("retain historical Engine key ID "+id+" until rotation and restart verification complete");
     }
+    for(auto& entry:wal_keys_) OPENSSL_cleanse(entry.second.data(),entry.second.size());
     wal_keys_=replacement.keys;
     active_wal_key_id_=replacement.active_id;
     wal_key_=wal_keys_.at(active_wal_key_id_);
