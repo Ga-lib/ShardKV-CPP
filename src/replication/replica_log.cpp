@@ -66,7 +66,8 @@ bool load_replica_keyring(std::map<std::string,std::array<unsigned char,32>>& ke
  if(ring_path&&*ring_path){
   std::istringstream input(read_private_keyring(ring_path));std::string line,declared_active;
   while(std::getline(input,line)){
-   if(!line.empty()&&line.back()=='\r')line.pop_back();if(line.empty())continue;
+   if(!line.empty()&&line.back()=='\r') line.pop_back();
+   if(line.empty()) continue;
    const auto eq=line.find('=');if(eq==std::string::npos)throw std::runtime_error("invalid ReplicaLog keyring line");
    const auto name=line.substr(0,eq),value=line.substr(eq+1);
    if(name=="active"){if(!declared_active.empty()||!valid_key_id(value))throw std::runtime_error("invalid or duplicate active key ID in ReplicaLog keyring");declared_active=value;continue;}
@@ -245,7 +246,8 @@ void ReplicaLog::recover(){
   if(encrypted_v3){
    const auto it=storage_keys_.find(key_id);if(it==storage_keys_.end())throw std::runtime_error("ReplicaLog references unavailable key ID: "+key_id);
    body=detail::decrypt_storage_file(it->second,kEncryptedRecordMagicV3,record_context(key_id),payload,kMaxRecord);
-   if(body.size()<17)throw std::runtime_error("invalid decrypted ReplicaLog record");checksum=crc32(body.data(),body.size());
+   if(body.size()<17) throw std::runtime_error("invalid decrypted ReplicaLog record");
+   checksum=crc32(body.data(),body.size());
   }else if(encrypted_v2){
    bool decrypted=false;
    for(const auto& entry:storage_keys_){
@@ -253,7 +255,8 @@ void ReplicaLog::recover(){
     catch(const std::runtime_error&){ }
    }
    if(!decrypted)throw std::runtime_error("legacy SKR2 ReplicaLog authentication failed with every configured key");
-   if(body.size()<17)throw std::runtime_error("invalid decrypted legacy ReplicaLog record");checksum=crc32(body.data(),body.size());
+   if(body.size()<17) throw std::runtime_error("invalid decrypted legacy ReplicaLog record");
+   checksum=crc32(body.data(),body.size());
   }else{
    std::array<std::uint8_t,4> crc{};if(!read_exact(log_fd_,crc.data(),4,got)){truncate_tail(log_fd_,start);break;}offset+=4;
    body=std::move(payload);checksum=crc32(body.data(),body.size());if(checksum!=read_u32(crc.data()))throw std::runtime_error("replica record checksum mismatch");
