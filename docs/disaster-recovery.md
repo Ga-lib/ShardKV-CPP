@@ -71,7 +71,7 @@ isolated hosts first; do not start two copies of the same node identity at once.
 
 ## Limitations
 
-- All cluster processes must remain stopped; this is not online backup.
+- All cluster processes must remain stopped for the complete capture. This is a coordinated offline consistency barrier, not a live Raft snapshot protocol. It is cluster-wide only if the operator verifies that every process using every listed data directory is stopped and remains stopped until publication completes.
 - It preserves each node's own durable files. It does not synthesize a new
   consensus snapshot or repair a cluster whose source files were already
   inconsistent before shutdown.
