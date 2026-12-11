@@ -77,30 +77,52 @@ void ClientTlsConfig::validate() const {
         throw std::runtime_error("client TLS server certificate is not currently valid");
 }
 
-ClientTlsContext::ClientTlsContext(const ClientTlsConfig& config) {
-    config.validate();
-    context_.reset(SSL_CTX_new(TLS_server_method()));
-    if(!context_) throw std::runtime_error(ssl_error("cannot allocate client TLS context"));
-    if(SSL_CTX_set_min_proto_version(context_.get(),TLS1_2_VERSION)!=1)
+ClientTlsContext::ClientTlsContext(const ClientTlsConfig& config):config_(config) {
+    context_=build_context();
+}
+
+std::shared_ptr<SSL_CTX> ClientTlsContext::build_context() const {
+    config_.validate();
+    SSL_CTX* raw=SSL_CTX_new(TLS_server_method());
+    if(!raw) throw std::runtime_error(ssl_error("cannot allocate client TLS context"));
+    std::shared_ptr<SSL_CTX> context(raw,[](SSL_CTX* p){if(p)SSL_CTX_free(p);});
+    if(SSL_CTX_set_min_proto_version(context.get(),TLS1_2_VERSION)!=1)
         throw std::runtime_error(ssl_error("cannot set client TLS minimum version"));
-    SSL_CTX_set_options(context_.get(),SSL_OP_NO_COMPRESSION|SSL_OP_NO_RENEGOTIATION);
-    SSL_CTX_set_verify_depth(context_.get(),4);
-    SSL_CTX_set_verify(context_.get(),SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT,nullptr);
-    X509_VERIFY_PARAM_set_purpose(SSL_CTX_get0_param(context_.get()),X509_PURPOSE_SSL_CLIENT);
-    if(SSL_CTX_load_verify_locations(context_.get(),config.ca_file.c_str(),nullptr)!=1)
+    SSL_CTX_set_options(context.get(),SSL_OP_NO_COMPRESSION|SSL_OP_NO_RENEGOTIATION);
+    SSL_CTX_set_verify_depth(context.get(),4);
+    SSL_CTX_set_verify(context.get(),SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT,nullptr);
+    X509_VERIFY_PARAM_set_purpose(SSL_CTX_get0_param(context.get()),X509_PURPOSE_SSL_CLIENT);
+    if(SSL_CTX_load_verify_locations(context.get(),config_.ca_file.c_str(),nullptr)!=1)
         throw std::runtime_error(ssl_error("cannot load client trust CA"));
-    if(!config.crl_file.empty()) {
-        if(SSL_CTX_load_verify_locations(context_.get(),config.crl_file.c_str(),nullptr)!=1)
+    if(!config_.crl_file.empty()) {
+        if(SSL_CTX_load_verify_locations(context.get(),config_.crl_file.c_str(),nullptr)!=1)
             throw std::runtime_error(ssl_error("cannot load client certificate revocation list"));
-        if(X509_STORE_set_flags(SSL_CTX_get_cert_store(context_.get()),
+        if(X509_STORE_set_flags(SSL_CTX_get_cert_store(context.get()),
                 X509_V_FLAG_CRL_CHECK|X509_V_FLAG_CRL_CHECK_ALL)!=1)
             throw std::runtime_error(ssl_error("cannot enable client certificate revocation checks"));
     }
-    if(SSL_CTX_use_certificate_chain_file(context_.get(),config.certificate_file.c_str())!=1)
+    if(SSL_CTX_use_certificate_chain_file(context.get(),config_.certificate_file.c_str())!=1)
         throw std::runtime_error(ssl_error("cannot load client TLS server certificate chain"));
-    if(SSL_CTX_use_PrivateKey_file(context_.get(),config.private_key_file.c_str(),SSL_FILETYPE_PEM)!=1||
-       SSL_CTX_check_private_key(context_.get())!=1)
+    if(SSL_CTX_use_PrivateKey_file(context.get(),config_.private_key_file.c_str(),SSL_FILETYPE_PEM)!=1||
+       SSL_CTX_check_private_key(context.get())!=1)
         throw std::runtime_error(ssl_error("cannot load or validate client TLS server private key"));
+    return context;
+}
+
+std::shared_ptr<SSL_CTX> ClientTlsContext::snapshot() const {
+    std::lock_guard lock(mutex_);
+    return context_;
+}
+
+SSL_CTX* ClientTlsContext::native_handle() const noexcept {
+    std::lock_guard lock(mutex_);
+    return context_.get();
+}
+
+void ClientTlsContext::reload() {
+    auto replacement=build_context();
+    std::lock_guard lock(mutex_);
+    context_.swap(replacement);
 }
 
 ClientIdentity verify_client_identity(SSL* session) {
