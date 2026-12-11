@@ -280,13 +280,40 @@ The CA private key stays on the issuer host. Supply a CSV with
 
 ```bash
 bash scripts/shardkv-rotate-certificates.sh nodes.csv /secure/ca.crt \
-  /secure/ca.key /secure/current-crl.pem shardkv-raft-node.service 30
+  /secure/ca.key /secure/current-crl.pem shardkv-raft-node.service 90 30
 ```
 
 The service environment must point to `node.crt`, `node.key`, `ca.crt`,
 and `crl.pem` in each certificate directory. CRL issuance and revocation
 remain controlled by the CA operator; distribute a newly issued CRL before
 revoking certificates needed by still-running nodes.
+
+For unattended renewal, install the scripts under `/usr/local/libexec` and
+the supplied units under `/etc/systemd/system`. Create
+`/etc/shardkv/cert-rotation.env` with `NODES_CSV`, `CA_CERT`, `CA_KEY`,
+`CRL_FILE`, `SERVICE_UNIT`, `VALIDITY_DAYS=90`, and
+`RENEW_BEFORE_DAYS=30`. The daily timer renews only certificates that are
+missing, untrusted, revoked, or inside the renewal window. It also distributes
+changed CA/CRL files and signals SIGHUP when trust material changes. The issuer
+host needs pinned SSH host keys and a restricted SSH identity for each node.
+
+Create `/etc/shardkv/cert-monitor.env` with the CA, certificate, CRL, warning
+window, and `SHARDKV_TLS_METRICS_FILE` variables shown below. The five-minute
+timer refreshes a Prometheus textfile collector metric. Protect both
+EnvironmentFiles and the CA private key as root-only files.
+
+```bash
+install -m 755 scripts/shardkv-rotate-certificates.sh /usr/local/libexec/
+install -m 755 scripts/shardkv-cert-expiry-metrics.sh /usr/local/libexec/
+install -m 644 systemd/shardkv-cert-rotation.{service,timer} /etc/systemd/system/
+install -m 644 systemd/shardkv-cert-expiry-metrics.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now shardkv-cert-rotation.timer shardkv-cert-expiry-metrics.timer
+```
+
+The CA operator still controls when a CRL is issued and when a certificate is
+revoked. Keep the CA signing key off the ShardKV nodes and restrict the issuer
+host's access to it.
 
 For expiry monitoring, set the relevant certificate and CRL environment
 variables and run:
