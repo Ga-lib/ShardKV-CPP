@@ -3,6 +3,7 @@
 #include <climits>
 #include <optional>
 #include <filesystem>
+#include <mutex>
 #include "shardkv/network/server_runtime.hpp"
 #include <arpa/inet.h>
 #include <array>
