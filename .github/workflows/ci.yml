@@ -24,7 +24,7 @@ jobs:
           bash -n tests/cert_rotation_script_tests.sh
           bash -n tests/live_snapshot_install_tests.sh
       - name: Validate infrastructure evidence bundle validator
-        run: python3 -m unittest tests/infrastructure_evidence_validator_tests.py
+        run: python3 tests/infrastructure_evidence_validator_tests.py
       - name: Test offline cluster backup orchestration
         run: bash tests/cluster_backup_script_tests.sh
       - name: Test certificate expiry and CRL monitoring
