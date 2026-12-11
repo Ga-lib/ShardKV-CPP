@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh ShardKV certificate expiry metrics
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+Unit=shardkv-cert-expiry-metrics.service
+
+[Install]
+WantedBy=timers.target
