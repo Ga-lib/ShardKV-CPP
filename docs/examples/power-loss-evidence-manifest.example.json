@@ -10,7 +10,7 @@
     "filesystem": "REPLACE",
     "mount_options": "REPLACE"
   },
-  "witness": {"independent_host": "REPLACE-WITH-WITNESS-HOST"},
+  "witness": {"independent_host": "REPLACE-WITH-WITNESS-HOST", "signature_algorithm": "Ed25519"},
   "abrupt_power_events": [
     {"method": "REPLACE-WITH-PHYSICAL-CONTROLLER-ACTION", "controller_evidence": "controller/events.json", "recovery_verified": true},
     {"method": "REPLACE-WITH-PHYSICAL-CONTROLLER-ACTION", "controller_evidence": "controller/events.json", "recovery_verified": true},
