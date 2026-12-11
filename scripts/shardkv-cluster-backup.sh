@@ -32,19 +32,24 @@ verify_cluster() {
   local header
   IFS= read -r header < "$backup/CLUSTER-MANIFEST"
   [[ "$header" == "SHARDKV-CLUSTER-BACKUP-1" ]] || fail "unsupported cluster manifest version"
-  local id manifest_hash signature_hash extra
+  local id manifest_hash signature_hash extra count=0
+  declare -A verified_nodes=()
   while read -r id manifest_hash signature_hash extra; do
     [[ -n "$id" ]] || continue
-    [[ "$id" =~ ^[A-Za-z0-9._-]{1,64}$ && -z "${extra:-}" ]] || fail "invalid cluster manifest entry"
+    [[ "$id" =~ ^[A-Za-z0-9._-]{1,64}$ && "$manifest_hash" =~ ^[a-f0-9]{64}$ && "$signature_hash" =~ ^[a-f0-9]{64}$ && -z "${extra:-}" ]] || fail "invalid cluster manifest entry"
+    [[ -z "${verified_nodes[$id]+x}" ]] || fail "duplicate node ID in cluster manifest: $id"
+    verified_nodes[$id]=1
+    count=$((count+1))
     local node_dir="$backup/$id"
     [[ -d "$node_dir" && ! -L "$node_dir" ]] || fail "missing node backup: $id"
     [[ "$(sha256sum "$node_dir/MANIFEST.sha256" | awk '{print $1}')" == "$manifest_hash" ]] ||
       fail "node manifest digest mismatch: $id"
     [[ "$(sha256sum "$node_dir/MANIFEST.sig" | awk '{print $1}')" == "$signature_hash" ]] ||
       fail "node signature digest mismatch: $id"
-    ./shardkv-backup verify "$node_dir" --trusted-key "$trusted" --encryption-key "$encryption" >/dev/null ||
+    "$backup_bin" verify "$node_dir" --trusted-key "$trusted" --encryption-key "$encryption" >/dev/null ||
       fail "node backup verification failed: $id"
   done < <(tail -n +2 "$backup/CLUSTER-MANIFEST")
+  (( count >= 1 )) || fail "cluster manifest contains no node backups"
 }
 
 [[ $# -ge 1 ]] || usage
@@ -52,6 +57,8 @@ mode="$1"; shift
 require_tool openssl
 require_tool sha256sum
 require_tool flock
+backup_bin="${SHARDKV_BACKUP_BIN:-./build/shardkv-backup}"
+[[ -x "$backup_bin" ]] || fail "backup executable not found: $backup_bin (set SHARDKV_BACKUP_BIN if needed)"
 
 case "$mode" in
   create)
@@ -89,7 +96,7 @@ case "$mode" in
         flock -n "$data_dir/engine/.shardkv.lock" -c true ||
           fail "node $id started during backup; aborting incomplete cluster backup"
       fi
-      ./shardkv-backup create "$data_dir" "$stage/$id" --signing-key "$signing_key" --encryption-key "$encryption_key"
+      "$backup_bin" create "$data_dir" "$stage/$id" --signing-key "$signing_key" --encryption-key "$encryption_key"
     done
     {
       echo "SHARDKV-CLUSTER-BACKUP-1"
@@ -125,7 +132,7 @@ case "$mode" in
     trap cleanup EXIT
     while read -r id manifest_hash signature_hash extra; do
       [[ -n "${id:-}" ]] || continue
-      ./shardkv-backup restore "$backup/$id" "$stage/$id" --trusted-key "$trusted" --encryption-key "$encryption"
+      "$backup_bin" restore "$backup/$id" "$stage/$id" --trusted-key "$trusted" --encryption-key "$encryption"
     done < <(tail -n +2 "$backup/CLUSTER-MANIFEST")
     mv -- "$stage" "$destination"
     stage=""
