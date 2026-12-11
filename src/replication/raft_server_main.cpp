@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -36,6 +37,8 @@
 #include <vector>
 
 namespace {
+volatile std::sig_atomic_t reload_requested=0;
+void handle_reload(int) { reload_requested=1; }
 std::uint16_t parse_port(const char* text) {
     char* end=nullptr;const auto value=std::strtol(text,&end,10);
     if(!end||*end!='\0'||value<1||value>65535)throw std::invalid_argument("port must be between 1 and 65535");
@@ -186,14 +189,16 @@ private:
 };
 
 void serve_client(int fd,shardkv::Engine& engine,
-                  shardkv::replication::RaftClusterRuntime& runtime, SSL_CTX* tls_context) {
+                  shardkv::replication::RaftClusterRuntime& runtime,
+                  const shardkv::network::ClientTlsContext* client_tls) {
+    auto tls_context=client_tls?client_tls->snapshot():std::shared_ptr<SSL_CTX>{};
     std::unique_ptr<SSL,decltype(&SSL_free)> tls(nullptr,SSL_free);
     shardkv::network::ClientRole role=shardkv::network::ClientRole::Admin;
     if(tls_context) {
         timeval handshake_timeout{10,0};
         (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&handshake_timeout,sizeof(handshake_timeout));
         (void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&handshake_timeout,sizeof(handshake_timeout));
-        tls.reset(SSL_new(tls_context));
+        tls.reset(SSL_new(tls_context.get()));
         if(!tls||SSL_set_fd(tls.get(),fd)!=1||SSL_accept(tls.get())!=1) return;
         try { role=shardkv::network::verify_client_identity(tls.get()).role; }
         catch(...) { return; }
@@ -311,7 +316,13 @@ int main(int argc,char**argv){
         }
         shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots,
             std::chrono::milliseconds(1000),std::chrono::milliseconds(2000),std::chrono::milliseconds(100),4096,&transfers,&configurations,std::move(raft_tls));
-        shardkv::network::install_shutdown_handlers();runtime.start();
+        shardkv::network::install_shutdown_handlers();
+        struct sigaction reload_action{};
+        reload_action.sa_handler=handle_reload;
+        sigemptyset(&reload_action.sa_mask);
+        if(::sigaction(SIGHUP,&reload_action,nullptr)<0)
+            throw std::runtime_error("cannot install Raft client TLS reload handler");
+        runtime.start();
         LocalAdminSocket admin_socket(directory/"raft-admin.sock");
         const int listener=::socket(AF_INET,SOCK_STREAM,0);if(listener<0)throw std::runtime_error("client socket creation failed");
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
@@ -320,12 +331,23 @@ int main(int argc,char**argv){
         if(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0||::listen(listener,128)<0){auto error=errno;::close(listener);throw std::runtime_error(std::string("client bind/listen failed: ")+std::strerror(error));}
         std::cout<<"ShardKV Raft node "<<node_id<<" client="<<client_port<<" raft="<<runtime.listen_port()<<" admin="<<(directory/"raft-admin.sock")<<std::endl;
         shardkv::network::TcpWorkerPool workers(16,256,[&](int fd){
-            serve_client(fd,engine,runtime,client_tls?client_tls->native_handle():nullptr);
+            serve_client(fd,engine,runtime,client_tls.get());
         });
         while(!shardkv::network::shutdown_requested){
             pollfd ready[2]{{listener,POLLIN,0},{admin_socket.fd(),POLLIN,0}};
             const int rc=::poll(ready,2,200);
             if(rc<0){if(errno==EINTR)continue;auto error=errno;::close(listener);throw std::runtime_error(std::string("client poll failed: ")+std::strerror(error));}
+            if(reload_requested) {
+                reload_requested=0;
+                if(client_tls) {
+                    try {
+                        client_tls->reload();
+                        std::cout<<"Raft client TLS credentials, trust roots, and CRL reloaded"<<std::endl;
+                    } catch(const std::exception& error) {
+                        std::cerr<<"Raft client TLS reload rejected; retaining previous context: "<<error.what()<<std::endl;
+                    }
+                }
+            }
             if(rc==0)continue;
             if(ready[1].revents&POLLIN)
                 admin_socket.serve_one(node_id,runtime,configurations,peers);
