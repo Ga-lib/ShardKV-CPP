@@ -51,7 +51,8 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
         if(tls_config_->node_id!=node_id_) throw std::invalid_argument("Raft TLS certificate node ID must match runtime node ID");
         tls_client_context_=std::make_unique<RaftTlsContext>(*tls_config_,RaftTlsRole::Client);
         tls_server_context_=std::make_unique<RaftTlsContext>(*tls_config_,RaftTlsRole::Server);
-        rpc_tls_server_={tls_server_context_->native_handle(),tls_config_->ca_file};
+        auto server_context=tls_server_context_->snapshot();
+        rpc_tls_server_={server_context.get(),tls_config_->ca_file,server_context};
         rpc_server_=std::make_unique<RaftRpcServer>(port,node_,snapshots_,transfers_,8,128,&rpc_tls_server_);
     } else {
         rpc_server_=std::make_unique<RaftRpcServer>(port,node_,snapshots_,transfers_);
@@ -61,7 +62,27 @@ RaftClusterRuntime::RaftClusterRuntime(std::string id,std::vector<RaftPeerConfig
 RaftClusterRuntime::~RaftClusterRuntime(){stop();}
 std::optional<RaftRpcTlsClientConfig> RaftClusterRuntime::client_tls_for(const std::string& peer_id) const {
     if(!tls_config_) return std::nullopt;
-    return RaftRpcTlsClientConfig{tls_client_context_->native_handle(),tls_config_->ca_file,peer_id};
+    std::lock_guard lock(tls_mutex_);
+    auto context=tls_client_context_->snapshot();
+    return RaftRpcTlsClientConfig{context.get(),tls_config_->ca_file,peer_id,std::move(context)};
+}
+
+void RaftClusterRuntime::reload_peer_tls() {
+    if(!tls_config_)
+        throw std::logic_error("Raft peer TLS is not configured; there are no peer credentials to reload");
+
+    // Validate and construct both replacements before publishing either one.
+    // A bad certificate, key, trust bundle, or CRL leaves the active contexts intact.
+    auto replacement_client=std::make_unique<RaftTlsContext>(*tls_config_,RaftTlsRole::Client);
+    auto replacement_server=std::make_unique<RaftTlsContext>(*tls_config_,RaftTlsRole::Server);
+    auto replacement_server_context=replacement_server->snapshot();
+
+    std::lock_guard lock(tls_mutex_);
+    tls_client_context_.swap(replacement_client);
+    tls_server_context_.swap(replacement_server);
+    rpc_tls_server_.context_owner=replacement_server_context;
+    rpc_tls_server_.context=replacement_server_context.get();
+    rpc_server_->reload_tls_context(std::move(replacement_server_context));
 }
 void RaftClusterRuntime::start(){
     std::lock_guard lock(mutex_);
