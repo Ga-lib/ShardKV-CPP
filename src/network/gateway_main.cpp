@@ -29,6 +29,8 @@
 
 namespace {
 using shardkv::routing::Node;
+volatile std::sig_atomic_t reload_requested=0;
+void handle_reload(int) { reload_requested=1; }
 
 bool send_all(int fd,const std::string& data) {
     std::size_t sent=0;
@@ -40,8 +42,10 @@ bool send_all(int fd,const std::string& data) {
     return true;
 }
 
-std::string forward(const Node& node,const std::string& command,SSL_CTX* backend_tls) {
-    if(!backend_tls) throw std::runtime_error("gateway backend mTLS context is unavailable");
+std::string forward(const Node& node,const std::string& command,
+                    const shardkv::network::BackendTlsContext& backend_tls) {
+    auto backend_context=backend_tls.snapshot();
+    if(!backend_context) throw std::runtime_error("gateway backend mTLS context is unavailable");
     addrinfo hints{};hints.ai_family=AF_UNSPEC;hints.ai_socktype=SOCK_STREAM;
     addrinfo* addresses=nullptr;
     const auto service=std::to_string(node.port);
@@ -55,7 +59,7 @@ std::string forward(const Node& node,const std::string& command,SSL_CTX* backend
         (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
         (void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
         if(::connect(fd,a->ai_addr,a->ai_addrlen)!=0) { ::close(fd); continue; }
-        std::unique_ptr<SSL,decltype(&SSL_free)> tls(SSL_new(backend_tls),SSL_free);
+        std::unique_ptr<SSL,decltype(&SSL_free)> tls(SSL_new(backend_context.get()),SSL_free);
         if(!tls||SSL_set_fd(tls.get(),fd)!=1||SSL_connect(tls.get())!=1) {
             ::close(fd);
             continue;
@@ -86,7 +90,7 @@ std::string forward(const Node& node,const std::string& command,SSL_CTX* backend
     throw std::runtime_error("backend mTLS connection or identity validation failed");
 }
 
-void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_context, SSL_CTX* backend_tls) {
+void serve(int client,const shardkv::routing::Partitioner& router, SSL_CTX* tls_context, const shardkv::network::BackendTlsContext& backend_tls) {
     std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
     shardkv::network::ClientRole role = shardkv::network::ClientRole::Admin;
     if (tls_context) {
@@ -202,9 +206,14 @@ int main(int argc,char** argv) {
            ::listen(listener,128)<0){::close(listener);throw std::runtime_error("gateway bind/listen failed");}
         std::cout<<"ShardKV gateway listening on port "<<port<<std::endl;
         shardkv::network::install_shutdown_handlers();
+        struct sigaction reload_action{};
+        reload_action.sa_handler=handle_reload;
+        sigemptyset(&reload_action.sa_mask);
+        if(::sigaction(SIGHUP,&reload_action,nullptr)<0)
+            throw std::runtime_error("cannot install gateway SIGHUP reload handler");
         shardkv::network::TcpWorkerPool workers(16,240,[&router,&client_tls,&backend_tls](int client) {
             serve(client,router,client_tls ? client_tls->native_handle() : nullptr,
-                  backend_tls.native_handle());
+                  backend_tls);
         });
         while(!shardkv::network::shutdown_requested) {
             pollfd ready{listener,POLLIN,0};
@@ -213,6 +222,15 @@ int main(int argc,char** argv) {
                 if(errno==EINTR) continue;
                 const auto failure=errno; ::close(listener);
                 throw std::runtime_error(std::string("gateway poll failed: ")+std::strerror(failure));
+            }
+            if(reload_requested) {
+                reload_requested=0;
+                try {
+                    backend_tls.reload();
+                    std::cout<<"gateway backend mTLS credentials, trust roots, and CRL reloaded"<<std::endl;
+                } catch(const std::exception& error) {
+                    std::cerr<<"gateway TLS reload rejected; retaining previous context: "<<error.what()<<std::endl;
+                }
             }
             if(result==0) continue;
             if(!(ready.revents&POLLIN)) {
