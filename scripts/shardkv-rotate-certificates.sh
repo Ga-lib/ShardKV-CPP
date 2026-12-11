@@ -19,6 +19,9 @@ USAGE
 [[ $# -ge 5 && $# -le 7 ]] || usage
 nodes=$1 ca_cert=$2 ca_key=$3 crl=$4 service=$5
 days="${6:-90}" renew_before_days="${7:-30}"
+ca_passin="${SHARDKV_CA_KEY_PASSIN:-}"
+ca_passin_args=()
+if [[ -n "$ca_passin" ]]; then ca_passin_args=(-passin "$ca_passin"); fi
 [[ -r "$nodes" && -r "$ca_cert" && -r "$ca_key" && -r "$crl" ]] || {
   echo "input file missing or unreadable" >&2; exit 2;
 }
@@ -104,7 +107,7 @@ keyUsage=critical,digitalSignature,keyEncipherment
 extendedKeyUsage=clientAuth,serverAuth
 subjectAltName=URI:spiffe://shardkv/raft/node/$node_id
 EXT
-  openssl x509 -req -in "$tmp/$node_id.csr" -CA "$ca_cert" -CAkey "$ca_key" \
+  openssl x509 -req -in "$tmp/$node_id.csr" -CA "$ca_cert" -CAkey "$ca_key" "${ca_passin_args[@]}" \
     -CAcreateserial -days "$days" -sha256 -extfile "$tmp/$node_id.ext" \
     -out "$tmp/$node_id.crt"
   scp "$tmp/$node_id.crt" "$target:$cert_dir/node.crt.next"
