@@ -56,6 +56,13 @@ int main(){
             require(missing_crl_rejected,"configured but unavailable backend CRL must be rejected");
         }
         shardkv::network::BackendTlsContext client_context(config);
+        {
+            const auto previous=client_context.snapshot();
+            client_context.reload();
+            const auto current=client_context.snapshot();
+            require(previous&&current&&previous.get()!=current.get(),
+                    "gateway TLS reload must publish a new context without invalidating existing sessions");
+        }
         auto make_server=[&](const std::filesystem::path& cert,const std::filesystem::path& key) {
             SSL_CTX* raw=SSL_CTX_new(TLS_server_method());
             require(raw!=nullptr,"backend server TLS context must allocate");
