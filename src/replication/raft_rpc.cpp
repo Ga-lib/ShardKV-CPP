@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
@@ -101,6 +102,11 @@ int connect_endpoint(const RaftEndpoint&e,double timeout_seconds,int connect_tim
  struct Guard{addrinfo*p;~Guard(){if(p)freeaddrinfo(p);}}guard{list};
  for(auto*a=list;a;a=a->ai_next){
   int fd=::socket(a->ai_family,a->ai_socktype,a->ai_protocol);if(fd<0)continue;
+  const char* bind_address=std::getenv("SHARDKV_RAFT_BIND_ADDRESS");
+  if(bind_address&&*bind_address&&a->ai_family==AF_INET) {
+   sockaddr_in local{};local.sin_family=AF_INET;
+   if(::inet_pton(AF_INET,bind_address,&local.sin_addr)!=1||::bind(fd,reinterpret_cast<sockaddr*>(&local),sizeof(local))<0){::close(fd);continue;}
+  }
   const int original_flags=::fcntl(fd,F_GETFL,0);
   if(original_flags<0||::fcntl(fd,F_SETFL,original_flags|O_NONBLOCK)<0){::close(fd);continue;}
   int connected=::connect(fd,a->ai_addr,a->ai_addrlen)==0;
@@ -215,6 +221,10 @@ void RaftRpcServer::start(){
  i.listener=::socket(AF_INET,SOCK_STREAM,0);if(i.listener<0)throw std::runtime_error("Raft RPC socket creation failed");
  int reuse=1;(void)::setsockopt(i.listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
  sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_ANY);a.sin_port=htons(i.requested_port);
+ if(const char* bind_address=std::getenv("SHARDKV_RAFT_BIND_ADDRESS");bind_address&&*bind_address) {
+  if(::inet_pton(AF_INET,bind_address,&a.sin_addr)!=1)
+   throw std::invalid_argument("SHARDKV_RAFT_BIND_ADDRESS must be an IPv4 address");
+ }
  if(::bind(i.listener,reinterpret_cast<sockaddr*>(&a),sizeof(a))<0||::listen(i.listener,128)<0){auto e=errno;::close(i.listener);i.listener=-1;throw std::runtime_error(std::string("Raft RPC bind/listen failed: ")+std::strerror(e));}
  socklen_t n=sizeof(a);if(::getsockname(i.listener,reinterpret_cast<sockaddr*>(&a),&n)<0){auto e=errno;::close(i.listener);i.listener=-1;throw std::runtime_error(std::string("Raft RPC getsockname failed: ")+std::strerror(e));}
  i.bound_port=ntohs(a.sin_port);
