@@ -3830,6 +3830,86 @@ int main() {
             require(legacy_migration_required,
                     "encrypted mode must refuse legacy plaintext WAL instead of silently downgrading");
 
+            // Engine keyring rotation uses durable key IDs for snapshots and
+            // a WAL key-ID sidecar. Historical keys remain required until a
+            // complete restart has verified the new generation.
+            {
+                const auto keyring_path=root/"engine-storage-keyring.conf";
+                const auto key_hex=[](unsigned char seed) {
+                    static constexpr char digits[]="0123456789abcdef";
+                    std::string out;
+                    for(std::size_t i=0;i<32;++i) {
+                        const auto value=static_cast<unsigned char>(seed+i);
+                        out.push_back(digits[value>>4U]);out.push_back(digits[value&0x0fU]);
+                    }
+                    return out;
+                };
+                const auto write_ring=[&](bool include_old,bool include_new) {
+                    std::ofstream ring(keyring_path,std::ios::trunc);
+                    ring<<"active="<<(include_new?"engine-new":"engine-old")<<"\n";
+                    if(include_old)ring<<"engine-old="<<key_hex(0x21)<<"\n";
+                    if(include_new)ring<<"engine-new="<<key_hex(0x61)<<"\n";
+                    ring.close();
+                    if(!ring||::chmod(keyring_path.c_str(),S_IRUSR|S_IWUSR)<0)
+                        throw std::runtime_error("cannot write private Engine storage keyring");
+                };
+                if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0||
+                   ::setenv("SHARDKV_WAL_KEYRING_FILE",keyring_path.c_str(),1)<0)
+                    throw std::runtime_error("configure Engine keyring test mode");
+                write_ring(true,false);
+                const auto explicit_rotation_dir=root/"engine-explicit-key-rotation";
+                {
+                    shardkv::Engine engine(explicit_rotation_dir);
+                    engine.put("rotation-key","preserve-across-key-change");
+                    engine.flush();
+                    write_ring(true,true);
+                    engine.rotate_encryption_key();
+                    require(engine.get("rotation-key")=="preserve-across-key-change",
+                            "Engine key rotation must preserve live values");
+                }
+                write_ring(false,true);
+                {
+                    shardkv::Engine recovered(explicit_rotation_dir);
+                    require(recovered.get("rotation-key")=="preserve-across-key-change",
+                            "Engine must reopen using only the new key after completed rotation");
+                    std::ifstream key_id(explicit_rotation_dir/"wal.log.keyid");
+                    std::string id;std::getline(key_id,id);
+                    require(id=="engine-new","Engine WAL key-ID sidecar must name the active key");
+                }
+
+                write_ring(true,false);
+                const auto interrupted_rotation_dir=root/"engine-interrupted-key-rotation";
+                {
+                    shardkv::Engine engine(interrupted_rotation_dir);
+                    engine.put("crash-rotation","durable-before-rotation");
+                    engine.flush();
+                }
+                write_ring(true,true);
+                if(::setenv("SHARDKV_TEST_ENGINE_ROTATION_FAIL_AFTER_SNAPSHOT","1",1)<0)
+                    throw std::runtime_error("enable Engine rotation interruption");
+                bool rotation_interrupted=false;
+                try { shardkv::Engine interrupted(interrupted_rotation_dir); }
+                catch(const std::runtime_error&) { rotation_interrupted=true; }
+                if(::unsetenv("SHARDKV_TEST_ENGINE_ROTATION_FAIL_AFTER_SNAPSHOT")<0)
+                    throw std::runtime_error("disable Engine rotation interruption");
+                require(rotation_interrupted,
+                        "fault injection must interrupt key rotation after publishing the new-key snapshot");
+                {
+                    shardkv::Engine recovered(interrupted_rotation_dir);
+                    require(recovered.get("crash-rotation")=="durable-before-rotation",
+                            "restart must recover old-key WAL with the new-key snapshot and finish rotation");
+                }
+                write_ring(false,true);
+                {
+                    shardkv::Engine verified(interrupted_rotation_dir);
+                    require(verified.get("crash-rotation")=="durable-before-rotation",
+                            "interrupted Engine key rotation must reopen with only the new key");
+                }
+                if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0||
+                   ::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                    throw std::runtime_error("restore legacy Engine key test configuration");
+            }
+
             // Raft log encryption uses a per-file HKDF subkey and fresh salt/nonce
             // for each atomic replacement. The same external master key is shared
             // with Engine storage, but cryptographic contexts remain separated.
