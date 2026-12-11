@@ -91,8 +91,8 @@ while IFS=, read -r node_id target cert_dir extra || [[ -n "${node_id:-}" ]]; do
     echo "$node_id certificate remains valid; no reload required"
     continue
   fi
-  if [[ "$state" == TRUST_UPDATED ]]; then
-    echo "$node_id trust bundle/CRL updated and reload signal sent"
+  if [[ "$state" == TRUST_UPDATED || "$state" == TRUST_UPDATED_INACTIVE ]]; then
+    echo "$node_id trust bundle/CRL updated; service state: ${state#TRUST_UPDATED}"
     continue
   fi
   [[ "$state" == RENEW ]] || { echo "unexpected remote certificate state: $state" >&2; exit 1; }
@@ -115,7 +115,7 @@ EXT
     -CAcreateserial -days "$days" -sha256 -extfile "$tmp/$node_id.ext" \
     -out "$tmp/$node_id.crt"
   scp "$tmp/$node_id.crt" "$target:$cert_dir/node.crt.next"
-  ssh "$target" "set -eu
+  reload_state=$(ssh "$target" "set -eu
     chmod 600 '$cert_dir/node.key.next'
     chmod 644 '$cert_dir/node.crt.next' '$cert_dir/ca.crt.next' '$cert_dir/crl.pem.next'
     mv -f '$cert_dir/node.key.next' '$cert_dir/node.key'
@@ -128,6 +128,6 @@ EXT
       echo RELOAD_SENT
     else
       echo RELOAD_DEFERRED
-    fi"
-  echo "$node_id certificate renewed; service reload state: $(ssh "$target" true >/dev/null 2>&1 && echo checked)"
+    fi")
+  echo "$node_id certificate renewed; service reload state: $reload_state"
 done <"$nodes"
