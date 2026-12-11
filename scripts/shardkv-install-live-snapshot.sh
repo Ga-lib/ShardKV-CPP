@@ -15,6 +15,8 @@ members=$(sed -n 's/^members=//p' "$meta")
 [[ -n "$members" ]] || { echo "snapshot metadata has no voter membership" >&2; exit 2; }
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
+
+# Validate the complete membership map before changing any remote node.
 while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
   [[ -z "${node_id:-}" || "$node_id" == #* ]] && continue
   [[ -z "${extra:-}" && "$node_id" =~ ^[A-Za-z0-9._-]{1,64}$ &&
@@ -22,16 +24,30 @@ while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
        echo "invalid node row in CSV" >&2; exit 2;
      }
   printf '%s\n' "$node_id" >>"$tmp"
+done <"$nodes"
+expected=$(tr ',' '\n' <<<"$members" | sort)
+actual=$(sort "$tmp")
+[[ -n "$actual" && "$expected" == "$actual" ]] || {
+  echo "node list must exactly match snapshot voter membership (without duplicates)" >&2
+  exit 1
+}
+
+# Preflight every target before copying any part of the snapshot.
+while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
+  [[ -z "${node_id:-}" || "$node_id" == #* ]] && continue
   ssh "$target" "set -eu
     if systemctl is-active --quiet '$service'; then
       echo 'refusing to replace snapshot while service is active' >&2
       exit 1
     fi
     install -d -m 700 '$data_dir'
-    test ! -e '$data_dir/raft-snapshot.bin'
     for item in '$data_dir'/* '$data_dir'/.[!.]*; do
       test ! -e \"\$item\" || { echo 'restore target must be empty' >&2; exit 1; }
     done"
+done <"$nodes"
+
+while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
+  [[ -z "${node_id:-}" || "$node_id" == #* ]] && continue
   scp "$snapshot" "$target:$data_dir/raft-snapshot.bin.next"
   scp "$meta" "$target:$data_dir/snapshot.meta.next"
   ssh "$target" "set -eu
@@ -41,10 +57,4 @@ while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
     mv -f '$data_dir/snapshot.meta.next' '$data_dir/snapshot.meta'"
   echo "installed snapshot on $node_id ($target)"
 done <"$nodes"
-expected=$(tr ',' '\n' <<<"$members" | sort)
-actual=$(sort "$tmp")
-[[ "$expected" == "$actual" ]] || {
-  echo "node list does not exactly match snapshot voter membership" >&2
-  exit 1
-}
 echo "snapshot installed on every voter; provision the matching storage keyring and peer TLS identities before starting nodes"
