@@ -422,6 +422,10 @@ def main():
             if args.partition_follower:
                 if os.geteuid() != 0 or shutil.which("iptables") is None:
                     raise RuntimeError("--partition-follower requires root and iptables")
+                # Metrics scraping and snapshot export take time. Re-discover
+                # leadership immediately before selecting the isolated process;
+                # a stale current pointer could otherwise pause the new leader.
+                current = wait_for_leader(nodes, args.startup_timeout)
                 follower = next(node for node in nodes if node is not current)
                 partitioned = False
                 expected_index = 0
