@@ -2,6 +2,14 @@
 
 A compact C++20 learning project exploring storage-engine and distributed-systems fundamentals.
 
+## Architecture
+
+![ShardKV-CPP architecture diagram](docs/images/shardkv-architecture.svg)
+
+The diagram shows the separate gateway / single-writer replication mode and Raft consensus mode, plus their durable storage and operational components. See [the detailed architecture and consistency notes](docs/architecture.md).
+
+For reproducible local demonstrations and genuine terminal evidence, follow the [demo and screenshot guide](docs/demo-guide.md). Screenshots and benchmark results should be captured from an actual run; none are fabricated or implied by this diagram.
+
 ## Implemented
 
 - WAL-backed local key/value storage and ordered snapshots.
