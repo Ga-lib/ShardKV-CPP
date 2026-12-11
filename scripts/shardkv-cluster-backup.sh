@@ -98,6 +98,15 @@ case "$mode" in
       fi
       "$backup_bin" create "$data_dir" "$stage/$id" --signing-key "$signing_key" --encryption-key "$encryption_key"
     done
+    # Recheck every node after copying all members. Operators must still
+    # prevent service restarts until this command publishes the completed set.
+    for ((i=1;i<=count;i++)); do
+      id="${node_rows[$i]}"; data_dir="${node_dirs[$i]}"
+      if [[ -e "$data_dir/engine/.shardkv.lock" ]]; then
+        flock -n "$data_dir/engine/.shardkv.lock" -c true ||
+          fail "node $id restarted before cluster backup publication"
+      fi
+    done
     {
       echo "SHARDKV-CLUSTER-BACKUP-1"
       for ((i=1;i<=count;i++)); do
