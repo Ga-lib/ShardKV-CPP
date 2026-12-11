@@ -41,6 +41,8 @@ public:
     RaftClusterRuntime& operator=(const RaftClusterRuntime&) = delete;
     void start();
     void stop() noexcept;
+    // Rebuilds both peer TLS contexts before publishing either replacement.
+    void reload_peer_tls();
     [[nodiscard]] std::optional<std::string> linearizable_get(const std::string& key, std::chrono::milliseconds timeout = std::chrono::seconds(5));
     [[nodiscard]] std::uint64_t propose(std::string command,
                                         std::chrono::milliseconds timeout = std::chrono::seconds(5));
@@ -108,6 +110,7 @@ private:
     std::chrono::milliseconds heartbeat_;
     std::unique_ptr<RaftRpcServer> rpc_server_;
     std::optional<RaftTlsConfig> tls_config_;
+    mutable std::mutex tls_mutex_;
     std::unique_ptr<RaftTlsContext> tls_client_context_;
     std::unique_ptr<RaftTlsContext> tls_server_context_;
     RaftRpcTlsServerConfig rpc_tls_server_{};
