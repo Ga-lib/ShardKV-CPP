@@ -4836,7 +4836,7 @@ int main() {
         if(replica_pid<0) throw std::runtime_error("fork failed for replica integration test");
         if(replica_pid==0){
             try { shardkv::replication::run_replica_server(port,(root/"tcp-node").string()); }
-            catch(const std::exception& error) { std::cerr << "replica test server: " << error.what() << '\\n'; }
+            catch(const std::exception& error) { std::cerr << "replica test server: " << error.what() << '\n'; }
             _exit(0);
         }
         bool connected=false;
