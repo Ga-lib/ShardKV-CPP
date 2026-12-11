@@ -2620,6 +2620,36 @@ int main() {
     pid_t managed_replica_pid=-1;
     std::vector<pid_t> gateway_children;
     try {
+        // The legacy ReplicaLog TCP integration now runs exclusively over mTLS.
+        const auto replica_tls_dir=root/"replica-test-tls";
+        std::filesystem::create_directories(replica_tls_dir);
+        const auto replica_ca_key=replica_tls_dir/"ca.key";
+        const auto replica_ca_cert=replica_tls_dir/"ca.crt";
+        const auto replica_key=replica_tls_dir/"node.key";
+        const auto replica_csr=replica_tls_dir/"node.csr";
+        const auto replica_cert=replica_tls_dir/"node.crt";
+        const auto replica_ext=replica_tls_dir/"node.ext";
+        const auto quote=[](const std::filesystem::path& p){return std::string("\\\"")+p.string()+"\\\"";};
+        if(std::system(("openssl req -x509 -newkey rsa:2048 -nodes -keyout "+quote(replica_ca_key)+
+            " -out "+quote(replica_ca_cert)+" -days 2 -subj /CN=ShardKV-Replica-Test-CA >/dev/null 2>&1").c_str())!=0 ||
+           std::system(("openssl req -newkey rsa:2048 -nodes -keyout "+quote(replica_key)+
+            " -out "+quote(replica_csr)+" -subj /CN=test-replica >/dev/null 2>&1").c_str())!=0)
+            throw std::runtime_error("generate replica mTLS test CA and key");
+        { std::ofstream ext(replica_ext); ext <<
+            "basicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature,keyEncipherment\\n"
+            "extendedKeyUsage=clientAuth,serverAuth\\nsubjectAltName=URI:spiffe://shardkv/raft/node/test-replica\\n"; }
+        if(std::system(("openssl x509 -req -in "+quote(replica_csr)+" -CA "+quote(replica_ca_cert)+
+            " -CAkey "+quote(replica_ca_key)+" -CAcreateserial -out "+quote(replica_cert)+
+            " -days 2 -sha256 -extfile "+quote(replica_ext)+" >/dev/null 2>&1").c_str())!=0 ||
+           ::chmod(replica_key.c_str(),S_IRUSR|S_IWUSR)<0)
+            throw std::runtime_error("issue replica mTLS test certificate");
+        if(::setenv("SHARDKV_RAFT_TLS_CA",replica_ca_cert.c_str(),1)<0 ||
+           ::setenv("SHARDKV_RAFT_TLS_CERT",replica_cert.c_str(),1)<0 ||
+           ::setenv("SHARDKV_RAFT_TLS_KEY",replica_key.c_str(),1)<0 ||
+           ::setenv("SHARDKV_REPLICA_NODE_ID","test-replica",1)<0 ||
+           ::setenv("SHARDKV_REPLICA_PEER_ID","test-replica",1)<0)
+            throw std::runtime_error("configure replica mTLS integration test");
+
         // Signed offline backup, restore, forgery, rotation, and live-node exclusion regressions.
         {
             const auto src=root/"backup-src", backup=root/"backup-image", restored=root/"backup-restored";
