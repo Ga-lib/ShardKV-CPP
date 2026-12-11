@@ -6,8 +6,8 @@ usage() {
   cat >&2 <<'USAGE'
 Usage:
   shardkv-cluster-backup.sh create <nodes.csv> <backup-dir> --signing-key <private.pem> --encryption-key <32-byte-key>
-  shardkv-cluster-backup.sh verify <backup-dir> --trusted-key <public.pem> --encryption-key <32-byte-key>
-  shardkv-cluster-backup.sh restore <backup-dir> <destination> --trusted-key <public.pem> --encryption-key <32-byte-key>
+  shardkv-cluster-backup.sh verify <backup-dir> --trusted-key <public.pem> (--encryption-key <32-byte-key> | --keyring <0700-dir>)
+  shardkv-cluster-backup.sh restore <backup-dir> <destination> --trusted-key <public.pem> (--encryption-key <32-byte-key> | --keyring <0700-dir>)
 
 nodes.csv format (one node per line):
   node-a,/srv/shardkv/node-a
@@ -23,7 +23,9 @@ fail() { echo "cluster backup error: $*" >&2; exit 1; }
 require_tool() { command -v "$1" >/dev/null 2>&1 || fail "required command not found: $1"; }
 
 verify_cluster() {
-  local backup="$1" trusted="$2" encryption="$3"
+  local backup="$1" trusted="$2" key_option="$3" key_path="$4"
+  local -a key_args=("$key_option" "$key_path")
+  [[ "$key_option" == "--encryption-key" || "$key_option" == "--keyring" ]] || fail "unsupported backup key option"
   [[ -d "$backup" && ! -L "$backup" ]] || fail "backup directory is missing or is a symlink"
   [[ -f "$backup/CLUSTER-MANIFEST" && -f "$backup/CLUSTER-MANIFEST.sig" ]] || fail "cluster manifest/signature missing"
   openssl pkeyutl -verify -pubin -inkey "$trusted" -rawin \
@@ -46,7 +48,7 @@ verify_cluster() {
       fail "node manifest digest mismatch: $id"
     [[ "$(sha256sum "$node_dir/MANIFEST.sig" | awk '{print $1}')" == "$signature_hash" ]] ||
       fail "node signature digest mismatch: $id"
-    "$backup_bin" verify "$node_dir" --trusted-key "$trusted" --encryption-key "$encryption" >/dev/null ||
+    "$backup_bin" verify "$node_dir" --trusted-key "$trusted" "${key_args[@]}" >/dev/null ||
       fail "node backup verification failed: $id"
   done < <(tail -n +2 "$backup/CLUSTER-MANIFEST")
   (( count >= 1 )) || fail "cluster manifest contains no node backups"
@@ -125,15 +127,16 @@ case "$mode" in
     echo "offline cluster backup created and signed: $destination"
     ;;
   verify)
-    [[ $# -eq 5 && "$2" == "--trusted-key" && "$4" == "--encryption-key" ]] || usage
-    backup="$1"; trusted="$3"; encryption="$5"
-    verify_cluster "$backup" "$trusted" "$encryption"
+    [[ $# -eq 5 && "$2" == "--trusted-key" && ( "$4" == "--encryption-key" || "$4" == "--keyring" ) ]] || usage
+    backup="$1"; trusted="$3"; key_option="$4"; key_path="$5"
+    verify_cluster "$backup" "$trusted" "$key_option" "$key_path"
     echo "cluster manifest, node signatures, and encrypted payloads verified"
     ;;
   restore)
-    [[ $# -eq 6 && "$3" == "--trusted-key" && "$5" == "--encryption-key" ]] || usage
-    backup="$1"; destination="$2"; trusted="$4"; encryption="$6"
-    verify_cluster "$backup" "$trusted" "$encryption"
+    [[ $# -eq 6 && "$3" == "--trusted-key" && ( "$5" == "--encryption-key" || "$5" == "--keyring" ) ]] || usage
+    backup="$1"; destination="$2"; trusted="$4"; key_option="$5"; key_path="$6"
+    local -a key_args=("$key_option" "$key_path")
+    verify_cluster "$backup" "$trusted" "$key_option" "$key_path"
     [[ ! -e "$destination" && ! -L "$destination" ]] || fail "restore destination already exists"
     parent="$(dirname "$destination")"; mkdir -p "$parent"
     stage="$(mktemp -d "$parent/.shardkv-cluster-restore.XXXXXX")"
@@ -141,7 +144,7 @@ case "$mode" in
     trap cleanup EXIT
     while read -r id manifest_hash signature_hash extra; do
       [[ -n "${id:-}" ]] || continue
-      "$backup_bin" restore "$backup/$id" "$stage/$id" --trusted-key "$trusted" --encryption-key "$encryption"
+      "$backup_bin" restore "$backup/$id" "$stage/$id" --trusted-key "$trusted" "${key_args[@]}"
     done < <(tail -n +2 "$backup/CLUSTER-MANIFEST")
     mv -- "$stage" "$destination"
     stage=""
