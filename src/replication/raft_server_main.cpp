@@ -412,6 +412,10 @@ int main(int argc,char**argv){
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
         sockaddr_in address{};address.sin_family=AF_INET;// Plaintext development mode is loopback-only; configured mTLS may bind externally.
         address.sin_addr.s_addr=htonl(client_tls?INADDR_ANY:INADDR_LOOPBACK);address.sin_port=htons(client_port);
+        if(const char* bind_address=std::getenv("SHARDKV_CLIENT_BIND_ADDRESS");bind_address&&*bind_address) {
+            if(::inet_pton(AF_INET,bind_address,&address.sin_addr)!=1)
+                throw std::invalid_argument("SHARDKV_CLIENT_BIND_ADDRESS must be an IPv4 address");
+        }
         if(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0||::listen(listener,128)<0){auto error=errno;::close(listener);throw std::runtime_error(std::string("client bind/listen failed: ")+std::strerror(error));}
         std::cout<<"ShardKV Raft node "<<node_id<<" client="<<client_port<<" raft="<<runtime.listen_port()<<" admin="<<(directory/"raft-admin.sock");
         if(metrics_listener>=0)std::cout<<" metrics=127.0.0.1:"<<std::getenv("SHARDKV_METRICS_PORT");
