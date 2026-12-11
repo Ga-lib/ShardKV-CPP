@@ -60,13 +60,13 @@ void reply(RaftTlsSession& tls, ApplyResult result, std::uint64_t sequence) {
 }
 void handle_client(int fd, ReplicaLog& log, SSL_CTX* tls_context, const std::filesystem::path& ca_file, const std::string& expected_peer) {
     try {
+        timeval timeout{60,0};
+        (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
         RaftTlsSession tls(tls_context,fd);
         tls.handshake(true);
         std::unique_ptr<X509,decltype(&X509_free)> peer(tls.peer_certificate(),X509_free);
         verify_raft_certificate_chain(peer.get(),ca_file);
         verify_raft_certificate_identity(peer.get(),expected_peer);
-        timeval timeout{60,0};
-        (void)::setsockopt(tls.native_handle() ? fd : -1,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
         std::array<std::uint8_t,8> header{};
         if(!receive_all(tls,header.data(),header.size()) || std::memcmp(header.data(),"SKN1",4)!=0)return;
         const auto length=get32(header.data()+4);
@@ -101,7 +101,7 @@ std::vector<std::uint8_t> make_frame(std::uint64_t seq,Operation op,std::string_
 TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Operation operation,
                            std::string_view key,std::string_view value,unsigned retries) {
     if (shardkv::network::production_mode_enabled())
-        throw std::runtime_error("production mode is blocked: legacy replica transport has no mTLS and ReplicaLog is not encrypted");
+        throw std::runtime_error("production mode remains blocked until encrypted ReplicaLog deployment checks are enforced");
     const char* local_id=std::getenv("SHARDKV_REPLICA_NODE_ID");
     const char* peer_id=std::getenv("SHARDKV_REPLICA_PEER_ID");
     if(!local_id||!*local_id||!peer_id||!*peer_id) throw std::runtime_error("replica mTLS requires SHARDKV_REPLICA_NODE_ID and SHARDKV_REPLICA_PEER_ID");
