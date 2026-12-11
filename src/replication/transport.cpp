@@ -132,6 +132,7 @@ TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Opera
     const int lookup=::getaddrinfo(endpoint.host.c_str(),service.c_str(),&hints,&addresses);
     if(lookup!=0) throw std::runtime_error(std::string("host lookup failed: ")+gai_strerror(lookup));
     struct Free { addrinfo* p; ~Free(){if(p)freeaddrinfo(p);} } cleanup{addresses};
+    std::string last_error="connection failed";
     for(unsigned attempt=0;attempt<=retries;++attempt){
         for(auto* a=addresses;a;a=a->ai_next){
             const int fd=::socket(a->ai_family,a->ai_socktype,a->ai_protocol); if(fd<0)continue;
@@ -151,13 +152,14 @@ TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Opera
                             const auto code=response[4]; if(code>3) throw std::runtime_error("invalid replica response");
                             return {static_cast<ApplyResult>(code),get64(response.data()+5)};
                         }
-                    }
-                } catch (...) { /* TLS errors never trigger plaintext fallback */ }
+                        last_error="TLS replica response was incomplete or malformed";
+                    } else last_error="TLS replica request could not be written";
+                } catch (const std::exception& error) { last_error=error.what(); }
             } else ::close(fd);
         }
         if(attempt<retries) std::this_thread::sleep_for(std::chrono::milliseconds(100U*(attempt+1)));
     }
-    throw std::runtime_error("replica node unavailable after reconnect attempts");
+    throw std::runtime_error("replica node unavailable after reconnect attempts: "+last_error);
 }
 
 void run_replica_server(std::uint16_t port,const std::string& data_directory) {
