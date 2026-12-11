@@ -2650,6 +2650,22 @@ int main() {
            ::setenv("SHARDKV_REPLICA_NODE_ID","test-replica",1)<0 ||
            ::setenv("SHARDKV_REPLICA_PEER_ID","test-replica",1)<0)
             throw std::runtime_error("configure replica mTLS integration test");
+        {
+            const std::string ca=replica_ca_cert.string(), cert=replica_cert.string(), key=replica_key.string();
+            require(::unsetenv("SHARDKV_REPLICA_TLS_CERT")==0,
+                    "temporarily remove replica certificate for missing-credential negative test");
+            bool missing_credentials_rejected=false;
+            try {
+                (void)shardkv::replication::send_record({"127.0.0.1",1},1,
+                    shardkv::replication::Operation::Put,"no-plaintext","no",0);
+            } catch(const std::exception&) { missing_credentials_rejected=true; }
+            require(::setenv("SHARDKV_REPLICA_TLS_CA",ca.c_str(),1)==0 &&
+                    ::setenv("SHARDKV_REPLICA_TLS_CERT",cert.c_str(),1)==0 &&
+                    ::setenv("SHARDKV_REPLICA_TLS_KEY",key.c_str(),1)==0,
+                    "restore replica TLS credentials after negative test");
+            require(missing_credentials_rejected,
+                    "replica sender must reject missing TLS credentials instead of falling back to plaintext");
+        }
 
         // Signed offline backup, restore, forgery, rotation, and live-node exclusion regressions.
         {
