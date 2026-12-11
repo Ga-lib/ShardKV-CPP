@@ -376,6 +376,29 @@ void atomic_write(const std::filesystem::path& path,const std::vector<std::uint8
     }
     sync_directory(path.parent_path());
 }
+std::string read_wal_key_id(const std::filesystem::path& path) {
+    const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(fd<0) {
+        if(errno==ENOENT) return {};
+        throw std::system_error(errno,std::generic_category(),"open Engine WAL key-ID sidecar");
+    }
+    struct Guard { int fd; ~Guard(){if(fd>=0)::close(fd);} } guard{fd};
+    struct stat st{};
+    if(::fstat(fd,&st)<0) throw std::system_error(errno,std::generic_category(),"stat Engine WAL key-ID sidecar");
+    if(!S_ISREG(st.st_mode)||st.st_size<=0||st.st_size>64)
+        throw std::runtime_error("Engine WAL key-ID sidecar must be a regular file of 1 to 64 bytes");
+    std::string id(static_cast<std::size_t>(st.st_size),'\\0');
+    std::size_t offset=0;
+    while(offset<id.size()) {
+        const auto n=::read(fd,id.data()+offset,id.size()-offset);
+        if(n<0&&errno==EINTR) continue;
+        if(n<=0) throw std::runtime_error("cannot read complete Engine WAL key-ID sidecar");
+        offset+=static_cast<std::size_t>(n);
+    }
+    if(!replication::detail::valid_storage_key_id(id))
+        throw std::runtime_error("Engine WAL key-ID sidecar contains an invalid key ID");
+    return id;
+}
 void persist_wal_key_id(const std::filesystem::path& path,const std::string& key_id) {
     if(key_id.empty()||key_id.size()>64)
         throw std::invalid_argument("invalid Engine WAL key ID");
@@ -662,14 +685,25 @@ void Engine::recover() {
         bool header_authenticated=false;
         std::string matched_key_id;
         std::string last_key_error="no configured storage keys";
-        for(const auto& [id,key]:wal_keys_) {
+        const auto preferred_key_id=read_wal_key_id(wal_key_id_path_);
+        const auto try_key=[&](const std::string& id,const std::array<unsigned char,32>& key) {
             try {
                 wal_generation_=verify_encrypted_wal_header(key,header.data());
                 wal_key_=key;
                 matched_key_id=id;
                 header_authenticated=true;
-                break;
             } catch(const std::exception& error) { last_key_error=error.what(); }
+        };
+        if(!preferred_key_id.empty()) {
+            const auto preferred=wal_keys_.find(preferred_key_id);
+            if(preferred!=wal_keys_.end()) try_key(preferred->first,preferred->second);
+        }
+        if(!header_authenticated) {
+            for(const auto& [id,key]:wal_keys_) {
+                if(id==preferred_key_id) continue;
+                try_key(id,key);
+                if(header_authenticated) break;
+            }
         }
         if(!header_authenticated)
             throw std::runtime_error("encrypted WAL could not be authenticated with configured keys: "+last_key_error);
