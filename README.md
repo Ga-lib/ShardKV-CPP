@@ -10,6 +10,8 @@ The diagram shows the separate gateway / single-writer replication mode and Raft
 
 For reproducible local demonstrations and genuine terminal evidence, follow the [demo and screenshot guide](docs/demo-guide.md). Screenshots and benchmark results should be captured from an actual run; none are fabricated or implied by this diagram.
 
+The two infrastructure-only validation drills require independent hosts and physical power control. Their [evidence bundle format and validator](docs/infrastructure-evidence.md) help collect and review real results; CI validates the validator only, not those infrastructure claims.
+
 ## Implemented
 
 - WAL-backed local key/value storage and ordered snapshots.
