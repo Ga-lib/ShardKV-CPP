@@ -176,9 +176,12 @@ std::uint64_t RaftClusterRuntime::create_live_snapshot_bundle(
                                                 std::make_error_code(std::errc::file_exists));
     if(!std::filesystem::create_directory(staging))
         throw std::runtime_error("cannot create live snapshot staging directory");
-    (void)::chmod(staging.c_str(),0700);
+    if(::chmod(staging.c_str(),0700)<0) {
+        std::error_code ignored;std::filesystem::remove(staging,ignored);
+        throw std::system_error(errno,std::generic_category(),"restrict live snapshot staging directory permissions");
+    }
     auto sync_file=[](const std::filesystem::path& path) {
-        const int fd=::open(path.c_str(),O_RDONLY);
+        const int fd=::open(path.c_str(),O_RDWR);
         if(fd<0)throw std::system_error(errno,std::generic_category(),"open live snapshot export for fsync");
         const int result=::fsync(fd),saved=errno;
         const int closed=::close(fd),close_error=errno;
@@ -188,7 +191,8 @@ std::uint64_t RaftClusterRuntime::create_live_snapshot_bundle(
     try {
         const auto exported_snapshot=staging/"raft-snapshot.bin";
         std::filesystem::copy_file(snapshots_.path(),exported_snapshot);
-        (void)::chmod(exported_snapshot.c_str(),0600);
+        if(::chmod(exported_snapshot.c_str(),0600)<0)
+            throw std::system_error(errno,std::generic_category(),"restrict exported snapshot permissions");
         std::ofstream meta(staging/"snapshot.meta",std::ios::binary|std::ios::trunc);
         if(!meta)throw std::runtime_error("cannot create live snapshot metadata");
         meta<<"format=SHARDKV_RAFT_LIVE_SNAPSHOT_V1\n"
