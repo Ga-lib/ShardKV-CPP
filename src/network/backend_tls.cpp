@@ -39,7 +39,8 @@ BackendTlsConfig BackendTlsConfig::from_environment() {
     const char* key=std::getenv("SHARDKV_GATEWAY_BACKEND_TLS_KEY");
     if(!ca||!*ca||!cert||!*cert||!key||!*key)
         throw std::invalid_argument("gateway backend mTLS is mandatory; configure SHARDKV_GATEWAY_BACKEND_TLS_CA, SHARDKV_GATEWAY_BACKEND_TLS_CERT, and SHARDKV_GATEWAY_BACKEND_TLS_KEY");
-    BackendTlsConfig config{ca,cert,key};
+    const char* crl=std::getenv("SHARDKV_GATEWAY_BACKEND_TLS_CRL");
+    BackendTlsConfig config{ca,cert,key,crl&&*crl?crl:""};
     config.validate();
     return config;
 }
@@ -47,6 +48,7 @@ BackendTlsConfig BackendTlsConfig::from_environment() {
 void BackendTlsConfig::validate() const {
     readable_file(ca_file,"CA file");
     readable_file(certificate_file,"client certificate");
+    if(!crl_file.empty()) readable_file(crl_file,"certificate revocation list");
     check_private_key_file(this->private_key_file);
     std::unique_ptr<BIO,decltype(&BIO_free)> key_bio(BIO_new_file(private_key_file.c_str(),"r"),BIO_free);
     if(!key_bio) throw std::runtime_error(ssl_error("cannot open gateway backend TLS private key"));
@@ -73,6 +75,13 @@ BackendTlsContext::BackendTlsContext(const BackendTlsConfig& config) {
     SSL_CTX_set_verify(context_.get(),SSL_VERIFY_PEER,nullptr);
     if(SSL_CTX_load_verify_locations(context_.get(),config.ca_file.c_str(),nullptr)!=1)
         throw std::runtime_error(ssl_error("cannot load gateway backend trust CA"));
+    if(!config.crl_file.empty()) {
+        if(SSL_CTX_load_verify_locations(context_.get(),config.crl_file.c_str(),nullptr)!=1)
+            throw std::runtime_error(ssl_error("cannot load gateway backend certificate revocation list"));
+        if(X509_STORE_set_flags(SSL_CTX_get_cert_store(context_.get()),
+                X509_V_FLAG_CRL_CHECK|X509_V_FLAG_CRL_CHECK_ALL)!=1)
+            throw std::runtime_error(ssl_error("cannot enable gateway backend certificate revocation checks"));
+    }
     if(SSL_CTX_use_certificate_chain_file(context_.get(),config.certificate_file.c_str())!=1)
         throw std::runtime_error(ssl_error("cannot load gateway backend client certificate chain"));
     if(SSL_CTX_use_PrivateKey_file(context_.get(),config.private_key_file.c_str(),SSL_FILETYPE_PEM)!=1||
