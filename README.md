@@ -219,12 +219,14 @@ Start the gateway only after provisioning its backend mTLS identity and the matc
 export SHARDKV_GATEWAY_BACKEND_TLS_CA=/secure/pki/shardkv-ca.crt
 export SHARDKV_GATEWAY_BACKEND_TLS_CERT=/secure/pki/gateway-client.crt
 export SHARDKV_GATEWAY_BACKEND_TLS_KEY=/secure/pki/gateway-client.key
+# Optional but recommended: PEM CRL issued by the same CA.
+export SHARDKV_GATEWAY_BACKEND_TLS_CRL=/secure/pki/backend-revocations.pem
 chmod 600 "$SHARDKV_GATEWAY_BACKEND_TLS_KEY"
 ./build/shardkv-gateway ./nodes.csv 7000
 nc 127.0.0.1 7000
 ```
 
-Backend certificates must be signed by the configured CA and contain exactly one URI SAN of the form `spiffe://shardkv/backend/<node-id>`, where `<node-id>` exactly matches the ID in `nodes.csv`. The gateway presents its client certificate during every backend handshake; configure it with a client-auth certificate accepted by each backend. The gateway verifies the CA chain and exact backend URI SAN before sending a command. Backend TLS uses TLS 1.2 or newer. Missing or partial gateway credentials, untrusted or expired certificates, absent/duplicate/wrong backend identities, handshake failures, and plaintext-only backends fail closed. There is no backend plaintext fallback. The gateway's client-facing listener may still use its separate client TLS configuration; without it, that listener is loopback-only.
+Backend certificates must be signed by the configured CA and contain exactly one URI SAN of the form `spiffe://shardkv/backend/<node-id>`, where `<node-id>` exactly matches the ID in `nodes.csv`. The gateway presents its client certificate during every backend handshake; configure it with a client-auth certificate accepted by each backend. The gateway verifies the CA chain and exact backend URI SAN before sending a command. When `SHARDKV_GATEWAY_BACKEND_TLS_CRL` is set, the gateway loads that PEM CRL and enables full-chain CRL checking; a missing, unreadable, or invalid CRL fails startup. Keep the CRL current and rotate it atomically before restarting/reloading gateway instances. Backends can apply the same policy to gateway/client certificates by setting `SHARDKV_CLIENT_TLS_CRL` alongside their client TLS credentials. Backend TLS uses TLS 1.2 or newer. Missing or partial gateway credentials, untrusted or expired certificates, absent/duplicate/wrong backend identities, handshake failures, and plaintext-only backends fail closed. There is no backend plaintext fallback. The gateway's client-facing listener may still use its separate client TLS configuration; without it, that listener is loopback-only.
 
 The gateway routes SET/GET/DELETE by key to the ring owner. PING is answered locally; FLUSH is sent to the node selected by the reserved control key. All gateway processes must share identical node configuration. Configuration changes require coordinated restarts.
 
@@ -303,7 +305,7 @@ The Raft node's client-facing TCP listener supports mutual TLS and the
 existing ShardKV client certificate roles. Configure
 `SHARDKV_CLIENT_TLS_CA`, `SHARDKV_CLIENT_TLS_CERT`, and
 `SHARDKV_CLIENT_TLS_KEY` on each node. Set `SHARDKV_CLIENT_REQUIRE_MTLS=1`
-to make missing credentials a startup error. Client certificates must contain
+to make missing credentials a startup error. Set `SHARDKV_CLIENT_TLS_CRL` to a PEM CRL to enable full-chain client-certificate revocation checks; the process fails startup if the configured CRL cannot be loaded. Client certificates must contain
 one supported URI SAN: `spiffe://shardkv/client/reader/<client-id>`,
 `spiffe://shardkv/client/writer/<client-id>`, or
 `spiffe://shardkv/client/admin/<client-id>`. Readers may issue GET, INFO,
