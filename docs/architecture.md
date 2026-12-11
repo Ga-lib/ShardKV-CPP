@@ -30,6 +30,21 @@ Set `SHARDKV_RAFT_TLS_CA`, `SHARDKV_RAFT_TLS_CERT`, and `SHARDKV_RAFT_TLS_KEY` o
 
 mTLS is limited to Raft peer traffic. The client TCP listener has no client authentication or TLS, and storage is not encrypted at rest. The local admin socket is a host-local trust boundary, not remote authorization. Deploy behind a trusted network boundary until those capabilities are implemented.
 
+## Legacy replica transport authentication
+
+The ReplicaLog TCP listener and sender require mutual TLS on every connection.
+They reuse the node certificate configuration in
+`SHARDKV_RAFT_TLS_CA`, `SHARDKV_RAFT_TLS_CERT`, and
+`SHARDKV_RAFT_TLS_KEY`. Set `SHARDKV_REPLICA_NODE_ID` to the local
+certificate's node ID and `SHARDKV_REPLICA_PEER_ID` to the exact authorized
+remote node ID. Certificates must chain to the configured CA and contain the
+URI SAN `spiffe://shardkv/raft/node/<node-id>`. The sender verifies the
+receiver's identity; the receiver verifies the sender's identity before it
+parses or applies any frame. Missing credentials, untrusted certificates,
+identity mismatches, and plaintext connections are rejected. There is no
+plaintext fallback. In production mode, the replica listener additionally
+requires `SHARDKV_WAL_KEYRING_FILE` so the ReplicaLog is encrypted at rest.
+
 ## Asynchronous outbox mode
 
 The separate `shardkv-server` plus `LeaderOutbox` path remains available for single-writer asynchronous replication:
