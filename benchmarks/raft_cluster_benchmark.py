@@ -452,6 +452,9 @@ def main():
                 wait_for_node_caught_up(follower, expected_index)
                 print(f"partition=passed isolated={follower['id']} majority_writes=12 live_snapshot_export=rejected healed=1 follower_caught_up={expected_index}")
             if args.failover:
+                # Re-discover leadership after a healed follower has resumed;
+                # do not assume the pre-partition leader still holds the term.
+                current = wait_for_leader(nodes, args.startup_timeout)
                 old_leader = current
                 if args.crash_leader:
                     old_leader["process"].kill()
