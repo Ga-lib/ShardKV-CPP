@@ -75,6 +75,7 @@ void reply(RaftTlsSession& tls, ApplyResult result, std::uint64_t sequence) {
 }
 void handle_client(int fd, ReplicaLog& log, SSL_CTX* tls_context, const std::filesystem::path& ca_file, const std::string& expected_peer) {
     try {
+        std::fprintf(stderr,"replica TLS handler accepted a socket\\n");
         // TcpWorkerPool owns and closes fd after the handler returns. Give the
         // TLS session a duplicate so SSL_free cannot double-close a reused fd.
         const int tls_fd=::dup(fd);
@@ -83,6 +84,7 @@ void handle_client(int fd, ReplicaLog& log, SSL_CTX* tls_context, const std::fil
         (void)::setsockopt(tls_fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
         RaftTlsSession tls(tls_context,tls_fd);
         tls.handshake(true);
+        std::fprintf(stderr,"replica TLS server handshake completed\\n");
         std::unique_ptr<X509,decltype(&X509_free)> peer(tls.peer_certificate(),X509_free);
         verify_raft_certificate_chain(peer.get(),ca_file);
         verify_raft_certificate_identity(peer.get(),expected_peer);
