@@ -112,6 +112,7 @@ def partition_follower(node, block):
                     ["iptables", "-D", chain, interface_flag, interface,
                      address_flag, address, "-j", "DROP"],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            os.kill(node["process"].pid, signal.SIGCONT)
         raise
     finally:
         if not block:
