@@ -1,4 +1,5 @@
 #include "shardkv/replication/transport.hpp"
+#include "shardkv/replication/raft_tls.hpp"
 #include "shardkv/network/server_runtime.hpp"
 #include "shardkv/network/production_guard.hpp"
 
@@ -7,6 +8,8 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -40,45 +43,47 @@ std::uint32_t crc32(const std::uint8_t* p,std::size_t n) {
     for(std::size_t i=0;i<n;++i){ c^=p[i]; for(int j=0;j<8;++j)c=(c>>1U)^(0xedb88320U&(0U-(c&1U))); }
     return ~c;
 }
-bool receive_all(int fd, void* data, std::size_t size) {
+bool receive_all(RaftTlsSession& tls, void* data, std::size_t size) {
     auto* p=static_cast<char*>(data); std::size_t done=0;
-    while(done<size){ const auto n=::recv(fd,p+done,size-done,0); if(n<=0)return false; done+=static_cast<std::size_t>(n); }
+    while(done<size){ const auto n=tls.read(p+done,static_cast<int>(std::min<std::size_t>(size-done,INT_MAX))); if(n<=0)return false; done+=static_cast<std::size_t>(n); }
     return true;
 }
-bool send_all(int fd,const void* data,std::size_t size) {
+bool send_all(RaftTlsSession& tls,const void* data,std::size_t size) {
     const auto* p=static_cast<const char*>(data); std::size_t done=0;
-    while(done<size){ const auto n=::send(fd,p+done,size-done,MSG_NOSIGNAL); if(n<=0)return false; done+=static_cast<std::size_t>(n); }
+    while(done<size){ const auto n=tls.write(p+done,static_cast<int>(std::min<std::size_t>(size-done,INT_MAX))); if(n<=0)return false; done+=static_cast<std::size_t>(n); }
     return true;
 }
-void reply(int fd, ApplyResult result, std::uint64_t sequence) {
+void reply(RaftTlsSession& tls, ApplyResult result, std::uint64_t sequence) {
     std::array<std::uint8_t,13> b{'S','K','A','1',static_cast<std::uint8_t>(result)};
     for(int i=0;i<8;++i)b[5+i]=static_cast<std::uint8_t>((sequence>>(56-8*i))&255U);
-    (void)send_all(fd,b.data(),b.size());
+    (void)send_all(tls,b.data(),b.size());
 }
-void handle_client(int fd, ReplicaLog& log) {
-    timeval timeout{60,0};
-    (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
-    std::array<std::uint8_t,8> header{};
-    if(!receive_all(fd,header.data(),header.size()) || std::memcmp(header.data(),"SKN1",4)!=0){return;}
-    const auto length=get32(header.data()+4);
-    if(length<17 || length>kMaxFrame){reply(fd,ApplyResult::Gap,log.last_sequence());return;}
-    std::vector<std::uint8_t> body(length+4);
-    if(!receive_all(fd,body.data(),body.size())){return;}
-    const auto expected=get32(body.data()+length);
-    if(crc32(body.data(),length)!=expected){reply(fd,ApplyResult::Gap,log.last_sequence());return;}
-    const auto seq=get64(body.data());
-    const auto op=static_cast<Operation>(body[8]);
-    const auto key_len=get32(body.data()+9), value_len=get32(body.data()+13);
-    if(key_len==0 || key_len>ReplicaLog::max_field_size || value_len>ReplicaLog::max_field_size ||
-       static_cast<std::uint64_t>(17)+key_len+value_len!=length){
-        reply(fd,ApplyResult::Gap,log.last_sequence());return;
-    }
-    const auto* p=reinterpret_cast<const char*>(body.data()+17);
+void handle_client(int fd, ReplicaLog& log, SSL_CTX* tls_context, const std::filesystem::path& ca_file, const std::string& expected_peer) {
     try {
-        const auto result=log.apply(seq,op,std::string_view(p,key_len),std::string_view(p+key_len,value_len));
-        reply(fd,result,log.last_sequence());
-    } catch (...) { reply(fd,ApplyResult::Gap,log.last_sequence()); }
-    
+        RaftTlsSession tls(tls_context,fd);
+        tls.handshake(true);
+        std::unique_ptr<X509,decltype(&X509_free)> peer(tls.peer_certificate(),X509_free);
+        verify_raft_certificate_chain(peer.get(),ca_file);
+        verify_raft_certificate_identity(peer.get(),expected_peer);
+        timeval timeout{60,0};
+        (void)::setsockopt(tls.native_handle() ? fd : -1,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+        std::array<std::uint8_t,8> header{};
+        if(!receive_all(tls,header.data(),header.size()) || std::memcmp(header.data(),"SKN1",4)!=0)return;
+        const auto length=get32(header.data()+4);
+        if(length<17 || length>kMaxFrame){reply(tls,ApplyResult::Gap,log.last_sequence());return;}
+        std::vector<std::uint8_t> body(length+4);
+        if(!receive_all(tls,body.data(),body.size()))return;
+        const auto expected=get32(body.data()+length);
+        if(crc32(body.data(),length)!=expected){reply(tls,ApplyResult::Gap,log.last_sequence());return;}
+        const auto seq=get64(body.data());
+        const auto op=static_cast<Operation>(body[8]);
+        const auto key_len=get32(body.data()+9), value_len=get32(body.data()+13);
+        if(key_len==0 || key_len>ReplicaLog::max_field_size || value_len>ReplicaLog::max_field_size ||
+           static_cast<std::uint64_t>(17)+key_len+value_len!=length){reply(tls,ApplyResult::Gap,log.last_sequence());return;}
+        const auto* p=reinterpret_cast<const char*>(body.data()+17);
+        try { const auto result=log.apply(seq,op,std::string_view(p,key_len),std::string_view(p+key_len,value_len)); reply(tls,result,log.last_sequence()); }
+        catch (...) { reply(tls,ApplyResult::Gap,log.last_sequence()); }
+    } catch (...) { /* invalid certificates, plaintext clients, and TLS errors are closed */ }
 }
 std::vector<std::uint8_t> make_frame(std::uint64_t seq,Operation op,std::string_view key,std::string_view value) {
     if(key.empty() || key.size()>ReplicaLog::max_field_size || value.size()>ReplicaLog::max_field_size)
@@ -97,6 +102,12 @@ TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Opera
                            std::string_view key,std::string_view value,unsigned retries) {
     if (shardkv::network::production_mode_enabled())
         throw std::runtime_error("production mode is blocked: legacy replica transport has no mTLS and ReplicaLog is not encrypted");
+    const char* local_id=std::getenv("SHARDKV_REPLICA_NODE_ID");
+    const char* peer_id=std::getenv("SHARDKV_REPLICA_PEER_ID");
+    if(!local_id||!*local_id||!peer_id||!*peer_id) throw std::runtime_error("replica mTLS requires SHARDKV_REPLICA_NODE_ID and SHARDKV_REPLICA_PEER_ID");
+    auto tls_config=RaftTlsConfig::from_environment(local_id);
+    if(!tls_config) throw std::runtime_error("replica mTLS is mandatory; configure SHARDKV_RAFT_TLS_CA/CERT/KEY");
+    RaftTlsContext tls_context(*tls_config,RaftTlsRole::Client);
     const auto frame=make_frame(sequence,operation,key,value);
     addrinfo hints{}; hints.ai_family=AF_UNSPEC; hints.ai_socktype=SOCK_STREAM;
     addrinfo* addresses=nullptr;
@@ -110,16 +121,22 @@ TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Opera
             timeval timeout{2,0};
             (void)::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
             (void)::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
-            if(::connect(fd,a->ai_addr,a->ai_addrlen)==0 && send_all(fd,frame.data(),frame.size())){
-                std::array<std::uint8_t,13> response{};
-                if(receive_all(fd,response.data(),response.size()) && std::memcmp(response.data(),"SKA1",4)==0){
-                    ::close(fd);
-                    const auto code=response[4];
-                    if(code>3) throw std::runtime_error("invalid replica response");
-                    return {static_cast<ApplyResult>(code),get64(response.data()+5)};
-                }
-            }
-            ::close(fd);
+            if(::connect(fd,a->ai_addr,a->ai_addrlen)==0){
+                try {
+                    RaftTlsSession tls(tls_context.native_handle(),fd);
+                    tls.handshake(false);
+                    std::unique_ptr<X509,decltype(&X509_free)> peer(tls.peer_certificate(),X509_free);
+                    verify_raft_certificate_chain(peer.get(),tls_config->ca_file);
+                    verify_raft_certificate_identity(peer.get(),peer_id);
+                    if(send_all(tls,frame.data(),frame.size())) {
+                        std::array<std::uint8_t,13> response{};
+                        if(receive_all(tls,response.data(),response.size()) && std::memcmp(response.data(),"SKA1",4)==0){
+                            const auto code=response[4]; if(code>3) throw std::runtime_error("invalid replica response");
+                            return {static_cast<ApplyResult>(code),get64(response.data()+5)};
+                        }
+                    }
+                } catch (...) { /* TLS errors never trigger plaintext fallback */ }
+            } else ::close(fd);
         }
         if(attempt<retries) std::this_thread::sleep_for(std::chrono::milliseconds(100U*(attempt+1)));
     }
@@ -129,6 +146,12 @@ TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Opera
 void run_replica_server(std::uint16_t port,const std::string& data_directory) {
     if (shardkv::network::production_mode_enabled())
         throw std::runtime_error("production mode is blocked: replica transport has no mTLS and ReplicaLog is not encrypted");
+    const char* local_id=std::getenv("SHARDKV_REPLICA_NODE_ID");
+    const char* peer_id=std::getenv("SHARDKV_REPLICA_PEER_ID");
+    if(!local_id||!*local_id||!peer_id||!*peer_id) throw std::runtime_error("replica mTLS requires SHARDKV_REPLICA_NODE_ID and SHARDKV_REPLICA_PEER_ID");
+    auto tls_config=RaftTlsConfig::from_environment(local_id);
+    if(!tls_config) throw std::runtime_error("replica mTLS is mandatory; configure SHARDKV_RAFT_TLS_CA/CERT/KEY");
+    RaftTlsContext tls_context(*tls_config,RaftTlsRole::Server);
     Engine engine(data_directory+"/data");
     ReplicaLog log(data_directory+"/replica.wal",engine);
     const int listener=::socket(AF_INET,SOCK_STREAM,0);
@@ -140,7 +163,7 @@ void run_replica_server(std::uint16_t port,const std::string& data_directory) {
         throw std::runtime_error(std::string("replica bind/listen failed: ")+std::strerror(error));
     }
     shardkv::network::install_shutdown_handlers();
-    shardkv::network::TcpWorkerPool workers(8,120,[&log](int fd){handle_client(fd,log);});
+    shardkv::network::TcpWorkerPool workers(8,120,[&log,&tls_context,&tls_config,peer=std::string(peer_id)](int fd){handle_client(fd,log,tls_context.native_handle(),tls_config->ca_file,peer);});
     while(!shardkv::network::shutdown_requested) {
         pollfd ready{listener,POLLIN,0};
         const int result=::poll(&ready,1,200);
