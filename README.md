@@ -269,7 +269,9 @@ curl http://127.0.0.1:9108/metrics
 ```
 
 The metrics listener intentionally binds only to loopback. Use an authenticated
-local collector or reverse proxy if metrics must be scraped remotely.
+local collector or reverse proxy if metrics must be scraped remotely. Sample
+Prometheus scraping and alert rules are in [the observability guide](docs/observability.md)
+and the `observability/` directory.
 
 ## Certificate rotation and expiry monitoring
 
