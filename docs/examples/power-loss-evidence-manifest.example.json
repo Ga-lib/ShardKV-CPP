@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "run_id": "REPLACE-WITH-UNIQUE-RUN-ID",
+  "commit": "REPLACE-WITH-FULL-GIT-COMMIT-SHA",
+  "started_at_utc": "YYYY-MM-DDTHH:MM:SSZ",
+  "test_host": {
+    "hostname": "REPLACE",
+    "machine_id": "FROM-/etc/machine-id",
+    "storage_device": "/dev/REPLACE",
+    "filesystem": "REPLACE",
+    "mount_options": "REPLACE"
+  },
+  "witness": {"independent_host": "REPLACE-WITH-WITNESS-HOST"},
+  "abrupt_power_events": [
+    {"method": "REPLACE-WITH-PHYSICAL-CONTROLLER-ACTION", "controller_evidence": "controller/events.json", "recovery_verified": true},
+    {"method": "REPLACE-WITH-PHYSICAL-CONTROLLER-ACTION", "controller_evidence": "controller/events.json", "recovery_verified": true},
+    {"method": "REPLACE-WITH-PHYSICAL-CONTROLLER-ACTION", "controller_evidence": "controller/events.json", "recovery_verified": true}
+  ],
+  "acknowledged_writes_preserved": true,
+  "integrity_checks_passed": true,
+  "artifacts": [
+    {"path": "controller/events.json", "sha256": "REPLACE-WITH-64-CHAR-SHA256"},
+    {"path": "witness/acknowledged-writes.jsonl", "sha256": "REPLACE-WITH-64-CHAR-SHA256"},
+    {"path": "device/device-metadata.txt", "sha256": "REPLACE-WITH-64-CHAR-SHA256"},
+    {"path": "recovery/recovery.log", "sha256": "REPLACE-WITH-64-CHAR-SHA256"},
+    {"path": "recovery/integrity-checks.txt", "sha256": "REPLACE-WITH-64-CHAR-SHA256"}
+  ]
+}
