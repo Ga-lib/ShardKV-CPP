@@ -10,6 +10,8 @@
 - RaftNode role transitions persist self-votes, require a majority before leader promotion, and step down on higher-term responses.
 - The TCP Raft runtime elects a leader, replicates and commits a client write on a majority, commits with one follower unreachable, catches that follower up after endpoint restoration, and elects a replacement after the current leader is stopped.
 - Raft mTLS tests validate CA trust, certificate validity and key matching, node identity URI SANs, mutual certificate presentation, and all six peer RPCs including snapshot transfer. A peer certificate whose identity does not match the RPC's claimed node ID is rejected.
+- Gateway backend mTLS validates the CA chain and exactly one backend URI SAN against the routed node ID. Gateway TLS contexts can be atomically reloaded on SIGHUP; active handshakes retain their original context, and invalid replacement credentials leave the previous context active.
+- Gateway backend and client-facing server TLS contexts can load PEM CRLs and enable full-chain CRL checking. A configured but missing or unreadable CRL fails startup; CRLs are not fetched or refreshed automatically.
 
 - Process restart and WAL replay.
 - Exclusive advisory lock prevents two Engine instances from opening the same data directory concurrently; the lock is released on clean close and automatically by the OS after process exit.
@@ -33,9 +35,11 @@
 - The TCP Raft runtime elects a leader, commits writes on a majority, transfers snapshots to a lagging follower, resumes AppendEntries after installation, and elects a replacement after leader failure. Tests cover three-node snapshot catch-up and automatic leader snapshots. They do not constitute a formal Raft proof or exhaustive multi-host partition/packet-loss testing.
 - Client requests sent to followers are rejected; there is no automatic leader redirect or discovery protocol. Leader GET requests first require a committed current-term no-op and then a fresh quorum confirmation before reading. The read fails closed without a majority.
 - The older `shardkv-server` plus `LeaderOutbox` mode remains asynchronous single-writer replication. It uses mandatory mTLS with exact certificate node-ID validation and has no plaintext fallback. It does not provide Raft quorum semantics.
-- Raft RPC supports optional mutual TLS. When configured, peers must present CA-trusted certificates and their URI SAN identity must match the node ID claimed by the RPC. If all TLS environment variables are unset, Raft peer transport remains plaintext for development compatibility unless `SHARDKV_RAFT_REQUIRE_TLS=1` is set; that flag rejects startup without credentials. Partial configuration fails closed. The client TCP listener still has no TLS, client authentication, or authorization. Do not expose either listener to untrusted networks.
+- Raft RPC supports optional mutual TLS. When configured, peers must present CA-trusted certificates and their URI SAN identity must match the node ID claimed by the RPC. If all TLS environment variables are unset, Raft peer transport remains plaintext for development compatibility unless `SHARDKV_RAFT_REQUIRE_TLS=1` is set; that flag rejects startup without credentials. Partial configuration fails closed. The client-facing server TLS context currently loads certificates and CRLs only at startup; restart the storage/Raft server after certificate renewal or CRL updates.
 - No distributed transactions, multi-key atomicity, cross-shard ordering, online rebalancing, or dual-write membership handoff.
-- No encryption at rest, production SLO, multi-host chaos test suite, or physical power-loss certification.
+- Engine WAL and snapshot encryption still use the legacy single `SHARDKV_WAL_KEY_FILE`; multi-key IDs and automatic Engine WAL/snapshot rotation are not yet implemented. ReplicaLog, Raft persistent stores, outbox, and backup keyrings have separate key dependencies.
+- Cluster backups are currently per-node offline signed/encrypted backups. There is no cluster coordinator that freezes all Raft nodes at one committed index, creates a signed cluster manifest, and verifies a complete multi-node restore.
+- No production SLO, sustained multi-host chaos test suite, or physical power-loss certification.
 
 ## Operating modes
 
