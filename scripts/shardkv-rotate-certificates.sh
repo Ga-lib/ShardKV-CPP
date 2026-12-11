@@ -74,7 +74,7 @@ while IFS=, read -r node_id target cert_dir extra || [[ -n "${node_id:-}" ]]; do
       if ! cmp -s '$cert_dir/crl.pem.next' '$cert_dir/crl.pem'; then
         mv -f '$cert_dir/crl.pem.next' '$cert_dir/crl.pem'; changed=1
       else rm -f '$cert_dir/crl.pem.next'; fi
-      if test "$changed" -eq 1; then
+      if test "\$changed" -eq 1; then
         systemctl kill --signal=HUP --kill-whom=main '$service'
         echo TRUST_UPDATED
       else
