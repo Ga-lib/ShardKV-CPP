@@ -236,6 +236,8 @@ def main():
                         help="isolate one follower with iptables, commit on the majority, then verify catch-up (requires root)")
     parser.add_argument("--crash-leader", action="store_true",
                         help="use SIGKILL rather than graceful shutdown for the failover phase")
+    parser.add_argument("--skip-live-snapshot", action="store_true",
+                        help="skip live snapshot export/backup checks when running under severe network impairment")
     args = parser.parse_args()
     if args.operations < 2 or args.startup_timeout <= 0:
         parser.error("--operations must be >= 2 and startup timeout must be positive")
@@ -318,72 +320,73 @@ def main():
                 f"latency_us_p99={percentile(samples_us, 0.99):.1f} "
                 f"measured_operation_latency_sum_seconds={elapsed_s:.3f} "
                 f"benchmark_scope=three_node_raft_loopback")
-            # Force a cluster-wide snapshot at one committed NOOP barrier.
-            bundle = root / "live-snapshot-bundle"
-            snapshot_reply = admin_command(current, f"LIVE_SNAPSHOT {bundle}")
-            if not snapshot_reply.startswith("OK snapshot_index="):
-                raise RuntimeError(f"live cluster snapshot failed: {snapshot_reply}")
-            snapshot_index = int(snapshot_reply.split("snapshot_index=", 1)[1].split()[0])
-            metadata = (bundle / "snapshot.meta").read_text(encoding="utf-8")
-            if f"last_included_index={snapshot_index}" not in metadata or not (bundle / "raft-snapshot.bin").is_file():
-                raise RuntimeError("live snapshot bundle is missing its barrier metadata or snapshot payload")
-            for node in nodes:
-                if not (node["directory"] / "raft-snapshot.bin").is_file():
-                    raise RuntimeError(f"node {node['id']} did not persist the cluster snapshot")
-                status = admin_status(node)
-                fields = dict(item.split("=", 1) for item in status.split()[1:] if "=" in item)
-                if int(fields.get("last_applied", "0")) < snapshot_index:
-                    raise RuntimeError(f"node {node['id']} did not apply the live snapshot barrier")
-            print(f"live_snapshot=passed barrier_index={snapshot_index} nodes=3")
-            if args.backup_binary:
-                backup_binary = os.path.abspath(args.backup_binary)
-                if not os.path.isfile(backup_binary):
-                    raise RuntimeError("backup binary does not exist: " + backup_binary)
-                signing_private = root / "backup-signing-private.pem"
-                signing_public = root / "backup-signing-public.pem"
-                backup_key = root / "backup-encryption.key"
-                subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519",
-                                "-out", str(signing_private)], check=True)
-                subprocess.run(["openssl", "pkey", "-in", str(signing_private),
-                                "-pubout", "-out", str(signing_public)], check=True)
-                os.chmod(signing_private, 0o600)
-                backup_key.write_bytes(os.urandom(32))
-                os.chmod(backup_key, 0o600)
-                archive = root / "live-snapshot-archive"
-                restored_bundle = root / "restored-live-snapshot"
-                subprocess.run([backup_binary, "create", str(bundle), str(archive),
-                                "--signing-key", str(signing_private),
-                                "--encryption-key", str(backup_key)], check=True)
-                subprocess.run([backup_binary, "verify", str(archive),
-                                "--trusted-key", str(signing_public),
-                                "--encryption-key", str(backup_key)], check=True)
-                subprocess.run([backup_binary, "restore", str(archive), str(restored_bundle),
-                                "--trusted-key", str(signing_public),
-                                "--encryption-key", str(backup_key)], check=True)
-                if not (restored_bundle / "raft-snapshot.bin").is_file() or not (restored_bundle / "snapshot.meta").is_file():
-                    raise RuntimeError("signed live snapshot restore is missing required files")
-                print("live_backup=passed signed=1 encrypted=1 verified=1 restored=1")
-                if args.admin_binary:
-                    admin_binary = os.path.abspath(args.admin_binary)
-                    if not os.path.isfile(admin_binary):
-                        raise RuntimeError("admin binary does not exist: " + admin_binary)
-                    wrapper_bundle = root / "live-wrapper-bundle"
-                    wrapper_archive = root / "live-wrapper-archive"
-                    subprocess.run([
-                        "bash", "scripts/shardkv-live-cluster-backup.sh",
-                        str(current["directory"]), str(wrapper_bundle), str(wrapper_archive),
-                        admin_binary, backup_binary, str(signing_private), str(backup_key)
-                    ], check=True)
-                    subprocess.run([backup_binary, "verify", str(wrapper_archive),
+            if not args.skip_live_snapshot:
+                # Force a cluster-wide snapshot at one committed NOOP barrier.
+                bundle = root / "live-snapshot-bundle"
+                snapshot_reply = admin_command(current, f"LIVE_SNAPSHOT {bundle}")
+                if not snapshot_reply.startswith("OK snapshot_index="):
+                    raise RuntimeError(f"live cluster snapshot failed: {snapshot_reply}")
+                snapshot_index = int(snapshot_reply.split("snapshot_index=", 1)[1].split()[0])
+                metadata = (bundle / "snapshot.meta").read_text(encoding="utf-8")
+                if f"last_included_index={snapshot_index}" not in metadata or not (bundle / "raft-snapshot.bin").is_file():
+                    raise RuntimeError("live snapshot bundle is missing its barrier metadata or snapshot payload")
+                for node in nodes:
+                    if not (node["directory"] / "raft-snapshot.bin").is_file():
+                        raise RuntimeError(f"node {node['id']} did not persist the cluster snapshot")
+                    status = admin_status(node)
+                    fields = dict(item.split("=", 1) for item in status.split()[1:] if "=" in item)
+                    if int(fields.get("last_applied", "0")) < snapshot_index:
+                        raise RuntimeError(f"node {node['id']} did not apply the live snapshot barrier")
+                print(f"live_snapshot=passed barrier_index={snapshot_index} nodes=3")
+                if args.backup_binary:
+                    backup_binary = os.path.abspath(args.backup_binary)
+                    if not os.path.isfile(backup_binary):
+                        raise RuntimeError("backup binary does not exist: " + backup_binary)
+                    signing_private = root / "backup-signing-private.pem"
+                    signing_public = root / "backup-signing-public.pem"
+                    backup_key = root / "backup-encryption.key"
+                    subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519",
+                                    "-out", str(signing_private)], check=True)
+                    subprocess.run(["openssl", "pkey", "-in", str(signing_private),
+                                    "-pubout", "-out", str(signing_public)], check=True)
+                    os.chmod(signing_private, 0o600)
+                    backup_key.write_bytes(os.urandom(32))
+                    os.chmod(backup_key, 0o600)
+                    archive = root / "live-snapshot-archive"
+                    restored_bundle = root / "restored-live-snapshot"
+                    subprocess.run([backup_binary, "create", str(bundle), str(archive),
+                                    "--signing-key", str(signing_private),
+                                    "--encryption-key", str(backup_key)], check=True)
+                    subprocess.run([backup_binary, "verify", str(archive),
                                     "--trusted-key", str(signing_public),
                                     "--encryption-key", str(backup_key)], check=True)
-                    wrapper_restore = root / "live-wrapper-restore"
-                    subprocess.run([backup_binary, "restore", str(wrapper_archive), str(wrapper_restore),
+                    subprocess.run([backup_binary, "restore", str(archive), str(restored_bundle),
                                     "--trusted-key", str(signing_public),
                                     "--encryption-key", str(backup_key)], check=True)
-                    if not (wrapper_restore / "raft-snapshot.bin").is_file():
-                        raise RuntimeError("live backup wrapper restore is missing the snapshot payload")
-                    print("live_backup_wrapper=passed signed=1 encrypted=1 restored=1")
+                    if not (restored_bundle / "raft-snapshot.bin").is_file() or not (restored_bundle / "snapshot.meta").is_file():
+                        raise RuntimeError("signed live snapshot restore is missing required files")
+                    print("live_backup=passed signed=1 encrypted=1 verified=1 restored=1")
+                    if args.admin_binary:
+                        admin_binary = os.path.abspath(args.admin_binary)
+                        if not os.path.isfile(admin_binary):
+                            raise RuntimeError("admin binary does not exist: " + admin_binary)
+                        wrapper_bundle = root / "live-wrapper-bundle"
+                        wrapper_archive = root / "live-wrapper-archive"
+                        subprocess.run([
+                            "bash", "scripts/shardkv-live-cluster-backup.sh",
+                            str(current["directory"]), str(wrapper_bundle), str(wrapper_archive),
+                            admin_binary, backup_binary, str(signing_private), str(backup_key)
+                        ], check=True)
+                        subprocess.run([backup_binary, "verify", str(wrapper_archive),
+                                        "--trusted-key", str(signing_public),
+                                        "--encryption-key", str(backup_key)], check=True)
+                        wrapper_restore = root / "live-wrapper-restore"
+                        subprocess.run([backup_binary, "restore", str(wrapper_archive), str(wrapper_restore),
+                                        "--trusted-key", str(signing_public),
+                                        "--encryption-key", str(backup_key)], check=True)
+                        if not (wrapper_restore / "raft-snapshot.bin").is_file():
+                            raise RuntimeError("live backup wrapper restore is missing the snapshot payload")
+                        print("live_backup_wrapper=passed signed=1 encrypted=1 restored=1")
 
             # Exercise the real HTTP probes and Prometheus scrape on every node.
             for node in nodes:
