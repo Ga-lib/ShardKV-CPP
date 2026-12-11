@@ -12,7 +12,7 @@ failed=0
 metrics_file="${SHARDKV_TLS_METRICS_FILE:-}"
 
 check_cert() {
-  local identity="$1" path="$2" ca="$3" expiry epoch trusted=0
+  local identity="$1" path="$2" ca="$3" crl="$4" expiry epoch trusted=0
   if [[ ! -r "$path" ]]; then
     printf 'shardkv_tls_certificate_valid{identity="%s"} 0\n' "$identity"
     printf 'shardkv_tls_certificate_expiring_soon{identity="%s"} 1\n' "$identity"
@@ -25,7 +25,7 @@ check_cert() {
     failed=1
     return
   fi
-  if [[ -r "$ca" ]] && openssl verify -CAfile "$ca" "$path" >/dev/null 2>&1; then
+  if [[ -r "$ca" && -r "$crl" ]] && openssl verify -crl_check -CAfile "$ca" -CRLfile "$crl" "$path" >/dev/null 2>&1; then
     trusted=1
   fi
   local valid=0
@@ -67,11 +67,11 @@ trap 'rm -f "$tmp"' EXIT
 exec 3>&1
 exec 1>"$tmp"
 if [[ -n "${SHARDKV_RAFT_TLS_CERT:-}" || -n "${SHARDKV_RAFT_TLS_CRL:-}" ]]; then
-  check_cert raft_peer "${SHARDKV_RAFT_TLS_CERT:-}" "${SHARDKV_RAFT_TLS_CA:-}"
+  check_cert raft_peer "${SHARDKV_RAFT_TLS_CERT:-}" "${SHARDKV_RAFT_TLS_CA:-}" "${SHARDKV_RAFT_TLS_CRL:-}"
   check_crl raft_peer "${SHARDKV_RAFT_TLS_CRL:-}" "${SHARDKV_RAFT_TLS_CA:-}"
 fi
 if [[ -n "${SHARDKV_CLIENT_TLS_CERT:-}" || -n "${SHARDKV_CLIENT_TLS_CRL:-}" ]]; then
-  check_cert client_listener "${SHARDKV_CLIENT_TLS_CERT:-}" "${SHARDKV_CLIENT_TLS_CA:-}"
+  check_cert client_listener "${SHARDKV_CLIENT_TLS_CERT:-}" "${SHARDKV_CLIENT_TLS_CA:-}" "${SHARDKV_CLIENT_TLS_CRL:-}"
   check_crl client_listener "${SHARDKV_CLIENT_TLS_CRL:-}" "${SHARDKV_CLIENT_TLS_CA:-}"
 fi
 exec 1>&3
