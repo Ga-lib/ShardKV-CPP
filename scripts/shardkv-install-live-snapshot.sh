@@ -33,6 +33,23 @@ actual=$(sort "$tmp")
 }
 
 # Preflight every target before copying any part of the snapshot.
+# Restores are intentionally destructive and require stopped services and
+# genuinely empty data directories on every target.
+while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
+  [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
+  ssh "$target" "set -eu
+    if systemctl is-active --quiet '$service'; then
+      echo 'refusing live snapshot install while $service is active' >&2
+      exit 1
+    fi
+    test -d '$data_dir' || { echo 'target data directory must already exist' >&2; exit 1; }
+    if find '$data_dir' -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+      echo 'target data directory must be empty before snapshot restore' >&2
+      exit 1
+    fi"
+done <"$nodes"
+
+# Stage the complete payload on every node before publishing any node.
 while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
   [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
   scp "$snapshot" "$target:$data_dir/raft-snapshot.bin.next"
@@ -43,6 +60,10 @@ done <"$nodes"
 while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
   [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
   ssh "$target" "set -eu
+    if systemctl is-active --quiet '$service'; then
+      echo 'refusing to publish snapshot while $service is active' >&2
+      exit 1
+    fi
     chmod 600 '$data_dir/raft-snapshot.bin.next'
     chmod 600 '$data_dir/snapshot.meta.next'
     mv -f '$data_dir/raft-snapshot.bin.next' '$data_dir/raft-snapshot.bin'
