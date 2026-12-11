@@ -327,17 +327,20 @@ int main(int argc,char**argv){
         runtime.start();
         LocalAdminSocket admin_socket(directory/"raft-admin.sock");
         const int listener=::socket(AF_INET,SOCK_STREAM,0);if(listener<0)throw std::runtime_error("client socket creation failed");
+        const int metrics_listener=create_metrics_listener();
         int reuse=1;(void)::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
         sockaddr_in address{};address.sin_family=AF_INET;// Plaintext development mode is loopback-only; configured mTLS may bind externally.
         address.sin_addr.s_addr=htonl(client_tls?INADDR_ANY:INADDR_LOOPBACK);address.sin_port=htons(client_port);
         if(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0||::listen(listener,128)<0){auto error=errno;::close(listener);throw std::runtime_error(std::string("client bind/listen failed: ")+std::strerror(error));}
-        std::cout<<"ShardKV Raft node "<<node_id<<" client="<<client_port<<" raft="<<runtime.listen_port()<<" admin="<<(directory/"raft-admin.sock")<<std::endl;
+        std::cout<<"ShardKV Raft node "<<node_id<<" client="<<client_port<<" raft="<<runtime.listen_port()<<" admin="<<(directory/"raft-admin.sock");
+        if(metrics_listener>=0)std::cout<<" metrics=127.0.0.1:"<<std::getenv("SHARDKV_METRICS_PORT");
+        std::cout<<std::endl;
         shardkv::network::TcpWorkerPool workers(16,256,[&](int fd){
             serve_client(fd,engine,runtime,client_tls.get());
         });
         while(!shardkv::network::shutdown_requested){
-            pollfd ready[2]{{listener,POLLIN,0},{admin_socket.fd(),POLLIN,0}};
-            const int rc=::poll(ready,2,200);
+            pollfd ready[3]{{listener,POLLIN,0},{admin_socket.fd(),POLLIN,0},{metrics_listener,POLLIN,0}};
+            const int rc=::poll(ready,metrics_listener>=0?3:2,200);
             if(rc<0){if(errno==EINTR)continue;auto error=errno;::close(listener);throw std::runtime_error(std::string("client poll failed: ")+std::strerror(error));}
             if(reload_requested) {
                 reload_requested=0;
@@ -359,6 +362,10 @@ int main(int argc,char**argv){
                 }
             }
             if(rc==0)continue;
+            if(metrics_listener>=0&&(ready[2].revents&POLLIN)) {
+                const int metrics_client=::accept(metrics_listener,nullptr,nullptr);
+                if(metrics_client>=0)serve_metrics(metrics_client,runtime);
+            }
             if(ready[1].revents&POLLIN)
                 admin_socket.serve_one(node_id,runtime,configurations,peers);
             if(!(ready[0].revents&POLLIN)){
@@ -372,7 +379,7 @@ int main(int argc,char**argv){
                 ::close(client);
             }
         }
-        ::close(listener);workers.stop();runtime.stop();
+        ::close(listener);if(metrics_listener>=0)::close(metrics_listener);workers.stop();runtime.stop();
     }catch(const std::exception&e){std::cerr<<"fatal: "<<e.what()<<'\n';return 1;}
     return 0;
 }
