@@ -189,6 +189,14 @@ std::uint64_t RaftClusterRuntime::create_live_snapshot_bundle(
         if(closed<0)throw std::system_error(close_error,std::generic_category(),"close live snapshot export");
     };
     try {
+        // The signed backup utility treats this as a node data-directory image
+        // and takes its normal Engine lock. The live snapshot itself is the
+        // recovery source; this empty Engine directory is only the container.
+        const auto engine_directory=staging/"engine";
+        if(!std::filesystem::create_directory(engine_directory))
+            throw std::runtime_error("cannot create live snapshot Engine container directory");
+        if(::chmod(engine_directory.c_str(),0700)<0)
+            throw std::system_error(errno,std::generic_category(),"restrict live snapshot Engine container permissions");
         const auto exported_snapshot=staging/"raft-snapshot.bin";
         std::filesystem::copy_file(snapshots_.path(),exported_snapshot);
         if(::chmod(exported_snapshot.c_str(),0600)<0)
