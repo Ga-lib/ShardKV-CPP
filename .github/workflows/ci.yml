@@ -30,7 +30,7 @@ jobs:
       - name: Benchmark smoke test
         run: ./build/shardkv-benchmark 10000 2
       - name: Three-node Raft benchmark and failover smoke test
-        run: python3 benchmarks/raft_cluster_benchmark.py --binary ./build/shardkv-raft-node --operations 20 --failover
+        run: python3 benchmarks/raft_cluster_benchmark.py --binary ./build/shardkv-raft-node --backup-binary ./build/shardkv-backup --operations 20 --failover
 
   sanitizers:
     runs-on: ubuntu-latest
@@ -62,11 +62,11 @@ jobs:
           sudo tc qdisc add dev lo root netem delay 10ms 3ms loss 1%
           trap 'sudo tc qdisc del dev lo root 2>/dev/null || true' EXIT
           sudo python3 benchmarks/raft_cluster_benchmark.py \
-            --binary ./build/shardkv-raft-node --operations 40 \
+            --binary ./build/shardkv-raft-node --backup-binary ./build/shardkv-backup --operations 40 \
             --failover --crash-leader
           sudo tc qdisc del dev lo root
       - name: Exercise follower network partition and catch-up
         run: |
           sudo python3 benchmarks/raft_cluster_benchmark.py \
-            --binary ./build/shardkv-raft-node --operations 20 \
+            --binary ./build/shardkv-raft-node --backup-binary ./build/shardkv-backup --operations 20 \
             --partition-follower
