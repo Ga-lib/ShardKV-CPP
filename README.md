@@ -258,8 +258,9 @@ running services and non-empty data directories.
 
 Set `SHARDKV_METRICS_PORT=9108` on a Raft node to enable a loopback-only HTTP
 listener. It exposes `/healthz`, `/readyz`, and `/metrics`. Readiness requires
-a known leader and zero committed apply lag. Metrics include term, leader
-status, commit index, last-applied index, apply lag, and peer count.
+a known leader and zero committed apply lag. Metrics include process uptime,
+term, leader status, commit index, last-applied index, apply lag, peer count,
+client request/error counters, and cumulative request-latency histogram buckets.
 
 ```bash
 curl http://127.0.0.1:9108/healthz
