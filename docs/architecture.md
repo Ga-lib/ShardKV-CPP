@@ -26,7 +26,7 @@ Voter membership is stored as stable or joint configuration. A committed configu
 
 ## Raft transport and security boundary
 
-Set `SHARDKV_RAFT_TLS_CA`, `SHARDKV_RAFT_TLS_CERT`, and `SHARDKV_RAFT_TLS_KEY` on every Raft node to enable mTLS. Each node requires its own CA-signed certificate with URI SAN `spiffe://shardkv/raft/node/<node-id>`; the private key must be owned by the service user and have no group/other permissions. The three variables are all-or-none. If all are absent, plaintext peer transport remains enabled for local development compatibility unless `SHARDKV_RAFT_REQUIRE_TLS=1` is set. This flag makes the node refuse startup without complete mTLS credentials and should be set on every production node. Do not expose plaintext Raft ports to untrusted networks.
+Set `SHARDKV_REPLICA_TLS_CA`, `SHARDKV_REPLICA_TLS_CERT`, and `SHARDKV_REPLICA_TLS_KEY` on every Raft node to enable mTLS. Each node requires its own CA-signed certificate with URI SAN `spiffe://shardkv/raft/node/<node-id>`; the private key must be owned by the service user and have no group/other permissions. The three variables are all-or-none. If all are absent, plaintext peer transport remains enabled for local development compatibility unless `SHARDKV_RAFT_REQUIRE_TLS=1` is set. This flag makes the node refuse startup without complete mTLS credentials and should be set on every production node. Do not expose plaintext Raft ports to untrusted networks.
 
 The Raft peer transport and legacy ReplicaLog transport use mTLS when configured; the legacy ReplicaLog transport is mandatory mTLS-only. The separate standalone client TCP listener has no client authentication or TLS. Storage encryption is configured independently. The local admin socket is a host-local trust boundary, not remote authorization. Deploy behind a trusted network boundary until those capabilities are implemented.
 
@@ -34,8 +34,8 @@ The Raft peer transport and legacy ReplicaLog transport use mTLS when configured
 
 The ReplicaLog TCP listener and sender require mutual TLS on every connection.
 They reuse the node certificate configuration in
-`SHARDKV_RAFT_TLS_CA`, `SHARDKV_RAFT_TLS_CERT`, and
-`SHARDKV_RAFT_TLS_KEY`. Set `SHARDKV_REPLICA_NODE_ID` to the local
+`SHARDKV_REPLICA_TLS_CA`, `SHARDKV_REPLICA_TLS_CERT`, and
+`SHARDKV_REPLICA_TLS_KEY`. Set `SHARDKV_REPLICA_NODE_ID` to the local
 certificate's node ID and `SHARDKV_REPLICA_PEER_ID` to the exact authorized
 remote node ID. Certificates must chain to the configured CA and contain the
 URI SAN `spiffe://shardkv/raft/node/<node-id>`. The sender verifies the
