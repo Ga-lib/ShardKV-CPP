@@ -33,6 +33,8 @@ openssl genpkey -algorithm ED25519 -out "$tmp/signing-private.pem" >/dev/null 2>
 openssl pkey -in "$tmp/signing-private.pem" -pubout -out "$tmp/signing-public.pem" >/dev/null 2>&1
 head -c 32 /dev/zero > "$tmp/encryption.key"
 chmod 600 "$tmp/signing-private.pem" "$tmp/encryption.key"
+mkdir -p "$tmp/backup-keyring"
+chmod 700 "$tmp/backup-keyring"
 
 mkdir -p "$tmp/node-a/engine" "$tmp/node-b/engine"
 printf 'node-a,%s\nnode-b,%s\n' "$tmp/node-a" "$tmp/node-b" > "$tmp/nodes.csv"
@@ -57,6 +59,13 @@ bash scripts/shardkv-cluster-backup.sh verify "$tmp/cluster" \
 bash scripts/shardkv-cluster-backup.sh restore "$tmp/cluster" "$tmp/restored" \
   --trusted-key "$tmp/signing-public.pem" --encryption-key "$tmp/encryption.key"
 [[ -f "$tmp/restored/node-a/restored-payload" && -f "$tmp/restored/node-b/restored-payload" ]]
+
+# Historical backup generations can be verified and restored through the keyring path.
+bash scripts/shardkv-cluster-backup.sh verify "$tmp/cluster" \\
+  --trusted-key "$tmp/signing-public.pem" --keyring "$tmp/backup-keyring"
+bash scripts/shardkv-cluster-backup.sh restore "$tmp/cluster" "$tmp/restored-keyring" \\
+  --trusted-key "$tmp/signing-public.pem" --keyring "$tmp/backup-keyring"
+[[ -f "$tmp/restored-keyring/node-a/restored-payload" && -f "$tmp/restored-keyring/node-b/restored-payload" ]]
 
 printf 'tamper\n' >> "$tmp/cluster/CLUSTER-MANIFEST"
 if bash scripts/shardkv-cluster-backup.sh verify "$tmp/cluster" \
