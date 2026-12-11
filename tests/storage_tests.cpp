@@ -1532,6 +1532,54 @@ void test_resumable_snapshot_staging(const std::filesystem::path& root) {
         bool absent=false;try{(void)recovered.status();}catch(const std::runtime_error&){absent=true;}
         require(absent,"completed transfer staging files must be cleaned up");
     }
+    {
+        // Snapshot transfer progress checkpoints are encrypted and authenticated
+        // when the storage keyring is enabled.
+        const auto keyring_path=root/"transfer-metadata-keyring.conf";
+        {
+            std::ofstream ring(keyring_path,std::ios::trunc);
+            ring<<"active=transfer-key\ntransfer-key="<<std::string(64,'1')<<"\n";
+            ring.close();
+            if(!ring||::chmod(keyring_path.c_str(),S_IRUSR|S_IWUSR)<0)
+                throw std::runtime_error("create transfer metadata keyring");
+        }
+        const char* prior_key=std::getenv("SHARDKV_WAL_KEY_FILE");
+        const char* prior_ring=std::getenv("SHARDKV_WAL_KEYRING_FILE");
+        const bool had_key=prior_key&&*prior_key,had_ring=prior_ring&&*prior_ring;
+        const std::string saved_key=had_key?prior_key:"",saved_ring=had_ring?prior_ring:"";
+        if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0||
+           ::setenv("SHARDKV_WAL_KEYRING_FILE",keyring_path.c_str(),1)<0)
+            throw std::runtime_error("enable transfer metadata encryption");
+        const auto encrypted_path=root/"encrypted-resumable-snapshot.bin";
+        const std::vector<std::uint8_t> data{'m','e','t','a'};
+        {
+            RaftSnapshotTransferStore staging(encrypted_path);
+            const auto sum=checksum(data);
+            (void)staging.begin("encrypted-transfer",3,2,data.size(),sum);
+            (void)staging.append("encrypted-transfer",0,data);
+        }
+        {
+            std::ifstream metadata(encrypted_path.string()+".incoming.meta",std::ios::binary);
+            std::array<std::uint8_t,8> magic{};
+            metadata.read(reinterpret_cast<char*>(magic.data()),static_cast<std::streamsize>(magic.size()));
+            const std::array<std::uint8_t,8> expected{'S','K','V','T','R','N','1',0};
+            require(metadata.gcount()==static_cast<std::streamsize>(magic.size())&&magic==expected,
+                    "snapshot transfer checkpoints must use encrypted key-ID envelopes");
+        }
+        {
+            RaftSnapshotTransferStore recovered(encrypted_path);
+            require(recovered.status().durable_offset==data.size(),
+                    "encrypted snapshot transfer metadata must recover its authenticated offset");
+        }
+        (void)::unsetenv("SHARDKV_WAL_KEYRING_FILE");
+        (void)::unsetenv("SHARDKV_WAL_KEY_FILE");
+        bool missing_key_rejected=false;
+        try { RaftSnapshotTransferStore invalid(encrypted_path); }
+        catch(const std::runtime_error&) { missing_key_rejected=true; }
+        require(missing_key_rejected,"encrypted transfer checkpoints must reject recovery without their key");
+        if(had_key)(void)::setenv("SHARDKV_WAL_KEY_FILE",saved_key.c_str(),1);
+        if(had_ring)(void)::setenv("SHARDKV_WAL_KEYRING_FILE",saved_ring.c_str(),1);
+    }
 }
 
 
