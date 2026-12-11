@@ -66,14 +66,14 @@ jobs:
         run: cmake --build build --parallel 2
       - name: Exercise delay, packet loss, and SIGKILL leader recovery
         run: |
-          sudo tc qdisc add dev lo root netem delay 5ms 2ms loss 0.5%
+          sudo tc qdisc add dev lo root netem delay 5ms 2ms loss 0.5% reorder 0.1% 50%
           trap 'sudo tc qdisc del dev lo root 2>/dev/null || true' EXIT
           sudo python3 benchmarks/raft_cluster_benchmark.py \
-            --binary ./build/shardkv-raft-node --backup-binary ./build/shardkv-backup --admin-binary ./build/shardkv-raft-admin --operations 40 \
-            --failover --crash-leader
+            --binary ./build/shardkv-raft-node --backup-binary ./build/shardkv-backup --admin-binary ./build/shardkv-raft-admin --operations 500 \
+            --partition-follower --failover --crash-leader
           sudo tc qdisc del dev lo root
-      - name: Exercise follower network partition and catch-up
+      - name: Repeat follower partition and live-snapshot fail-closed checks
         run: |
           sudo python3 benchmarks/raft_cluster_benchmark.py \
-            --binary ./build/shardkv-raft-node --backup-binary ./build/shardkv-backup --admin-binary ./build/shardkv-raft-admin --operations 20 \
+            --binary ./build/shardkv-raft-node --backup-binary ./build/shardkv-backup --admin-binary ./build/shardkv-raft-admin --operations 100 \
             --partition-follower
