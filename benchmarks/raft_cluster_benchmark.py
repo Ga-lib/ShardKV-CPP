@@ -85,13 +85,20 @@ def request(port, command, timeout=3.0, host="127.0.0.1"):
 
 
 def partition_follower(node, block):
-    """Drop new Raft TCP connections to one node; requires root/iptables."""
+    """Isolate one loopback peer in both directions; requires root/iptables."""
     action = "-I" if block else "-D"
     rules = [
         ("INPUT", "-i", "lo", "-s", node["host"]),
         ("OUTPUT", "-o", "lo", "-d", node["host"]),
     ]
     applied = []
+    if block:
+        if node["process"].poll() is not None:
+            raise RuntimeError(f"cannot isolate exited follower {node['id']}")
+        # Loopback aliases can share a source address for locally originated
+        # connections. Pause this one process as well as dropping packets, so
+        # it cannot continue campaigning while its peer path is filtered.
+        os.kill(node["process"].pid, signal.SIGSTOP)
     try:
         for chain, interface_flag, interface, address_flag, address in rules:
             command = ["iptables", action, chain, interface_flag, interface,
@@ -106,6 +113,11 @@ def partition_follower(node, block):
                      address_flag, address, "-j", "DROP"],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         raise
+    finally:
+        if not block:
+            # Always resume the process, even if a firewall rule could not be
+            # removed, so a failed cleanup does not strand a stopped node.
+            os.kill(node["process"].pid, signal.SIGCONT)
 
 def admin_command(node, command):
     path = node["directory"] / "raft-admin.sock"
