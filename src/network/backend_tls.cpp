@@ -83,7 +83,7 @@ BackendTlsContext::BackendTlsContext(const BackendTlsConfig& config) {
 void verify_backend_identity(SSL* session,const std::string& expected_node_id) {
     if(!session||expected_node_id.empty()||SSL_get_verify_result(session)!=X509_V_OK)
         throw std::runtime_error("gateway backend certificate chain validation failed");
-    std::unique_ptr<X509,decltype(&X509_free)> cert(SSL_get1_peer_certificate(session),X509_free);
+    std::unique_ptr<X509,decltype(&X509_free)> cert(SSL_get_peer_certificate(session),X509_free);
     if(!cert) throw std::runtime_error("gateway backend did not present a certificate");
     GENERAL_NAMES* raw=static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert.get(),NID_subject_alt_name,nullptr,nullptr));
     if(!raw) throw std::runtime_error("gateway backend certificate must contain a URI SAN");
