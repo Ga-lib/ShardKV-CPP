@@ -20,7 +20,8 @@ inline bool environment_is_one(const char* name) {
 
 inline bool storage_encryption_key_configured() {
     const char* value = std::getenv("SHARDKV_WAL_KEY_FILE");
-    return value && *value;
+    const char* keyring = std::getenv("SHARDKV_WAL_KEYRING_FILE");
+    return (value && *value) || (keyring && *keyring);
 }
 
 } // namespace shardkv::network
