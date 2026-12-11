@@ -27,7 +27,7 @@ void readable_file(const std::filesystem::path& path,const char* label) {
 }
 void check_private_key_file(const std::filesystem::path& path) {
     struct stat st{};
-    if(::stat(path.c_str(),&st)!=0||!S_ISREG(st.st_mode)||st.st_uid!=::geteuid()||
+    if(::lstat(path.c_str(),&st)!=0||!S_ISREG(st.st_mode)||st.st_uid!=::geteuid()||
        (st.st_mode&0077)!=0||st.st_nlink!=1||::access(path.c_str(),R_OK)!=0)
         throw std::invalid_argument("gateway backend TLS private key must be owned by this user, mode 0600 or stricter, and have one hard link");
 }
