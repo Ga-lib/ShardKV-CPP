@@ -73,6 +73,19 @@ def request(port, command, timeout=3.0):
         return data.decode().strip()
 
 
+def metrics_request(port, path):
+    with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+        sock.settimeout(2.0)
+        sock.sendall(f"GET {path} HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n".encode())
+        chunks = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return b"".join(chunks).decode(errors="replace")
+
+
 def parse_info(line):
     if not line.startswith("INFO "):
         raise RuntimeError("unexpected INFO response: " + line)
@@ -154,11 +167,13 @@ def main():
                 "id": f"bench-{index}",
                 "client": None,
                 "raft": None,
+                "metrics": None,
                 "directory": root / f"node-{index}",
                 "log": root / f"node-{index}.log",
             })
             nodes[-1]["client"], port_reservations[nodes[-1]["client"]] = reserve_port()
             nodes[-1]["raft"], port_reservations[nodes[-1]["raft"]] = reserve_port()
+            nodes[-1]["metrics"], port_reservations[nodes[-1]["metrics"]] = reserve_port()
         for node in nodes:
             peers = [f'{peer["id"]}@127.0.0.1:{peer["raft"]}'
                      for peer in nodes if peer is not node]
@@ -167,9 +182,12 @@ def main():
             log_file = open(node["log"], "w", encoding="utf-8")
             port_reservations.pop(node["client"]).close()
             port_reservations.pop(node["raft"]).close()
+            port_reservations.pop(node["metrics"]).close()
+            node_env = dict(tls_environments[node["id"]])
+            node_env["SHARDKV_METRICS_PORT"] = str(node["metrics"])
             node["process"] = subprocess.Popen(
                 command, stdout=log_file, stderr=subprocess.STDOUT,
-                env=tls_environments[node["id"]])
+                env=node_env)
             node["log_file"] = log_file
 
         samples_us = []
@@ -203,6 +221,18 @@ def main():
                 f"latency_us_p99={percentile(samples_us, 0.99):.1f} "
                 f"measured_operation_latency_sum_seconds={elapsed_s:.3f} "
                 f"benchmark_scope=three_node_raft_loopback")
+            # Exercise the real HTTP probes and Prometheus scrape on every node.
+            for node in nodes:
+                health = metrics_request(node["metrics"], "/healthz")
+                ready = metrics_request(node["metrics"], "/readyz")
+                metrics = metrics_request(node["metrics"], "/metrics")
+                if "200 OK" not in health.split("\\r\\n", 1)[0] or not health.endswith("ok\\n"):
+                    raise RuntimeError(f"health endpoint failed on {node['id']}: {health[:500]}")
+                if "200 OK" not in ready.split("\\r\\n", 1)[0] or not ready.endswith("ready\\n"):
+                    raise RuntimeError(f"readiness endpoint failed on {node['id']}: {ready[:500]}")
+                if "shardkv_raft_commit_index " not in metrics or "shardkv_raft_apply_lag " not in metrics:
+                    raise RuntimeError(f"Prometheus metrics missing on {node['id']}: {metrics[:1000]}")
+            print("observability=passed healthz=3/3 readyz=3/3 prometheus=3/3")
             if args.failover:
                 old_leader = current
                 old_leader["process"].terminate()
