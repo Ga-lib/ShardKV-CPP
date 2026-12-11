@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import pathlib
+import subprocess
 import sys
 
 
@@ -22,6 +23,31 @@ def load_bundle(root):
     if data.get("schema_version") != 1:
         fail("schema_version must be 1")
     return data
+
+
+def verify_manifest_signature(root, manifest_path, signature_path, public_key_path, expected_fingerprint):
+    public_key_path = public_key_path.resolve()
+    if public_key_path.is_relative_to(root):
+        fail("witness public key must be supplied outside the evidence bundle")
+    if not public_key_path.is_file():
+        fail("witness public key file is missing")
+    fingerprint = hashlib.sha256(public_key_path.read_bytes()).hexdigest()
+    if fingerprint != expected_fingerprint.lower():
+        fail("witness public-key fingerprint does not match the independently supplied fingerprint")
+    if not signature_path.is_file() or signature_path.is_symlink():
+        fail("detached manifest signature is missing or is not a regular file")
+    if signature_path.stat().st_size != 64:
+        fail("Ed25519 detached signature must be exactly 64 bytes")
+    try:
+        result = subprocess.run(
+            ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(public_key_path),
+             "-rawin", "-in", str(manifest_path), "-sigfile", str(signature_path)],
+            text=True, capture_output=True, check=False,
+        )
+    except OSError as exc:
+        fail(f"cannot execute OpenSSL for witness signature verification: {exc}")
+    if result.returncode != 0:
+        fail("witness signature verification failed")
 
 
 def verify_artifacts(root, artifacts):
@@ -77,8 +103,11 @@ def validate_multi_host(data):
     if not data.get("leader_crash_and_recovery", False):
         fail("leader_crash_and_recovery must be true")
     witness = data.get("witness", {})
-    if not witness.get("independent_host"):
-        fail("witness.independent_host is required")
+    witness_host = witness.get("independent_host")
+    if not witness_host or witness_host in machine_ids:
+        fail("witness must identify a host outside the tested cluster")
+    if witness.get("signature_algorithm") != "Ed25519":
+        fail("witness.signature_algorithm must be Ed25519")
     if not witness.get("acknowledged_writes_reconciled", False):
         fail("witness must confirm acknowledged-write reconciliation")
 
@@ -87,8 +116,11 @@ def validate_power_loss(data):
     host = data.get("test_host", {})
     if not host.get("machine_id") or not host.get("storage_device"):
         fail("test_host.machine_id and test_host.storage_device are required")
-    if not data.get("witness", {}).get("independent_host"):
-        fail("power-loss witness must run on an independent host")
+    witness = data.get("witness", {})
+    if not witness.get("independent_host") or witness["independent_host"] == host.get("machine_id"):
+        fail("power-loss witness must identify a host independent of the test host")
+    if witness.get("signature_algorithm") != "Ed25519":
+        fail("witness.signature_algorithm must be Ed25519")
     events = data.get("abrupt_power_events")
     if not isinstance(events, list) or len(events) < 3:
         fail("at least three abrupt_power_events are required")
@@ -110,10 +142,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--type", required=True, choices=("multi-host", "power-loss"))
     parser.add_argument("bundle", type=pathlib.Path, help="directory containing manifest.json and evidence files")
+    parser.add_argument("--witness-public-key", required=True, type=pathlib.Path,
+                        help="trusted Ed25519 public key supplied out of band")
+    parser.add_argument("--witness-public-key-sha256", required=True,
+                        help="trusted public-key SHA-256 fingerprint obtained out of band")
+    parser.add_argument("--signature", type=pathlib.Path,
+                        help="detached manifest signature (default: BUNDLE/manifest.json.sig)")
     args = parser.parse_args()
     root = args.bundle.resolve()
+    manifest_path = root / "manifest.json"
+    signature_path = args.signature or (root / "manifest.json.sig")
+    if not signature_path.is_absolute():
+        signature_path = root / signature_path
     try:
         data = load_bundle(root)
+        verify_manifest_signature(root, manifest_path, signature_path, args.witness_public_key,
+                                  args.witness_public_key_sha256)
         if args.type == "multi-host":
             validate_multi_host(data)
         else:
@@ -132,7 +176,9 @@ def main():
         "validation_type": args.type,
         "artifact_count": len(artifacts),
         "artifacts": artifacts,
-        "note": "Bundle structure and referenced files validated; test claims were not independently reproduced.",
+        "witness_signature": "verified",
+        "witness_public_key_sha256": args.witness_public_key_sha256.lower(),
+        "note": "Manifest signature and artifact hashes verified; test claims still require review of raw evidence and witness provenance.",
     }
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
