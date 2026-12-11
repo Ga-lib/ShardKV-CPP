@@ -76,7 +76,7 @@ def request(port, command, timeout=3.0):
 def metrics_request(port, path):
     with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
         sock.settimeout(2.0)
-        sock.sendall(f"GET {path} HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n".encode())
+        sock.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
         chunks = []
         while True:
             chunk = sock.recv(4096)
@@ -226,9 +226,9 @@ def main():
                 health = metrics_request(node["metrics"], "/healthz")
                 ready = metrics_request(node["metrics"], "/readyz")
                 metrics = metrics_request(node["metrics"], "/metrics")
-                if "200 OK" not in health.split("\\r\\n", 1)[0] or not health.endswith("ok\\n"):
+                if "200 OK" not in health.split("\r\n", 1)[0] or not health.endswith("ok\n"):
                     raise RuntimeError(f"health endpoint failed on {node['id']}: {health[:500]}")
-                if "200 OK" not in ready.split("\\r\\n", 1)[0] or not ready.endswith("ready\\n"):
+                if "200 OK" not in ready.split("\r\n", 1)[0] or not ready.endswith("ready\n"):
                     raise RuntimeError(f"readiness endpoint failed on {node['id']}: {ready[:500]}")
                 if "shardkv_raft_commit_index " not in metrics or "shardkv_raft_apply_lag " not in metrics:
                     raise RuntimeError(f"Prometheus metrics missing on {node['id']}: {metrics[:1000]}")
