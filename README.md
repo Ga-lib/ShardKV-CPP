@@ -271,6 +271,11 @@ actual key against the WAL header. Recovery prefers that ID and falls back
 across configured historical keys only when needed. Legacy single-key
 `SHARDKV_WAL_KEY_FILE` data remains readable.
 
+When migrating from `SHARDKV_WAL_KEY_FILE` to a keyring, first add the old raw
+32-byte key as `legacy=<64 hexadecimal characters>` in the keyring. Set the
+new key as `active`, retain `legacy`, and restart. Do not switch to a keyring
+that omits `legacy`, or the existing WAL/snapshot cannot be recovered.
+
 To rotate an Engine, stop writes or use the Engine API's
 `rotate_encryption_key()`. Add the new key while retaining every old key,
 set `active` to the new ID, and restart the service. Startup detects old-key
