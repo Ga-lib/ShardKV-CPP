@@ -4453,8 +4453,12 @@ int main() {
             require(parsed.value == "hello world", "SET parser should preserve value");
             require(shardkv::execute_command(recovered, shardkv::parse_command("PING")) == "PONG",
                     "PING should return PONG");
-            require(shardkv::execute_command(recovered, shardkv::parse_command("INFO")) ==
-                    "INFO replication=disabled","INFO should report when replication is disabled");
+            const auto engine_info=shardkv::execute_command(recovered,shardkv::parse_command("INFO"));
+            require(engine_info.find("INFO replication=disabled")!=std::string::npos&&
+                    engine_info.find(" keys=")!=std::string::npos&&
+                    engine_info.find(" wal_bytes=")!=std::string::npos&&
+                    engine_info.find(" storage_encryption=")!=std::string::npos,
+                    "INFO should expose storage metrics when replication is disabled");
         }
 
         const auto replica_path = replica_dir / "replica.wal";
