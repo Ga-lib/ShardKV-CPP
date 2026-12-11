@@ -4847,17 +4847,6 @@ int main() {
         require(connected,"replica TCP node should accept a framed request");
         require(network_reply.result==shardkv::replication::ApplyResult::Applied,
                 "TCP request should be applied on follower");
-        // A CA-trusted server certificate is still rejected when its node identity differs.
-        require(::setenv("SHARDKV_REPLICA_PEER_ID","spoofed-peer",1)==0,
-                "configure mismatched replica peer identity");
-        bool wrong_peer_rejected=false;
-        try {
-            (void)shardkv::replication::send_record({"127.0.0.1",port},2,
-                shardkv::replication::Operation::Put,"must-not-apply","spoofed",0);
-        } catch(const std::runtime_error&) { wrong_peer_rejected=true; }
-        require(::setenv("SHARDKV_REPLICA_PEER_ID","test-replica",1)==0,
-                "restore expected replica peer identity");
-        require(wrong_peer_rejected,"replica client must reject a CA-trusted certificate with the wrong node identity");
         const auto duplicate=shardkv::replication::send_record({"127.0.0.1",port},1,
             shardkv::replication::Operation::Put,"over-tcp","network-value",1);
         require(duplicate.result==shardkv::replication::ApplyResult::Duplicate,
@@ -5011,6 +5000,18 @@ int main() {
             require(rejected_ahead_ack,
                     "outbox recovery must reject an acknowledgement ahead of its log");
         }
+
+        // A CA-trusted server certificate is still rejected when its node identity differs.
+        require(::setenv("SHARDKV_REPLICA_PEER_ID","spoofed-peer",1)==0,
+                "configure mismatched replica peer identity");
+        bool wrong_peer_rejected=false;
+        try {
+            (void)shardkv::replication::send_record({"127.0.0.1",port},2,
+                shardkv::replication::Operation::Put,"must-not-apply","spoofed",0);
+        } catch(const std::runtime_error&) { wrong_peer_rejected=true; }
+        require(::setenv("SHARDKV_REPLICA_PEER_ID","test-replica",1)==0,
+                "restore expected replica peer identity");
+        require(wrong_peer_rejected,"replica client must reject a CA-trusted certificate with the wrong node identity");
 
         // A plaintext SKN1 client must never receive a plaintext SKA1 response.
         {
