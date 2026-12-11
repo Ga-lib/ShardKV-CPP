@@ -444,9 +444,16 @@ void truncate_file(const std::filesystem::path& path) {
 Engine::Engine(std::filesystem::path directory)
     : directory_(std::move(directory)),
       wal_path_(directory_/"wal.log"),
-      snapshot_path_(directory_/"snapshot.sst") {
-    wal_key_=load_wal_key();
-    wal_encryption_enabled_=std::getenv("SHARDKV_WAL_KEY_FILE")!=nullptr && *std::getenv("SHARDKV_WAL_KEY_FILE")!='\0';
+      snapshot_path_(directory_/"snapshot.sst"),
+      wal_key_id_path_(wal_path_.string()+".keyid") {
+    auto keyring=replication::detail::load_storage_keyring();
+    wal_encryption_enabled_=keyring.enabled;
+    if(wal_encryption_enabled_) {
+        wal_keys_=keyring.keys;
+        active_wal_key_id_=keyring.active_id;
+        wal_key_=wal_keys_.at(active_wal_key_id_);
+        for(auto& entry:keyring.keys) OPENSSL_cleanse(entry.second.data(),entry.second.size());
+    }
     std::filesystem::create_directories(directory_);
     const auto lock_path = directory_ / ".shardkv.lock";
     directory_lock_fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0644);
@@ -463,6 +470,10 @@ Engine::Engine(std::filesystem::path directory)
     try {
         load_snapshot();
         recover();
+        if(needs_key_rotation_) {
+            wal_key_=wal_keys_.at(active_wal_key_id_);
+            flush();
+        }
     } catch (...) {
         ::flock(directory_lock_fd_, LOCK_UN);
         ::close(directory_lock_fd_);
@@ -473,6 +484,7 @@ Engine::Engine(std::filesystem::path directory)
 
 Engine::~Engine() {
     OPENSSL_cleanse(wal_key_.data(),wal_key_.size());
+    for(auto& entry:wal_keys_) OPENSSL_cleanse(entry.second.data(),entry.second.size());
     if (directory_lock_fd_ >= 0) {
         (void)::flock(directory_lock_fd_, LOCK_UN);
         (void)::close(directory_lock_fd_);
