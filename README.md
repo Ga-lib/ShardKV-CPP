@@ -179,7 +179,7 @@ The 32-byte encryption key is a separate raw key file. It must be a regular file
 
 Create operations still receive the active encryption key explicitly. Verify and restore can receive either `--encryption-key` for a single key or `--keyring` for automatic selection from a signed v4 manifest. A v3 manifest has no key ID and therefore requires the explicit key option. The keyring is a local directory of encryption keys, not a signing-key trust store; the trusted Ed25519 public key remains supplied separately.
 
-Stop the Raft process on each node before backing it up. To capture a cluster-wide consistent point, stop writes and stop **all** nodes first, back up each node data directory, then restart the cluster. Store backups off-host. Restore each node into a fresh data directory; do not restore over a running or existing node directory. This is an offline per-node image workflow, not an online distributed snapshot coordinator. Ed25519 authenticates the manifest and inventory; AES-GCM provides payload confidentiality and tamper detection. Neither protects against compromise of the host, encryption key, signing private key, or trusted public-key distribution. Unsigned/plaintext legacy backup images are intentionally rejected by this format.
+The full data-directory backup workflow remains offline: stop every Raft process before backing up each node directory. For an online logical cluster image at one committed Raft index, use the live snapshot procedure below. Store signed backups off-host and restore only into fresh data directories. Ed25519 authenticates the manifest and inventory; AES-GCM provides payload confidentiality and tamper detection. Neither protects against compromise of the host, encryption key, signing private key, or trusted public-key distribution. Unsigned/plaintext legacy backup images are intentionally rejected by this format.
 
 \`\`\`bash
 openssl genpkey -algorithm ED25519 -out ./backup-signing-key.pem
@@ -208,7 +208,99 @@ Run each command in a separate terminal:
 
 Connect clients to the elected leader's client port, for example `nc 127.0.0.1 7001`. `SET` and `DELETE` return success only after quorum commit and local application. Writes sent to followers return an error; clients must discover the current leader and reconnect. `GET` reads local state, so follower reads may lag and are not linearizable. `INFO` reports role, term, commit index, and last-applied index. Integration tests exercise three-node election, quorum writes, replacement-leader writes after stopping the original leader, joint-consensus membership changes, durable learner catch-up, snapshot transfer, and restart/fault-injection paths.
 
-Membership administration is available through a local Unix-domain socket at `<data-dir>/raft-admin.sock` (mode `0600`, same-effective-UID peer credential check; it is not exposed on the TCP client or Raft ports). Use `shardkv-raft-admin <data-dir> STATUS` or `shardkv-raft-admin <data-dir> ADD_LEARNER <peer-id>`, `LEARNER_STATUS <peer-id>`, `PROMOTE <peer-id>`, or `REMOVE <peer-id>` to issue one local command. `STATUS` reports the node role, current leader ID, term, commit index, last-applied index, apply lag, peer count, and committed member count; use it to identify a node whose committed entries are not yet applied. The peer ID must already exist in that node's startup endpoint registry. Run mutations on the current leader. `ADD_LEARNER` commits the learner ID and endpoint through the Raft log; every replica durably applies the registry. `LEARNER_STATUS` works after restart without re-supplying the learner endpoint. Wait until `learner_match_index` reaches `commit_index`, then issue `PROMOTE`. `REMOVE` commits a joint-consensus removal. The socket is local administrative access, not remote authentication; protect the host and data directory. Learner registrations survive leadership changes, process restarts, and snapshot compaction. The endpoint is part of replicated configuration state. Register prospective voter endpoints on every participating node before starting a transition. The API commits a joint configuration, waits for its joint quorum, then commits the stable successor. If the process stops while joint consensus is active, retry the same target configuration on the current leader after restart. A removed node may miss the final configuration entry if it is unavailable during finalization; active voters reject its RequestVote and AppendEntries traffic, and it must catch up from the active log before it can rejoin. New nodes must be bootstrapped with the current committed configuration and the cluster's endpoint registry. Use `register_learner`, monitor `learner_match_index`, and call `promote_learner`; promotion is rejected until the learner has replicated the leader's commit index. Learners do not participate in election or commit quorums. This remains experimental. Raft peer TCP traffic is protected by optional mTLS when configured; if TLS is unset, peer traffic is plaintext. The separate client TCP listener supports mutual TLS and role-based client authorization when `SHARDKV_CLIENT_REQUIRE_MTLS=1` is configured; production mode requires this setting. Broader multi-host partition and power-loss testing remains outstanding. Snapshot state carries the committed voter configuration and is limited to 256 MiB.
+Membership administration is available through a local Unix-domain socket at `<data-dir>/raft-admin.sock` (mode `0600`, same-effective-UID peer credential check; it is not exposed on the TCP client or Raft ports). Use `shardkv-raft-admin <data-dir> STATUS` or `shardkv-raft-admin <data-dir> ADD_LEARNER <peer-id>`, `LEARNER_STATUS <peer-id>`, `PROMOTE <peer-id>`, or `REMOVE <peer-id>` to issue one local command. `STATUS` reports the node role, current leader ID, term, commit index, last-applied index, apply lag, peer count, and committed member count; use it to identify a node whose committed entries are not yet applied. The peer ID must already exist in that node's startup endpoint registry. Run mutations on the current leader. `ADD_LEARNER` commits the learner ID and endpoint through the Raft log; every replica durably applies the registry. `LEARNER_STATUS` works after restart without re-supplying the learner endpoint. Wait until `learner_match_index` reaches `commit_index`, then issue `PROMOTE`. `REMOVE` commits a joint-consensus removal. The socket is local administrative access, not remote authentication; protect the host and data directory. Learner registrations survive leadership changes, process restarts, and snapshot compaction. The endpoint is part of replicated configuration state. Register prospective voter endpoints on every participating node before starting a transition. The API commits a joint configuration, waits for its joint quorum, then commits the stable successor. If the process stops while joint consensus is active, retry the same target configuration on the current leader after restart. A removed node may miss the final configuration entry if it is unavailable during finalization; active voters reject its RequestVote and AppendEntries traffic, and it must catch up from the active log before it can rejoin. New nodes must be bootstrapped with the current committed configuration and the cluster's endpoint registry. Use `register_learner`, monitor `learner_match_index`, and call `promote_learner`; promotion is rejected until the learner has replicated the leader's commit index. Learners do not participate in election or commit quorums. This remains experimental. Raft peer TCP traffic is protected by optional mTLS when configured; if TLS is unset, peer traffic is plaintext. The separate client TCP listener supports mutual TLS and role-based client authorization when `SHARDKV_CLIENT_REQUIRE_MTLS=1` is configured; production mode requires this setting. Broader multi-host partition and power-loss testing remains outstanding. Snapshot state carries the committed voter configuration and is limited to 256 MiB. CI now injects loopback delay and packet loss, partitions one follower while the majority continues committing writes, verifies catch-up after healing, and SIGKILLs the leader before failover verification. This remains a single-host multi-process test; real multi-host chaos and physical power-loss testing are still outstanding.
+
+## Live Raft snapshot backup and restore
+
+The current leader can create one logical snapshot at a shared committed index.
+The operation serializes new proposals, commits a NOOP barrier, snapshots the
+state machine at that exact index, and installs the same snapshot on every
+configured voter using peer mTLS. It fails if any voter cannot install it.
+Configure encrypted Raft snapshot storage with the same storage key on every
+node before running this operation.
+
+Create a signed and encrypted live backup on the leader host:
+
+```bash
+bash scripts/shardkv-live-cluster-backup.sh \
+  /srv/shardkv/node-a \
+  /secure/staging/cluster-snapshot \
+  /backups/cluster-snapshot \
+  ./build/shardkv-raft-admin ./build/shardkv-backup \
+  /secure/backup-signing-private.pem /secure/backup-encryption.key
+```
+
+To restore, first verify and decrypt the backup into a private staging
+directory:
+
+```bash
+./build/shardkv-backup restore /backups/cluster-snapshot /secure/staging/restored-bundle \
+  --trusted-key /secure/backup-trusted-public.pem \
+  --encryption-key /secure/backup-encryption.key
+```
+
+Prepare a CSV containing exactly the snapshot's voter membership:
+`node-id,ssh-target,empty-data-directory`. Stop every target service and
+ensure each target directory is empty. Then install the snapshot:
+
+```bash
+bash scripts/shardkv-install-live-snapshot.sh \
+  /secure/staging/restored-bundle nodes.csv shardkv-raft-node.service
+```
+
+Provision the same Raft storage key/keyring and each node's TLS identity before
+starting the restored nodes. This is a logical state snapshot: it preserves KV
+data and committed membership at one index, not historical Raft logs,
+certificates, host configuration, or OS state. The restore helper refuses
+running services and non-empty data directories.
+
+## Health, readiness, and Prometheus metrics
+
+Set `SHARDKV_METRICS_PORT=9108` on a Raft node to enable a loopback-only HTTP
+listener. It exposes `/healthz`, `/readyz`, and `/metrics`. Readiness requires
+a known leader and zero committed apply lag. Metrics include term, leader
+status, commit index, last-applied index, apply lag, and peer count.
+
+```bash
+curl http://127.0.0.1:9108/healthz
+curl http://127.0.0.1:9108/readyz
+curl http://127.0.0.1:9108/metrics
+```
+
+The metrics listener intentionally binds only to loopback. Use an authenticated
+local collector or reverse proxy if metrics must be scraped remotely.
+
+## Certificate rotation and expiry monitoring
+
+The certificate rotation helper generates each node's private key and CSR on
+that node, signs the CSR with the supplied CA, distributes the new certificate,
+CA bundle, and current CRL over SSH, then sends SIGHUP to the systemd service.
+The CA private key stays on the issuer host. Supply a CSV with
+`node-id,ssh-target,certificate-directory`:
+
+```bash
+bash scripts/shardkv-rotate-certificates.sh nodes.csv /secure/ca.crt \
+  /secure/ca.key /secure/current-crl.pem shardkv-raft-node.service 30
+```
+
+The service environment must point to `node.crt`, `node.key`, `ca.crt`,
+and `crl.pem` in each certificate directory. CRL issuance and revocation
+remain controlled by the CA operator; distribute a newly issued CRL before
+revoking certificates needed by still-running nodes.
+
+For expiry monitoring, set the relevant certificate and CRL environment
+variables and run:
+
+```bash
+SHARDKV_CERT_WARN_DAYS=30 \
+SHARDKV_RAFT_TLS_CERT=/etc/shardkv/node.crt \
+SHARDKV_RAFT_TLS_CRL=/etc/shardkv/crl.pem \
+bash scripts/shardkv-cert-expiry-metrics.sh
+```
+
+The script emits Prometheus textfile metrics and exits nonzero for invalid,
+missing, expired, or near-expiry configured credentials. It can write an
+atomic textfile collector target through `SHARDKV_TLS_METRICS_FILE`.
 
 ## Consistent-hash routing and gateway
 
