@@ -253,6 +253,8 @@ Snapshots use a versioned checksummed format with a WAL byte boundary. A flush f
 
 ## Design documentation
 
+- [Offline cluster backup and disaster recovery](docs/disaster-recovery.md)
+
 - [Architecture and consistency model](docs/architecture.md)
 - [Failure model and operational limits](docs/failure-model.md)
 
