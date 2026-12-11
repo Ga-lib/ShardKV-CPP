@@ -384,7 +384,11 @@ def main():
                     raise RuntimeError(f"health endpoint failed on {node['id']}: {health[:500]}")
                 if "200 OK" not in ready.split("\r\n", 1)[0] or not ready.endswith("ready\n"):
                     raise RuntimeError(f"readiness endpoint failed on {node['id']}: {ready[:500]}")
-                if "shardkv_raft_commit_index " not in metrics or "shardkv_raft_apply_lag " not in metrics:
+                if ("shardkv_raft_commit_index " not in metrics or
+                        "shardkv_raft_apply_lag " not in metrics or
+                        "shardkv_client_requests_total " not in metrics or
+                        'shardkv_client_request_duration_seconds_bucket{le="+Inf"}' not in metrics or
+                        "shardkv_process_uptime_seconds " not in metrics):
                     raise RuntimeError(f"Prometheus metrics missing on {node['id']}: {metrics[:1000]}")
             print("observability=passed healthz=3/3 readyz=3/3 prometheus=3/3")
             if args.partition_follower:
@@ -401,6 +405,15 @@ def main():
                             nodes, current, f"SET partition:{index} committed", timeout=10.0)
                         if response != "OK":
                             raise RuntimeError(f"majority write failed during follower partition: {response}")
+                    # A snapshot barrier may commit with the remaining majority,
+                    # but export must fail closed until every configured voter
+                    # has installed the identical snapshot.
+                    rejected_bundle = root / "snapshot-must-not-publish-during-partition"
+                    snapshot_reply = admin_command(current, f"LIVE_SNAPSHOT {rejected_bundle}")
+                    if not snapshot_reply.startswith("ERROR ") or rejected_bundle.exists():
+                        raise RuntimeError(
+                            "live snapshot must fail closed and publish no bundle while a voter is partitioned: "
+                            + snapshot_reply)
                     status_fields = dict(
                         item.split("=", 1) for item in admin_status(current).split()[1:]
                         if "=" in item)
@@ -409,7 +422,7 @@ def main():
                     if partitioned:
                         partition_follower(follower, False)
                 wait_for_node_caught_up(follower, expected_index)
-                print(f"partition=passed isolated={follower['id']} majority_writes=12 healed=1 follower_caught_up={expected_index}")
+                print(f"partition=passed isolated={follower['id']} majority_writes=12 live_snapshot_export=rejected healed=1 follower_caught_up={expected_index}")
             if args.failover:
                 old_leader = current
                 if args.crash_leader:
