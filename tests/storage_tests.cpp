@@ -4832,21 +4832,22 @@ int main() {
         if(replica_pid<0) throw std::runtime_error("fork failed for replica integration test");
         if(replica_pid==0){
             try { shardkv::replication::run_replica_server(port,(root/"tcp-node").string()); }
-            catch(...) {}
+            catch(const std::exception& error) { std::cerr << "replica test server: " << error.what() << '\\n'; }
             _exit(0);
         }
         // A plaintext SKN1 client must never receive a plaintext SKA1 response.
         {
-            int raw=::socket(AF_INET,SOCK_STREAM,0);
-            require(raw>=0,"plaintext downgrade test socket should be created");
             sockaddr_in address{}; address.sin_family=AF_INET;
             address.sin_addr.s_addr=htonl(INADDR_LOOPBACK); address.sin_port=htons(port);
-            bool raw_connected=false;
-            for(int attempt=0;attempt<20&&!raw_connected;++attempt) {
-                if(::connect(raw,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0) raw_connected=true;
-                else std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            int raw=-1;
+            for(int attempt=0;attempt<20;++attempt) {
+                raw=::socket(AF_INET,SOCK_STREAM,0);
+                require(raw>=0,"plaintext downgrade test socket should be created");
+                if(::connect(raw,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0) break;
+                ::close(raw); raw=-1;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
-            require(raw_connected,"replica TLS listener should accept TCP connections for downgrade test");
+            require(raw>=0,"replica TLS listener should accept TCP connections for downgrade test");
             const std::array<char,8> plaintext{'S','K','N','1',0,0,0,17};
             (void)::send(raw,plaintext.data(),plaintext.size(),MSG_NOSIGNAL);
             timeval timeout{2,0}; (void)::setsockopt(raw,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
