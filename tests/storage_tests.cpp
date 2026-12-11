@@ -4818,6 +4818,27 @@ int main() {
             catch(...) {}
             _exit(0);
         }
+        // A plaintext SKN1 client must never receive a plaintext SKA1 response.
+        {
+            int raw=::socket(AF_INET,SOCK_STREAM,0);
+            require(raw>=0,"plaintext downgrade test socket should be created");
+            sockaddr_in address{}; address.sin_family=AF_INET;
+            address.sin_addr.s_addr=htonl(INADDR_LOOPBACK); address.sin_port=htons(port);
+            bool raw_connected=false;
+            for(int attempt=0;attempt<20&&!raw_connected;++attempt) {
+                if(::connect(raw,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0) raw_connected=true;
+                else std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            require(raw_connected,"replica TLS listener should accept TCP connections for downgrade test");
+            const std::array<char,8> plaintext{'S','K','N','1',0,0,0,17};
+            (void)::send(raw,plaintext.data(),plaintext.size(),MSG_NOSIGNAL);
+            timeval timeout{2,0}; (void)::setsockopt(raw,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+            std::array<char,16> response{};
+            const auto received=::recv(raw,response.data(),response.size(),0);
+            require(received<=0 || received<4 || std::memcmp(response.data(),"SKA1",4)!=0,
+                    "plaintext replication request must not receive a plaintext protocol response");
+            ::close(raw);
+        }
         bool connected=false;
         shardkv::replication::TransportReply network_reply{};
         for(int attempt=0;attempt<15&&!connected;++attempt){
