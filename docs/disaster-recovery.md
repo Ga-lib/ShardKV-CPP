@@ -49,7 +49,11 @@ bash scripts/shardkv-cluster-backup.sh verify /backups/cluster-2026-12-11 \
 ```
 
 Verification checks the cluster signature, each node manifest digest and
-signature, and every encrypted payload before restore.
+signature, and every encrypted payload before restore. For backups encrypted
+under different historical keys, use `--keyring /secure/backup-keyring` instead
+of `--encryption-key`. The keyring directory must be owned by the service user
+and mode `0700` or stricter. It contains one `<sha256-key-id>.key` file per
+historical 32-byte backup key; each key file must be mode `0600` or stricter.
 
 ## Restore
 
@@ -75,7 +79,8 @@ isolated hosts first; do not start two copies of the same node identity at once.
 - It preserves each node's own durable files. It does not synthesize a new
   consensus snapshot or repair a cluster whose source files were already
   inconsistent before shutdown.
-- The backup encryption keyring supports historical backup keys, but this
-  script currently accepts the single-key backup CLI path. Keep the exact
-  encryption key available for this backup generation.
+- Cluster verification and restore accept either the exact encryption key or
+  a private keyring directory, allowing historical backup generations to be
+  recovered after key rotation. Cluster creation still takes the explicit
+  active 32-byte encryption key.
 - Perform a restore drill after every backup-policy or key-management change.
