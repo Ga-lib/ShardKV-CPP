@@ -67,7 +67,7 @@ case "$mode" in
     count=0
     while IFS=, read -r id data_dir extra || [[ -n "${id:-}" ]]; do
       [[ -n "${id:-}" ]] || continue
-      [[ "$id" != #* ]] || continue
+      [[ "${id:0:1}" == "#" ]] && continue
       [[ "$id" =~ ^[A-Za-z0-9._-]{1,64}$ && -n "${data_dir:-}" && -z "${extra:-}" ]] ||
         fail "invalid node row; expected node-id,data-directory"
       [[ -z "${seen[$id]+x}" ]] || fail "duplicate node ID: $id"
