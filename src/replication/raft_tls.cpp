@@ -203,8 +203,9 @@ void RaftTlsConfig::validate() const {
 
 RaftTlsContext::RaftTlsContext(const RaftTlsConfig& config, RaftTlsRole role) {
     config.validate();
-    context_.reset(SSL_CTX_new(TLS_method()));
-    if (!context_) throw std::runtime_error(openssl_error("cannot allocate Raft TLS context"));
+    SSL_CTX* raw_context = SSL_CTX_new(TLS_method());
+    if (!raw_context) throw std::runtime_error(openssl_error("cannot allocate Raft TLS context"));
+    context_ = std::shared_ptr<SSL_CTX>(raw_context, ContextDeleter{});
     if (SSL_CTX_set_min_proto_version(context_.get(), TLS1_2_VERSION) != 1)
         throw std::runtime_error(openssl_error("cannot set minimum TLS protocol version"));
     SSL_CTX_set_options(context_.get(), SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
