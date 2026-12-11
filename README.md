@@ -294,7 +294,7 @@ the supplied units under `/etc/systemd/system`. Create
 `/etc/shardkv/cert-rotation.env` with `NODES_CSV`, `CA_CERT`, `CA_KEY`,
 `CRL_FILE`, `SERVICE_UNIT`, `VALIDITY_DAYS=90`, and
 `RENEW_BEFORE_DAYS=30`. The daily timer renews only certificates that are
-missing, untrusted, revoked, or inside the renewal window. It also distributes
+missing, untrusted, revoked, carrying the wrong node URI SAN, paired with a mismatched private key, or inside the renewal window. It also distributes
 changed CA/CRL files and signals SIGHUP when trust material changes. The issuer
 host needs pinned SSH host keys and a restricted SSH identity for each node.
 
