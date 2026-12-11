@@ -2,6 +2,7 @@
 #include "shardkv/replication/raft_configuration_entry.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
