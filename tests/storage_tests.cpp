@@ -4198,7 +4198,7 @@ int main() {
                 std::ifstream in(encrypted_config_path,std::ios::binary);
                 encrypted_config_bytes.assign(std::istreambuf_iterator<char>(in),{});
             }
-            const std::array<unsigned char,8> config_magic{'S','K','V','R','C','F','G','1'};
+            const std::array<unsigned char,8> config_magic{'S','K','V','R','C','F','G','2'};
             require(encrypted_config_bytes.size()>60&&
                     std::equal(config_magic.begin(),config_magic.end(),encrypted_config_bytes.begin()),
                     "Raft membership configuration must use the authenticated encryption envelope");
