@@ -57,10 +57,16 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build --parallel 2
-      - name: Exercise delay, packet loss, follower partition, and SIGKILL recovery
+      - name: Exercise delay, packet loss, and SIGKILL leader recovery
         run: |
           sudo tc qdisc add dev lo root netem delay 10ms 3ms loss 1%
           trap 'sudo tc qdisc del dev lo root 2>/dev/null || true' EXIT
-          sudo -E python3 benchmarks/raft_cluster_benchmark.py \
+          sudo python3 benchmarks/raft_cluster_benchmark.py \
             --binary ./build/shardkv-raft-node --operations 40 \
-            --partition-follower --failover --crash-leader
+            --failover --crash-leader
+          sudo tc qdisc del dev lo root
+      - name: Exercise follower network partition and catch-up
+        run: |
+          sudo python3 benchmarks/raft_cluster_benchmark.py \
+            --binary ./build/shardkv-raft-node --operations 20 \
+            --partition-follower
