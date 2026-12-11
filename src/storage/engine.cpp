@@ -834,6 +834,10 @@ void Engine::flush_locked() {
     const auto boundary=std::filesystem::exists(wal_path_)?std::filesystem::file_size(wal_path_):0;
     write_snapshot(boundary);
     try {
+#ifdef SHARDKV_ENABLE_TEST_HOOKS
+        if(const char* fail=std::getenv("SHARDKV_TEST_ENGINE_ROTATION_FAIL_AFTER_SNAPSHOT");fail&&*fail=='1')
+            throw std::runtime_error("injected interruption after Engine snapshot publication");
+#endif
         truncate_file(wal_path_);
         if(wal_encryption_enabled_) {
             wal_generation_=initialize_encrypted_wal(wal_path_,wal_key_);
