@@ -186,7 +186,17 @@ def request_current_leader(nodes, current, command, timeout=8.0):
     """Follow Raft's NOT_LEADER redirect if leadership changes mid-workload."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        response = request(current["client"], command, timeout=min(8.0, max(0.5, deadline-time.monotonic())), host=current["host"])
+        try:
+            response = request(current["client"], command,
+                               timeout=min(8.0, max(0.5, deadline-time.monotonic())),
+                               host=current["host"])
+        except OSError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            current = wait_for_leader(nodes, max(0.5, remaining))
+            time.sleep(0.05)
+            continue
         prefix = "NOT_LEADER leader_id="
         if response.startswith(prefix):
             leader_id = response[len(prefix):].strip()
