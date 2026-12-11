@@ -5,6 +5,7 @@
 #include "shardkv/replication/raft_snapshot_transfer.hpp"
 #include "shardkv/replication/raft_state_machine.hpp"
 #include <chrono>
+#include <filesystem>
 #include <atomic>
 #include <optional>
 #include <condition_variable>
@@ -43,6 +44,11 @@ public:
     void stop() noexcept;
     // Rebuilds both peer TLS contexts before publishing either replacement.
     void reload_peer_tls();
+    // Commit a NOOP barrier, snapshot the exact applied index, install it on every voter,
+    // and atomically export the encrypted snapshot plus cluster metadata.
+    [[nodiscard]] std::uint64_t create_live_snapshot_bundle(
+        const std::filesystem::path& destination,
+        std::chrono::milliseconds timeout = std::chrono::seconds(60));
     [[nodiscard]] std::optional<std::string> linearizable_get(const std::string& key, std::chrono::milliseconds timeout = std::chrono::seconds(5));
     [[nodiscard]] std::uint64_t propose(std::string command,
                                         std::chrono::milliseconds timeout = std::chrono::seconds(5));
