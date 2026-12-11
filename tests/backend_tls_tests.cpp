@@ -47,6 +47,14 @@ int main(){
         run("chmod 600 "+gateway_key.string()+" "+backend_key.string()+" "+other_key.string());
 
         shardkv::network::BackendTlsConfig config{ca_cert,gateway_cert,gateway_key};
+        // A configured CRL must be present and readable; silently ignoring a
+        // missing revocation database would turn revocation into fail-open.
+        {
+            shardkv::network::BackendTlsConfig crl_config{ca_cert,gateway_cert,gateway_key,root/"missing.crl"};
+            bool missing_crl_rejected=false;
+            try { crl_config.validate(); } catch(const std::exception&) { missing_crl_rejected=true; }
+            require(missing_crl_rejected,"configured but unavailable backend CRL must be rejected");
+        }
         shardkv::network::BackendTlsContext client_context(config);
         auto make_server=[&](const std::filesystem::path& cert,const std::filesystem::path& key) {
             SSL_CTX* raw=SSL_CTX_new(TLS_server_method());
