@@ -19,6 +19,8 @@ jobs:
           bash -n scripts/shardkv-install-live-snapshot.sh
       - name: Test offline cluster backup orchestration
         run: bash tests/cluster_backup_script_tests.sh
+      - name: Test certificate expiry and CRL monitoring
+        run: bash tests/cert_expiry_script_tests.sh
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSHARDKV_BUILD_BENCHMARKS=ON
       - name: Build
