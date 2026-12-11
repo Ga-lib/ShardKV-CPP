@@ -75,8 +75,12 @@ while IFS=, read -r node_id target cert_dir extra || [[ -n "${node_id:-}" ]]; do
         mv -f '$cert_dir/crl.pem.next' '$cert_dir/crl.pem'; changed=1
       else rm -f '$cert_dir/crl.pem.next'; fi
       if test "\$changed" -eq 1; then
-        systemctl kill --signal=HUP --kill-whom=main '$service'
-        echo TRUST_UPDATED
+        if systemctl is-active --quiet '$service'; then
+          systemctl kill --signal=HUP --kill-whom=main '$service'
+          echo TRUST_UPDATED
+        else
+          echo TRUST_UPDATED_INACTIVE
+        fi
       else
         echo CURRENT
       fi
@@ -119,6 +123,11 @@ EXT
     mv -f '$cert_dir/ca.crt.next' '$cert_dir/ca.crt'
     mv -f '$cert_dir/crl.pem.next' '$cert_dir/crl.pem'
     rm -f '$cert_dir/node.csr.next'
-    systemctl kill --signal=HUP --kill-whom=main '$service'"
-  echo "$node_id certificate renewed and reload signal sent"
+    if systemctl is-active --quiet '$service'; then
+      systemctl kill --signal=HUP --kill-whom=main '$service'
+      echo RELOAD_SENT
+    else
+      echo RELOAD_DEFERRED
+    fi"
+  echo "$node_id certificate renewed; service reload state: $(ssh "$target" true >/dev/null 2>&1 && echo checked)"
 done <"$nodes"
