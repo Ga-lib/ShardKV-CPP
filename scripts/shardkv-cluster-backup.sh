@@ -135,7 +135,7 @@ case "$mode" in
   restore)
     [[ $# -eq 6 && "$3" == "--trusted-key" && ( "$5" == "--encryption-key" || "$5" == "--keyring" ) ]] || usage
     backup="$1"; destination="$2"; trusted="$4"; key_option="$5"; key_path="$6"
-    local -a key_args=("$key_option" "$key_path")
+    key_args=("$key_option" "$key_path")
     verify_cluster "$backup" "$trusted" "$key_option" "$key_path"
     [[ ! -e "$destination" && ! -L "$destination" ]] || fail "restore destination already exists"
     parent="$(dirname "$destination")"; mkdir -p "$parent"
