@@ -4,6 +4,7 @@
 #include "shardkv/network/production_guard.hpp"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <cerrno>
@@ -100,8 +101,11 @@ std::vector<std::uint8_t> make_frame(std::uint64_t seq,Operation op,std::string_
 
 TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Operation operation,
                            std::string_view key,std::string_view value,unsigned retries) {
-    if (shardkv::network::production_mode_enabled())
-        throw std::runtime_error("production mode remains blocked until encrypted ReplicaLog deployment checks are enforced");
+    if (shardkv::network::production_mode_enabled()) {
+        const char* keyring=std::getenv("SHARDKV_WAL_KEYRING_FILE");
+        if(!keyring||!*keyring)
+            throw std::runtime_error("production replica transport requires SHARDKV_WAL_KEYRING_FILE for encrypted ReplicaLog storage");
+    }
     const char* local_id=std::getenv("SHARDKV_REPLICA_NODE_ID");
     const char* peer_id=std::getenv("SHARDKV_REPLICA_PEER_ID");
     if(!local_id||!*local_id||!peer_id||!*peer_id) throw std::runtime_error("replica mTLS requires SHARDKV_REPLICA_NODE_ID and SHARDKV_REPLICA_PEER_ID");
@@ -144,8 +148,11 @@ TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Opera
 }
 
 void run_replica_server(std::uint16_t port,const std::string& data_directory) {
-    if (shardkv::network::production_mode_enabled())
-        throw std::runtime_error("production mode is blocked: replica transport has no mTLS and ReplicaLog is not encrypted");
+    if (shardkv::network::production_mode_enabled()) {
+        const char* keyring=std::getenv("SHARDKV_WAL_KEYRING_FILE");
+        if(!keyring||!*keyring)
+            throw std::runtime_error("production replica transport requires SHARDKV_WAL_KEYRING_FILE for encrypted ReplicaLog storage");
+    }
     const char* local_id=std::getenv("SHARDKV_REPLICA_NODE_ID");
     const char* peer_id=std::getenv("SHARDKV_REPLICA_PEER_ID");
     if(!local_id||!*local_id||!peer_id||!*peer_id) throw std::runtime_error("replica mTLS requires SHARDKV_REPLICA_NODE_ID and SHARDKV_REPLICA_PEER_ID");
