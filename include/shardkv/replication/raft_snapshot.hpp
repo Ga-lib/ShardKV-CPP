@@ -29,6 +29,7 @@ public:
 
     [[nodiscard]] std::optional<RaftSnapshot> load() const;
     void persist(const RaftSnapshot& snapshot);
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
 private:
     void recover();
