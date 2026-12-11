@@ -1,13 +1,19 @@
 #include "shardkv/replication/raft_runtime.hpp"
 #include "shardkv/replication/raft_configuration_entry.hpp"
 #include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace shardkv::replication {
 namespace {
@@ -84,6 +90,139 @@ void RaftClusterRuntime::reload_peer_tls() {
     rpc_tls_server_.context=replacement_server_context.get();
     rpc_server_->reload_tls_context(std::move(replacement_server_context));
 }
+std::uint64_t RaftClusterRuntime::create_live_snapshot_bundle(
+    const std::filesystem::path& destination,std::chrono::milliseconds timeout) {
+    if(destination.empty()||timeout<=std::chrono::milliseconds::zero())
+        throw std::invalid_argument("live snapshot destination and timeout are required");
+    if(!tls_config_)
+        throw std::runtime_error("live cluster snapshots require authenticated Raft peer mTLS");
+    const char* key_file=std::getenv("SHARDKV_WAL_KEY_FILE");
+    const char* keyring_file=std::getenv("SHARDKV_WAL_KEYRING_FILE");
+    if((!key_file||!*key_file)&&(!keyring_file||!*keyring_file))
+        throw std::runtime_error("live snapshot export requires encrypted Raft snapshot storage via SHARDKV_WAL_KEY_FILE or SHARDKV_WAL_KEYRING_FILE");
+
+    std::unique_lock proposal_lock(proposal_mutex_);
+    {
+        std::lock_guard lock(mutex_);
+        if(!started_||stopping_)throw std::runtime_error("Raft runtime is not running");
+    }
+    if(!is_leader())throw std::runtime_error("live snapshot must be initiated on the current Raft leader");
+    const auto term=node_.current_term();
+    const auto barrier=log_.last_index()+1;
+    log_.replace_suffix(barrier,{{term,"NOOP"}});
+    wake_.notify_all();
+
+    const auto deadline=std::chrono::steady_clock::now()+timeout;
+    while(progress_.commit_index()<barrier) {
+        if(!is_leader()||node_.current_term()!=term)
+            throw std::runtime_error("leadership changed before the live snapshot barrier committed");
+        if(std::chrono::steady_clock::now()>=deadline)
+            throw std::runtime_error("timed out committing the live snapshot barrier");
+        (void)replicate_round();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    while(state_machine_.last_applied()<barrier) {
+        if(!is_leader()||node_.current_term()!=term)
+            throw std::runtime_error("leadership changed while applying the live snapshot barrier");
+        if(std::chrono::steady_clock::now()>=deadline)
+            throw std::runtime_error("timed out applying the live snapshot barrier");
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if(state_machine_.last_applied()!=barrier)
+        throw std::runtime_error("state machine advanced beyond the requested live snapshot barrier");
+
+    // Serialize with normal replication and automatic compaction. No new writes
+    // can be appended while proposal_lock is held, so every voter receives this
+    // exact state-machine image rather than a different local point-in-time copy.
+    std::lock_guard replication_lock(replication_mutex_);
+    std::lock_guard snapshot_lock(snapshot_mutex_);
+    const auto snapshot=state_machine_.create_snapshot(log_,snapshots_);
+    if(snapshot.last_included_index!=barrier)
+        throw std::runtime_error("created Raft snapshot does not match the committed barrier");
+    if(snapshot.last_included_index>log_.base_index())
+        log_.compact_prefix(snapshot.last_included_index,snapshot.last_included_term);
+
+    std::vector<RaftPeerConfig> targets;
+    {
+        std::lock_guard peers_lock(peers_mutex_);
+        targets=peers_;
+        targets.insert(targets.end(),learners_.begin(),learners_.end());
+    }
+    for(const auto& peer:targets) {
+        if(!is_leader()||node_.current_term()!=term)
+            throw std::runtime_error("leadership changed while distributing the live snapshot");
+        const auto tls=client_tls_for(peer.id);
+        if(!tls)throw std::runtime_error("missing authenticated TLS context for snapshot peer "+peer.id);
+        const auto response=send_install_snapshot(peer.endpoint,{term,node_id_,snapshot},&*tls);
+        if(response.term>term) {
+            node_.record_vote_response(peer.id,{response.term,false});
+            throw std::runtime_error("higher Raft term observed while distributing the live snapshot");
+        }
+        if(!response.success||response.last_included_index!=barrier)
+            throw std::runtime_error("peer "+peer.id+" rejected the live snapshot barrier");
+        progress_.record_success(peer.id,barrier);
+    }
+
+    const auto parent=destination.parent_path().empty()?std::filesystem::path("."):destination.parent_path();
+    std::filesystem::create_directories(parent);
+    if(std::filesystem::exists(destination))
+        throw std::filesystem::filesystem_error("live snapshot destination already exists",destination,
+                                                std::make_error_code(std::errc::file_exists));
+    auto staging=destination;
+    staging += ".tmp."+std::to_string(::getpid());
+    if(std::filesystem::exists(staging))
+        throw std::filesystem::filesystem_error("live snapshot staging path already exists",staging,
+                                                std::make_error_code(std::errc::file_exists));
+    if(!std::filesystem::create_directory(staging))
+        throw std::runtime_error("cannot create live snapshot staging directory");
+    (void)::chmod(staging.c_str(),0700);
+    auto sync_file=[](const std::filesystem::path& path) {
+        const int fd=::open(path.c_str(),O_RDONLY);
+        if(fd<0)throw std::system_error(errno,std::generic_category(),"open live snapshot export for fsync");
+        const int result=::fsync(fd),saved=errno;
+        const int closed=::close(fd),close_error=errno;
+        if(result<0)throw std::system_error(saved,std::generic_category(),"fsync live snapshot export");
+        if(closed<0)throw std::system_error(close_error,std::generic_category(),"close live snapshot export");
+    };
+    try {
+        const auto exported_snapshot=staging/"raft-snapshot.bin";
+        std::filesystem::copy_file(snapshots_.path(),exported_snapshot);
+        (void)::chmod(exported_snapshot.c_str(),0600);
+        std::ofstream meta(staging/"snapshot.meta",std::ios::binary|std::ios::trunc);
+        if(!meta)throw std::runtime_error("cannot create live snapshot metadata");
+        meta<<"format=SHARDKV_RAFT_LIVE_SNAPSHOT_V1\n"
+            <<"source_node="<<node_id_<<"\n"
+            <<"last_included_index="<<snapshot.last_included_index<<"\n"
+            <<"last_included_term="<<snapshot.last_included_term<<"\n";
+        if(configurations_) {
+            const auto members=configurations_->configuration().members();
+            meta<<"members=";
+            bool first=true;
+            for(const auto& member:members){if(!first)meta<<",";meta<<member;first=false;}
+            meta<<"\n";
+        }
+        meta.flush();
+        if(!meta)throw std::runtime_error("cannot write live snapshot metadata");
+        meta.close();
+        sync_file(exported_snapshot);
+        sync_file(staging/"snapshot.meta");
+        const int stage_fd=::open(staging.c_str(),O_RDONLY|O_DIRECTORY);
+        if(stage_fd<0)throw std::system_error(errno,std::generic_category(),"open live snapshot staging directory");
+        const int stage_sync=::fsync(stage_fd),stage_error=errno;::close(stage_fd);
+        if(stage_sync<0)throw std::system_error(stage_error,std::generic_category(),"fsync live snapshot staging directory");
+        std::filesystem::rename(staging,destination);
+        const int parent_fd=::open(parent.c_str(),O_RDONLY|O_DIRECTORY);
+        if(parent_fd<0)throw std::system_error(errno,std::generic_category(),"open live snapshot parent directory");
+        const int parent_sync=::fsync(parent_fd),parent_error=errno;::close(parent_fd);
+        if(parent_sync<0)throw std::system_error(parent_error,std::generic_category(),"fsync live snapshot parent directory");
+    } catch(...) {
+        std::error_code ignored;
+        std::filesystem::remove_all(staging,ignored);
+        throw;
+    }
+    return barrier;
+}
+
 void RaftClusterRuntime::start(){
     std::lock_guard lock(mutex_);
     if(started_)throw std::logic_error("Raft runtime already started");
