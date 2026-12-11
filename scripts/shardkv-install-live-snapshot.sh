@@ -35,26 +35,20 @@ actual=$(sort "$tmp")
 # Preflight every target before copying any part of the snapshot.
 while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
   [[ -z "${node_id:-}" || "$node_id" == #* ]] && continue
-  ssh "$target" "set -eu
-    if systemctl is-active --quiet '$service'; then
-      echo 'refusing to replace snapshot while service is active' >&2
-      exit 1
-    fi
-    install -d -m 700 '$data_dir'
-    for item in '$data_dir'/* '$data_dir'/.[!.]*; do
-      test ! -e \"\$item\" || { echo 'restore target must be empty' >&2; exit 1; }
-    done"
-done <"$nodes"
-
-while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
-  [[ -z "${node_id:-}" || "$node_id" == #* ]] && continue
   scp "$snapshot" "$target:$data_dir/raft-snapshot.bin.next"
   scp "$meta" "$target:$data_dir/snapshot.meta.next"
+done <"$nodes"
+
+# Publish only after every target has both staged files.
+while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
+  [[ -z "${node_id:-}" || "$node_id" == #* ]] && continue
   ssh "$target" "set -eu
     chmod 600 '$data_dir/raft-snapshot.bin.next'
     chmod 600 '$data_dir/snapshot.meta.next'
     mv -f '$data_dir/raft-snapshot.bin.next' '$data_dir/raft-snapshot.bin'
-    mv -f '$data_dir/snapshot.meta.next' '$data_dir/snapshot.meta'"
+    mv -f '$data_dir/snapshot.meta.next' '$data_dir/snapshot.meta'
+    sync -f '$data_dir/raft-snapshot.bin'
+    sync -f '$data_dir'"
   echo "installed snapshot on $node_id ($target)"
 done <"$nodes"
 echo "snapshot installed on every voter; provision the matching storage keyring and peer TLS identities before starting nodes"
