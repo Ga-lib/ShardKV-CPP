@@ -15,6 +15,7 @@ struct RaftTlsConfig {
     std::filesystem::path ca_file;
     std::filesystem::path certificate_file;
     std::filesystem::path private_key_file;
+    std::filesystem::path crl_file;
 
     // Reads SHARDKV_RAFT_TLS_CA/CERT/KEY. Set SHARDKV_RAFT_REQUIRE_TLS=1
     // to fail startup when peer TLS is not configured. Partial sets always fail.
@@ -68,7 +69,8 @@ private:
 
 [[nodiscard]] X509* load_raft_certificate(const std::filesystem::path& path);
 void verify_raft_certificate_chain(const X509* certificate,
-                                   const std::filesystem::path& ca_file);
+                                   const std::filesystem::path& ca_file,
+                                   const std::filesystem::path& crl_file = {});
 void verify_raft_certificate_identity(const X509* certificate,
                                       const std::string& expected_node_id);
 
