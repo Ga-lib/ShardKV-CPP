@@ -42,11 +42,16 @@ def verify_artifacts(root, artifacts):
             fail(f"duplicate artifact path: {rel}")
         seen.add(rel)
         target = root.joinpath(*path.parts)
+        resolved = target.resolve()
+        if not resolved.is_relative_to(root):
+            fail(f"artifact resolves outside bundle directory: {rel}")
         if not target.is_file() or target.stat().st_size == 0:
             fail(f"missing or empty evidence artifact: {rel}")
         digest = hashlib.sha256(target.read_bytes()).hexdigest()
         expected = item.get("sha256")
-        if expected and expected != digest:
+        if not isinstance(expected, str) or len(expected) != 64:
+            fail(f"artifact {rel} requires a SHA-256 digest")
+        if expected != digest:
             fail(f"SHA-256 mismatch for {rel}")
         verified.append({"path": rel, "sha256": digest, "bytes": target.stat().st_size})
     return verified
@@ -114,6 +119,11 @@ def main():
         else:
             validate_power_loss(data)
         artifacts = verify_artifacts(root, data.get("artifacts"))
+        if args.type == "power-loss":
+            included = {item["path"] for item in artifacts}
+            for index, event in enumerate(data["abrupt_power_events"]):
+                if event["controller_evidence"] not in included:
+                    fail(f"event {index} controller_evidence must reference a verified artifact")
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         print(f"INVALID: {exc}", file=sys.stderr)
         return 1
