@@ -25,7 +25,7 @@ check_cert() {
     failed=1
     return
   fi
-  if [[ -r "$ca" && -r "$crl" ]] && openssl verify -crl_check -CAfile "$ca" -CRLfile "$crl" "$path" >/dev/null 2>&1; then
+  if [[ -r "$ca" && -r "$crl" ]] && openssl verify -crl_check_all -CAfile "$ca" -CRLfile "$crl" "$path" >/dev/null 2>&1; then
     trusted=1
   fi
   local valid=0
@@ -41,7 +41,7 @@ check_cert() {
 }
 
 check_crl() {
-  local identity="$1" path="$2" ca="$3" next epoch verified=0
+  local identity="$1" path="$2" ca="$3" next last epoch last_epoch verified=0
   if [[ ! -r "$path" ]] || ! openssl crl -in "$path" -noout >/dev/null 2>&1; then
     printf 'shardkv_tls_crl_valid{identity="%s"} 0\n' "$identity"
     failed=1
@@ -51,15 +51,19 @@ check_crl() {
     verified=1
   fi
   if ! next=$(openssl crl -in "$path" -noout -nextupdate 2>/dev/null | sed 's/^nextUpdate=//') ||
-     [[ -z "$next" ]] || ! epoch=$(date -u -d "$next" +%s 2>/dev/null); then
+     ! last=$(openssl crl -in "$path" -noout -lastupdate 2>/dev/null | sed 's/^lastUpdate=//') ||
+     [[ -z "$next" || -z "$last" ]] ||
+     ! epoch=$(date -u -d "$next" +%s 2>/dev/null) ||
+     ! last_epoch=$(date -u -d "$last" +%s 2>/dev/null); then
     printf 'shardkv_tls_crl_valid{identity="%s"} 0\n' "$identity"
     failed=1
     return
   fi
   local valid=0
-  if (( epoch > now && verified == 1 )); then valid=1; else failed=1; fi
+  if (( epoch > now && last_epoch <= now && verified == 1 )); then valid=1; else failed=1; fi
   printf 'shardkv_tls_crl_valid{identity="%s"} %s\n' "$identity" "$valid"
   printf 'shardkv_tls_crl_next_update_timestamp_seconds{identity="%s"} %s\n' "$identity" "$epoch"
+  printf 'shardkv_tls_crl_last_update_timestamp_seconds{identity="%s"} %s\n' "$identity" "$last_epoch"
 }
 
 tmp=$(mktemp)
