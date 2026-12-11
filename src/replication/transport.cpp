@@ -27,6 +27,17 @@
 namespace shardkv::replication {
 namespace {
 constexpr std::uint32_t kMaxFrame = 2U * ReplicaLog::max_field_size + 17U;
+std::optional<RaftTlsConfig> replica_tls_config(const std::string& node_id) {
+    const char* ca=std::getenv("SHARDKV_REPLICA_TLS_CA");
+    const char* cert=std::getenv("SHARDKV_REPLICA_TLS_CERT");
+    const char* key=std::getenv("SHARDKV_REPLICA_TLS_KEY");
+    if(!ca&&!cert&&!key) return std::nullopt;
+    if(!ca||!*ca||!cert||!*cert||!key||!*key)
+        throw std::invalid_argument("replica mTLS requires SHARDKV_REPLICA_TLS_CA, SHARDKV_REPLICA_TLS_CERT, and SHARDKV_REPLICA_TLS_KEY together");
+    RaftTlsConfig config{node_id,ca,cert,key};
+    config.validate();
+    return config;
+}
 void put32(std::vector<std::uint8_t>& b, std::uint32_t v) {
     for (int s=24;s>=0;s-=8) b.push_back(static_cast<std::uint8_t>((v>>s)&255U));
 }
@@ -109,8 +120,8 @@ TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Opera
     const char* local_id=std::getenv("SHARDKV_REPLICA_NODE_ID");
     const char* peer_id=std::getenv("SHARDKV_REPLICA_PEER_ID");
     if(!local_id||!*local_id||!peer_id||!*peer_id) throw std::runtime_error("replica mTLS requires SHARDKV_REPLICA_NODE_ID and SHARDKV_REPLICA_PEER_ID");
-    auto tls_config=RaftTlsConfig::from_environment(local_id);
-    if(!tls_config) throw std::runtime_error("replica mTLS is mandatory; configure SHARDKV_RAFT_TLS_CA/CERT/KEY");
+    auto tls_config=replica_tls_config(local_id);
+    if(!tls_config) throw std::runtime_error("replica mTLS is mandatory; configure SHARDKV_REPLICA_TLS_CA/CERT/KEY");
     RaftTlsContext tls_context(*tls_config,RaftTlsRole::Client);
     const auto frame=make_frame(sequence,operation,key,value);
     addrinfo hints{}; hints.ai_family=AF_UNSPEC; hints.ai_socktype=SOCK_STREAM;
