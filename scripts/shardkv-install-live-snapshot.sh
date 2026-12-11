@@ -11,8 +11,8 @@ meta="$bundle/snapshot.meta"
 [[ -s "$snapshot" && -r "$meta" && -r "$nodes" ]] || { echo "snapshot bundle or node list is incomplete" >&2; exit 2; }
 [[ "$service" =~ ^[A-Za-z0-9_.@:-]+$ ]] || { echo "invalid systemd unit" >&2; exit 2; }
 grep -qx 'format=SHARDKV_RAFT_LIVE_SNAPSHOT_V1' "$meta" || { echo "unsupported live snapshot format" >&2; exit 2; }
-members=$(sed -n 's/^members=//p' "$meta")
-[[ -n "$members" ]] || { echo "snapshot metadata has no voter membership" >&2; exit 2; }
+members=$(sed -n 's/^nodes=//p' "$meta")
+[[ -n "$members" ]] || { echo "snapshot metadata has no voter/learner membership" >&2; exit 2; }
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
 
@@ -28,7 +28,7 @@ done <"$nodes"
 expected=$(tr ',' '\n' <<<"$members" | sort)
 actual=$(sort "$tmp")
 [[ -n "$actual" && "$expected" == "$actual" ]] || {
-  echo "node list must exactly match snapshot voter membership (without duplicates)" >&2
+  echo "node list must exactly match snapshot voter and learner membership (without duplicates)" >&2
   exit 1
 }
 
@@ -51,4 +51,4 @@ while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
     sync -f '$data_dir'"
   echo "installed snapshot on $node_id ($target)"
 done <"$nodes"
-echo "snapshot installed on every voter; provision the matching storage keyring and peer TLS identities before starting nodes"
+echo "snapshot installed on every configured node; provision the matching storage keyring and peer TLS identities before starting nodes"
