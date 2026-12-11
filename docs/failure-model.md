@@ -11,7 +11,7 @@
 - The TCP Raft runtime elects a leader, replicates and commits a client write on a majority, commits with one follower unreachable, catches that follower up after endpoint restoration, and elects a replacement after the current leader is stopped.
 - Raft mTLS tests validate CA trust, certificate validity and key matching, node identity URI SANs, mutual certificate presentation, and all six peer RPCs including snapshot transfer. A peer certificate whose identity does not match the RPC's claimed node ID is rejected.
 - Gateway backend mTLS validates the CA chain and exactly one backend URI SAN against the routed node ID. Gateway backend and inbound client TLS, standalone server client TLS, and Raft client-listener TLS contexts can be atomically reloaded on SIGHUP; active sessions retain their original context, and invalid replacement credentials leave the previous context active. Raft peer TLS contexts still require a controlled restart.
-- Gateway backend and client-facing server TLS contexts can load PEM CRLs and enable full-chain CRL checking. A configured but missing or unreadable CRL fails startup; CRLs are not fetched or refreshed automatically.
+- Gateway backend, client-facing server, and Raft peer TLS contexts can load PEM CRLs and enable full-chain CRL checking. A configured but missing or unreadable CRL fails startup; CRLs are not fetched or refreshed automatically.
 
 - Process restart and WAL replay.
 - Exclusive advisory lock prevents two Engine instances from opening the same data directory concurrently; the lock is released on clean close and automatically by the OS after process exit.
