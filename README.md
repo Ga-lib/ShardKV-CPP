@@ -251,6 +251,36 @@ Run `./build/shardkv-rebalance old-nodes.csv new-nodes.csv`. The tool copies eac
 
 Snapshots use a versioned checksummed format with a WAL byte boundary. A flush fsyncs the snapshot, atomically renames it, fsyncs the directory, truncates the WAL, fsyncs the truncated WAL, and publishes a zero boundary. Recovery skips only the WAL prefix already represented by the snapshot. If the process stops between truncation and publishing the zero boundary, startup detects the missing/truncated WAL and repairs the boundary before accepting writes. Each WAL append is fsynced before the in-memory state changes. The original length-prefixed snapshot format remains readable.
 
+### Engine storage keyring and rotation
+
+Engine WAL and snapshots accept the shared private storage keyring through
+`SHARDKV_WAL_KEYRING_FILE`. The file is owned by the service user, mode
+`0600` or stricter, and contains one active ID plus one or more 32-byte
+hexadecimal keys:
+
+```text
+active=engine-2026-12
+engine-2026-11=<64 hexadecimal characters>
+engine-2026-12=<64 hexadecimal characters>
+```
+
+New Engine snapshots use authenticated key-ID envelopes; the WAL stores its
+selected key ID in the durable `wal.log.keyid` sidecar and authenticates the
+actual key against the WAL header. Recovery prefers that ID and falls back
+across configured historical keys only when needed. Legacy single-key
+`SHARDKV_WAL_KEY_FILE` data remains readable.
+
+To rotate an Engine, stop writes or use the Engine API's
+`rotate_encryption_key()`. Add the new key while retaining every old key,
+set `active` to the new ID, and restart the service. Startup detects old-key
+snapshots/WALs and completes snapshot-first WAL rotation. Keep all historical
+keys until the node has restarted successfully and the WAL sidecar reports the
+new active ID. Then remove retired keys and restart once more to verify the
+node can recover with only the new key. If rotation is interrupted after the
+new snapshot is published, recovery uses the retained old key for the old WAL
+and safely completes the WAL reset. Never remove an old key before this
+verification.
+
 ## Design documentation
 
 - [Offline cluster backup and disaster recovery](docs/disaster-recovery.md)
