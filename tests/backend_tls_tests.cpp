@@ -106,6 +106,45 @@ int main(){
         handshake(false);
         handshake(true);
 
+        // Generate a real CA CRL that revokes the backend leaf certificate.
+        // The gateway must reject it during the TLS chain-validation handshake.
+        {
+            const auto index=root/"ca-index.txt",serial=root/"ca-serial",crlnumber=root/"ca-crlnumber";
+            const auto newcerts=root/"newcerts",ca_config=root/"ca.cnf",crl=root/"revoked.crl";
+            std::filesystem::create_directories(newcerts);
+            {std::ofstream(index).close();std::ofstream(serial)<<"1000\n";std::ofstream(crlnumber)<<"1000\n";}
+            {
+                std::ofstream cfg(ca_config);
+                cfg<<"[ ca ]\ndefault_ca = CA_default\n[ CA_default ]\n"
+                   <<"dir = "<<root.string()<<"\n"
+                   <<"database = "<<index.string()<<"\n"
+                   <<"new_certs_dir = "<<newcerts.string()<<"\n"
+                   <<"certificate = "<<ca_cert.string()<<"\n"
+                   <<"private_key = "<<ca_key.string()<<"\n"
+                   <<"serial = "<<serial.string()<<"\n"
+                   <<"crlnumber = "<<crlnumber.string()<<"\n"
+                   <<"default_md = sha256\ndefault_days = 2\ndefault_crl_days = 2\n"
+                   <<"policy = policy_any\n[ policy_any ]\ncommonName = supplied\n";
+            }
+            run("openssl ca -batch -config "+ca_config.string()+" -revoke "+backend_cert.string()+" >/dev/null 2>&1");
+            run("openssl ca -batch -config "+ca_config.string()+" -gencrl -out "+crl.string()+" >/dev/null 2>&1");
+            shardkv::network::BackendTlsConfig revoked_config{ca_cert,gateway_cert,gateway_key,crl};
+            shardkv::network::BackendTlsContext revoked_client(revoked_config);
+            int pair[2]{-1,-1};
+            require(::socketpair(AF_UNIX,SOCK_STREAM,0,pair)==0,"revocation socketpair must create");
+            std::thread revoked_server([&] {
+                std::unique_ptr<SSL,decltype(&SSL_free)> ssl(SSL_new(server_context.get()),SSL_free);
+                if(ssl&&SSL_set_fd(ssl.get(),pair[1])==1)(void)SSL_accept(ssl.get());
+                ::close(pair[1]);
+            });
+            std::unique_ptr<SSL,decltype(&SSL_free)> ssl(SSL_new(revoked_client.native_handle()),SSL_free);
+            require(ssl&&SSL_set_fd(ssl.get(),pair[0])==1,"revocation client session must initialize");
+            const int connected=SSL_connect(ssl.get());
+            const bool revoked=connected!=1||SSL_get_verify_result(ssl.get())==X509_V_ERR_CERT_REVOKED;
+            ::close(pair[0]);revoked_server.join();
+            require(revoked,"gateway must reject a CA-signed backend certificate listed in the configured CRL");
+        }
+
         // A raw TCP peer cannot complete the gateway's mandatory TLS handshake.
         {
             int pair[2]{-1,-1};
