@@ -12,25 +12,25 @@ failed=0
 metrics_file="${SHARDKV_TLS_METRICS_FILE:-}"
 
 check_cert() {
-  local identity="$1" path="$2" expiry
+  local identity="$1" path="$2" ca="$3" expiry epoch trusted=0
   if [[ ! -r "$path" ]]; then
     printf 'shardkv_tls_certificate_valid{identity="%s"} 0\n' "$identity"
     printf 'shardkv_tls_certificate_expiring_soon{identity="%s"} 1\n' "$identity"
     failed=1
     return
   fi
-  if ! expiry=$(openssl x509 -in "$path" -noout -enddate 2>/dev/null | sed 's/^notAfter=//'); then
+  if ! expiry=$(openssl x509 -in "$path" -noout -enddate 2>/dev/null | sed 's/^notAfter=//') ||
+     ! epoch=$(date -u -d "$expiry" +%s 2>/dev/null); then
     printf 'shardkv_tls_certificate_valid{identity="%s"} 0\n' "$identity"
     failed=1
     return
   fi
-  local epoch
-  if ! epoch=$(date -u -d "$expiry" +%s 2>/dev/null); then
-    printf 'shardkv_tls_certificate_valid{identity="%s"} 0\n' "$identity"
-    failed=1
-    return
+  if [[ -r "$ca" ]] && openssl verify -CAfile "$ca" "$path" >/dev/null 2>&1; then
+    trusted=1
   fi
-  printf 'shardkv_tls_certificate_valid{identity="%s"} %s\n' "$identity" "$((epoch > now ? 1 : 0))"
+  local valid=0
+  if (( epoch > now && trusted == 1 )); then valid=1; else failed=1; fi
+  printf 'shardkv_tls_certificate_valid{identity="%s"} %s\n' "$identity" "$valid"
   printf 'shardkv_tls_certificate_expiry_timestamp_seconds{identity="%s"} %s\n' "$identity" "$epoch"
   if (( epoch - now <= warn_seconds )); then
     printf 'shardkv_tls_certificate_expiring_soon{identity="%s"} 1\n' "$identity"
@@ -41,40 +41,39 @@ check_cert() {
 }
 
 check_crl() {
-  local identity="$1" path="$2" next epoch
+  local identity="$1" path="$2" ca="$3" next epoch verified=0
   if [[ ! -r "$path" ]] || ! openssl crl -in "$path" -noout >/dev/null 2>&1; then
     printf 'shardkv_tls_crl_valid{identity="%s"} 0\n' "$identity"
     failed=1
     return
   fi
-  if ! next=$(openssl crl -in "$path" -noout -nextupdate 2>/dev/null | sed 's/^nextUpdate=//') || [[ -z "$next" ]]; then
+  if [[ -r "$ca" ]] && openssl crl -in "$path" -noout -verify -CAfile "$ca" >/dev/null 2>&1; then
+    verified=1
+  fi
+  if ! next=$(openssl crl -in "$path" -noout -nextupdate 2>/dev/null | sed 's/^nextUpdate=//') ||
+     [[ -z "$next" ]] || ! epoch=$(date -u -d "$next" +%s 2>/dev/null); then
     printf 'shardkv_tls_crl_valid{identity="%s"} 0\n' "$identity"
     failed=1
     return
   fi
-  if ! epoch=$(date -u -d "$next" +%s 2>/dev/null); then
-    printf 'shardkv_tls_crl_valid{identity="%s"} 0\n' "$identity"
-    failed=1
-    return
-  fi
-  printf 'shardkv_tls_crl_valid{identity="%s"} %s\n' "$identity" "$((epoch > now ? 1 : 0))"
+  local valid=0
+  if (( epoch > now && verified == 1 )); then valid=1; else failed=1; fi
+  printf 'shardkv_tls_crl_valid{identity="%s"} %s\n' "$identity" "$valid"
   printf 'shardkv_tls_crl_next_update_timestamp_seconds{identity="%s"} %s\n' "$identity" "$epoch"
-  if (( epoch <= now )); then failed=1; fi
 }
 
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
 exec 3>&1
 exec 1>"$tmp"
-for spec in \
-  "raft_peer:${SHARDKV_RAFT_TLS_CERT:-}:${SHARDKV_RAFT_TLS_CRL:-}" \
-  "client_listener:${SHARDKV_CLIENT_TLS_CERT:-}:${SHARDKV_CLIENT_TLS_CRL:-}"; do
-  IFS=: read -r identity cert crl <<<"$spec"
-  if [[ -n "$cert" || -n "$crl" ]]; then
-    check_cert "$identity" "$cert"
-    check_crl "$identity" "$crl"
-  fi
-done
+if [[ -n "${SHARDKV_RAFT_TLS_CERT:-}" || -n "${SHARDKV_RAFT_TLS_CRL:-}" ]]; then
+  check_cert raft_peer "${SHARDKV_RAFT_TLS_CERT:-}" "${SHARDKV_RAFT_TLS_CA:-}"
+  check_crl raft_peer "${SHARDKV_RAFT_TLS_CRL:-}" "${SHARDKV_RAFT_TLS_CA:-}"
+fi
+if [[ -n "${SHARDKV_CLIENT_TLS_CERT:-}" || -n "${SHARDKV_CLIENT_TLS_CRL:-}" ]]; then
+  check_cert client_listener "${SHARDKV_CLIENT_TLS_CERT:-}" "${SHARDKV_CLIENT_TLS_CA:-}"
+  check_crl client_listener "${SHARDKV_CLIENT_TLS_CRL:-}" "${SHARDKV_CLIENT_TLS_CA:-}"
+fi
 exec 1>&3
 if [[ -n "$metrics_file" ]]; then
   mkdir -p "$(dirname "$metrics_file")"
