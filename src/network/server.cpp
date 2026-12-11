@@ -22,15 +22,19 @@
 #include <sys/time.h>
 
 namespace {
+volatile std::sig_atomic_t reload_requested=0;
+void handle_reload(int) { reload_requested=1; }
 void serve_client(int client, shardkv::Engine* engine,
-                  shardkv::replication::LeaderNode* leader, SSL_CTX* tls_context) {
+                  shardkv::replication::LeaderNode* leader,
+                  const shardkv::network::ClientTlsContext* client_tls) {
+    auto tls_context=client_tls?client_tls->snapshot():std::shared_ptr<SSL_CTX>{};
     std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
     shardkv::network::ClientRole role = shardkv::network::ClientRole::Admin;
     if (tls_context) {
         timeval handshake_timeout{10,0};
         (void)::setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&handshake_timeout,sizeof(handshake_timeout));
         (void)::setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&handshake_timeout,sizeof(handshake_timeout));
-        tls.reset(SSL_new(tls_context));
+        tls.reset(SSL_new(tls_context.get()));
         if (!tls || SSL_set_fd(tls.get(), client) != 1 || SSL_accept(tls.get()) != 1) return;
         try { role = shardkv::network::verify_client_identity(tls.get()).role; }
         catch (...) { return; }
@@ -151,8 +155,13 @@ int main(int argc, char** argv) {
         if (leader) std::cout << " with asynchronous follower replication";
         std::cout << std::endl;
         shardkv::network::install_shutdown_handlers();
+        struct sigaction reload_action{};
+        reload_action.sa_handler=handle_reload;
+        sigemptyset(&reload_action.sa_mask);
+        if(::sigaction(SIGHUP,&reload_action,nullptr)<0)
+            throw std::runtime_error("cannot install server SIGHUP reload handler");
         shardkv::network::TcpWorkerPool workers(16,240,[&](int client) {
-            serve_client(client,engine.get(),leader.get(), client_tls ? client_tls->native_handle() : nullptr);
+            serve_client(client,engine.get(),leader.get(),client_tls.get());
         });
         while(!shardkv::network::shutdown_requested) {
             pollfd ready{listener,POLLIN,0};
@@ -161,6 +170,17 @@ int main(int argc, char** argv) {
                 if(errno==EINTR) continue;
                 const auto failure=errno; ::close(listener);
                 throw std::runtime_error(std::string("server poll failed: ")+std::strerror(failure));
+            }
+            if(reload_requested) {
+                reload_requested=0;
+                if(client_tls) {
+                    try {
+                        client_tls->reload();
+                        std::cout<<"client TLS credentials, trust roots, and CRL reloaded"<<std::endl;
+                    } catch(const std::exception& error) {
+                        std::cerr<<"client TLS reload rejected; retaining previous context: "<<error.what()<<std::endl;
+                    }
+                }
             }
             if(result==0) continue;
             if(!(ready.revents&POLLIN)) {
