@@ -3,6 +3,7 @@
 import argparse
 import math
 import os
+import shutil
 import pathlib
 import socket
 import statistics
@@ -71,6 +72,43 @@ def request(port, command, timeout=3.0):
             if len(data) > 1024 * 1024:
                 raise RuntimeError("oversized server response")
         return data.decode().strip()
+
+
+def partition_follower(node, block):
+    """Drop new Raft TCP connections to one node; requires root/iptables."""
+    action = "-I" if block else "-D"
+    rules = [
+        ("INPUT", "--dport", str(node["raft"])),
+        ("OUTPUT", "--dport", str(node["raft"])),
+    ]
+    for chain, port_match, port in rules:
+        command = ["iptables", action, chain, "-p", "tcp", port_match, port, "-j", "DROP"]
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def admin_status(node):
+    path = node["directory"] / "raft-admin.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2.0)
+        sock.connect(str(path))
+        sock.sendall(b"STATUS\\n")
+        return sock.recv(4096).decode().strip()
+
+
+def wait_for_node_caught_up(node, minimum_index, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            status = admin_status(node)
+            fields = dict(item.split("=", 1) for item in status.split()[1:] if "=" in item)
+            if (status.startswith("OK ") and
+                    int(fields.get("last_applied", "0")) >= minimum_index and
+                    int(fields.get("apply_lag", "1")) == 0):
+                return
+        except (OSError, ValueError, KeyError):
+            pass
+        time.sleep(0.1)
+    raise RuntimeError(f"partitioned follower {node['id']} did not catch up to index {minimum_index}")
 
 
 def metrics_request(port, path):
@@ -148,6 +186,8 @@ def main():
     parser.add_argument("--startup-timeout", type=float, default=15.0)
     parser.add_argument("--failover", action="store_true",
                         help="stop the leader and verify a replacement commits and reads data")
+    parser.add_argument("--partition-follower", action="store_true",
+                        help="isolate one follower with iptables, commit on the majority, then verify catch-up (requires root)")
     args = parser.parse_args()
     if args.operations < 2 or args.startup_timeout <= 0:
         parser.error("--operations must be >= 2 and startup timeout must be positive")
@@ -233,6 +273,29 @@ def main():
                 if "shardkv_raft_commit_index " not in metrics or "shardkv_raft_apply_lag " not in metrics:
                     raise RuntimeError(f"Prometheus metrics missing on {node['id']}: {metrics[:1000]}")
             print("observability=passed healthz=3/3 readyz=3/3 prometheus=3/3")
+            if args.partition_follower:
+                if os.geteuid() != 0 or shutil.which("iptables") is None:
+                    raise RuntimeError("--partition-follower requires root and iptables")
+                follower = next(node for node in nodes if node is not current)
+                partitioned = False
+                expected_index = 0
+                try:
+                    partition_follower(follower, True)
+                    partitioned = True
+                    for index in range(args.operations, args.operations + 12):
+                        response, current = request_current_leader(
+                            nodes, current, f"SET partition:{index} committed", timeout=10.0)
+                        if response != "OK":
+                            raise RuntimeError(f"majority write failed during follower partition: {response}")
+                    status_fields = dict(
+                        item.split("=", 1) for item in admin_status(current).split()[1:]
+                        if "=" in item)
+                    expected_index = int(status_fields.get("commit_index", "0"))
+                finally:
+                    if partitioned:
+                        partition_follower(follower, False)
+                wait_for_node_caught_up(follower, expected_index)
+                print(f"partition=passed isolated={follower['id']} majority_writes=12 healed=1 follower_caught_up={expected_index}")
             if args.failover:
                 old_leader = current
                 old_leader["process"].terminate()
