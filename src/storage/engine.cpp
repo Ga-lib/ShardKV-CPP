@@ -770,6 +770,18 @@ std::vector<std::pair<std::string,std::string>> Engine::scan() const {
     return {values_.begin(),values_.end()};
 }
 
+EngineStats Engine::stats() const {
+    std::lock_guard lock(mutex_);
+    std::error_code error;
+    const auto bytes=std::filesystem::file_size(wal_path_,error);
+    return EngineStats{
+        static_cast<std::uint64_t>(values_.size()),
+        error?0:static_cast<std::uint64_t>(bytes),
+        snapshot_wal_boundary_,
+        wal_encryption_enabled_
+    };
+}
+
 void Engine::flush() {
     std::lock_guard lock(mutex_);
     const auto boundary=std::filesystem::exists(wal_path_)?std::filesystem::file_size(wal_path_):0;
