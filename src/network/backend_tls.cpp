@@ -64,29 +64,51 @@ void BackendTlsConfig::validate() const {
         throw std::runtime_error("gateway backend TLS client certificate is not currently valid");
 }
 
-BackendTlsContext::BackendTlsContext(const BackendTlsConfig& config) {
-    config.validate();
-    context_.reset(SSL_CTX_new(TLS_client_method()));
-    if(!context_) throw std::runtime_error(ssl_error("cannot allocate gateway backend TLS context"));
-    if(SSL_CTX_set_min_proto_version(context_.get(),TLS1_2_VERSION)!=1)
+BackendTlsContext::BackendTlsContext(const BackendTlsConfig& config):config_(config) {
+    context_=build_context();
+}
+
+std::shared_ptr<SSL_CTX> BackendTlsContext::build_context() const {
+    config_.validate();
+    SSL_CTX* raw=SSL_CTX_new(TLS_client_method());
+    if(!raw) throw std::runtime_error(ssl_error("cannot allocate gateway backend TLS context"));
+    std::shared_ptr<SSL_CTX> context(raw,[](SSL_CTX* p){if(p)SSL_CTX_free(p);});
+    if(SSL_CTX_set_min_proto_version(context.get(),TLS1_2_VERSION)!=1)
         throw std::runtime_error(ssl_error("cannot set gateway backend TLS minimum version"));
-    SSL_CTX_set_options(context_.get(),SSL_OP_NO_COMPRESSION|SSL_OP_NO_RENEGOTIATION);
-    SSL_CTX_set_verify_depth(context_.get(),4);
-    SSL_CTX_set_verify(context_.get(),SSL_VERIFY_PEER,nullptr);
-    if(SSL_CTX_load_verify_locations(context_.get(),config.ca_file.c_str(),nullptr)!=1)
+    SSL_CTX_set_options(context.get(),SSL_OP_NO_COMPRESSION|SSL_OP_NO_RENEGOTIATION);
+    SSL_CTX_set_verify_depth(context.get(),4);
+    SSL_CTX_set_verify(context.get(),SSL_VERIFY_PEER,nullptr);
+    if(SSL_CTX_load_verify_locations(context.get(),config_.ca_file.c_str(),nullptr)!=1)
         throw std::runtime_error(ssl_error("cannot load gateway backend trust CA"));
-    if(!config.crl_file.empty()) {
-        if(SSL_CTX_load_verify_locations(context_.get(),config.crl_file.c_str(),nullptr)!=1)
+    if(!config_.crl_file.empty()) {
+        if(SSL_CTX_load_verify_locations(context.get(),config_.crl_file.c_str(),nullptr)!=1)
             throw std::runtime_error(ssl_error("cannot load gateway backend certificate revocation list"));
-        if(X509_STORE_set_flags(SSL_CTX_get_cert_store(context_.get()),
+        if(X509_STORE_set_flags(SSL_CTX_get_cert_store(context.get()),
                 X509_V_FLAG_CRL_CHECK|X509_V_FLAG_CRL_CHECK_ALL)!=1)
             throw std::runtime_error(ssl_error("cannot enable gateway backend certificate revocation checks"));
     }
-    if(SSL_CTX_use_certificate_chain_file(context_.get(),config.certificate_file.c_str())!=1)
+    if(SSL_CTX_use_certificate_chain_file(context.get(),config_.certificate_file.c_str())!=1)
         throw std::runtime_error(ssl_error("cannot load gateway backend client certificate chain"));
-    if(SSL_CTX_use_PrivateKey_file(context_.get(),config.private_key_file.c_str(),SSL_FILETYPE_PEM)!=1||
-       SSL_CTX_check_private_key(context_.get())!=1)
+    if(SSL_CTX_use_PrivateKey_file(context.get(),config_.private_key_file.c_str(),SSL_FILETYPE_PEM)!=1||
+       SSL_CTX_check_private_key(context.get())!=1)
         throw std::runtime_error(ssl_error("cannot load or validate gateway backend client private key"));
+    return context;
+}
+
+std::shared_ptr<SSL_CTX> BackendTlsContext::snapshot() const {
+    std::lock_guard lock(mutex_);
+    return context_;
+}
+
+SSL_CTX* BackendTlsContext::native_handle() const noexcept {
+    std::lock_guard lock(mutex_);
+    return context_.get();
+}
+
+void BackendTlsContext::reload() {
+    auto replacement=build_context();
+    std::lock_guard lock(mutex_);
+    context_.swap(replacement);
 }
 
 void verify_backend_identity(SSL* session,const std::string& expected_node_id) {
