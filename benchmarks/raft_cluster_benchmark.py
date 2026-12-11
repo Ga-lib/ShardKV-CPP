@@ -388,6 +388,7 @@ def main():
                         "shardkv_raft_apply_lag " not in metrics or
                         "shardkv_client_requests_total " not in metrics or
                         'shardkv_client_request_duration_seconds_bucket{le="+Inf"}' not in metrics or
+                        "shardkv_client_request_duration_seconds_count " not in metrics or
                         "shardkv_process_uptime_seconds " not in metrics):
                     raise RuntimeError(f"Prometheus metrics missing on {node['id']}: {metrics[:1000]}")
             print("observability=passed healthz=3/3 readyz=3/3 prometheus=3/3")
