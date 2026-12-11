@@ -81,17 +81,26 @@ def partition_follower(node, block):
         ("INPUT", "--dport", str(node["raft"])),
         ("OUTPUT", "--dport", str(node["raft"])),
     ]
-    for chain, port_match, port in rules:
-        command = ["iptables", action, chain, "-p", "tcp", port_match, port, "-j", "DROP"]
-        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-
+    applied = []
+    try:
+        for chain, port_match, port in rules:
+            command = ["iptables", action, chain, "-p", "tcp", port_match, port, "-j", "DROP"]
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            applied.append((chain, port_match, port))
+    except Exception:
+        if block:
+            for chain, port_match, port in reversed(applied):
+                subprocess.run(
+                    ["iptables", "-D", chain, "-p", "tcp", port_match, port, "-j", "DROP"],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raise
 
 def admin_status(node):
     path = node["directory"] / "raft-admin.sock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(2.0)
         sock.connect(str(path))
-        sock.sendall(b"STATUS\\n")
+        sock.sendall(b"STATUS\n")
         return sock.recv(4096).decode().strip()
 
 
