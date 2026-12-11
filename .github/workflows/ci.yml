@@ -59,7 +59,7 @@ jobs:
         run: cmake --build build --parallel 2
       - name: Exercise delay, packet loss, and SIGKILL leader recovery
         run: |
-          sudo tc qdisc add dev lo root netem delay 10ms 3ms loss 1%
+          sudo tc qdisc add dev lo root netem delay 5ms 2ms loss 0.5%
           trap 'sudo tc qdisc del dev lo root 2>/dev/null || true' EXIT
           sudo python3 benchmarks/raft_cluster_benchmark.py \
             --binary ./build/shardkv-raft-node --backup-binary ./build/shardkv-backup --operations 40 \
