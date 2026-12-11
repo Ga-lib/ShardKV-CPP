@@ -184,6 +184,9 @@ int main(int argc,char** argv) {
         std::unique_ptr<shardkv::network::ClientTlsContext> client_tls;
         if (const auto config = shardkv::network::ClientTlsConfig::from_environment())
             client_tls = std::make_unique<shardkv::network::ClientTlsContext>(*config);
+        if (shardkv::network::production_mode_enabled() &&
+            (!client_tls || !shardkv::network::environment_is_one("SHARDKV_CLIENT_REQUIRE_MTLS")))
+            throw std::runtime_error("production gateway mode also requires inbound client mTLS and SHARDKV_CLIENT_REQUIRE_MTLS=1");
         const shardkv::routing::Partitioner router(read_nodes(argv[1]));
         const int listener=::socket(AF_INET,SOCK_STREAM,0);
         if(listener<0)throw std::runtime_error("gateway socket creation failed");
