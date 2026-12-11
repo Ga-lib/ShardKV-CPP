@@ -582,14 +582,35 @@ void Engine::load_snapshot() {
     if(::close(fd)<0)
         throw std::system_error(errno,std::generic_category(),"close snapshot after recovery read");
 
-    const bool encrypted_snapshot=bytes.size()>=kEncryptedSnapshotMagicV2.size()&&
+    const bool encrypted_snapshot_v2=bytes.size()>=kEncryptedSnapshotMagicV2.size()&&
         std::equal(kEncryptedSnapshotMagicV2.begin(),kEncryptedSnapshotMagicV2.end(),bytes.begin());
-    if(wal_encryption_enabled_&&!encrypted_snapshot)
+    const bool encrypted_snapshot_v3=bytes.size()>=kEncryptedSnapshotMagicV3.size()&&
+        std::equal(kEncryptedSnapshotMagicV3.begin(),kEncryptedSnapshotMagicV3.end(),bytes.begin());
+    if(wal_encryption_enabled_&&!encrypted_snapshot_v2&&!encrypted_snapshot_v3)
         throw std::runtime_error("plaintext snapshot refused while encryption is enabled; perform an explicit offline snapshot migration");
-    if(encrypted_snapshot) {
-        if(!wal_encryption_enabled_)
-            throw std::runtime_error("encrypted snapshot requires SHARDKV_WAL_KEY_FILE");
-        bytes=decrypt_snapshot(wal_key_,bytes);
+    if((encrypted_snapshot_v2||encrypted_snapshot_v3)&&!wal_encryption_enabled_)
+        throw std::runtime_error("encrypted snapshot requires a configured storage keyring");
+    if(encrypted_snapshot_v3) {
+        replication::detail::StorageKeyring ring;
+        ring.keys=wal_keys_;ring.active_id=active_wal_key_id_;ring.enabled=true;
+        auto opened=replication::detail::decrypt_storage_file_keyring(
+            ring,kEncryptedSnapshotMagicV3,kEngineSnapshotContextV3,bytes,kMaxSnapshotBytes);
+        if(opened.key_id!=active_wal_key_id_) needs_key_rotation_=true;
+        bytes=std::move(opened.plaintext);
+    } else if(encrypted_snapshot_v2) {
+        bool decrypted=false;
+        std::string last_error="no configured keys";
+        for(const auto& [id,key]:wal_keys_) {
+            try {
+                bytes=decrypt_snapshot(key,bytes);
+                if(id!=active_wal_key_id_) needs_key_rotation_=true;
+                decrypted=true;
+                break;
+            } catch(const std::exception& error) { last_error=error.what(); }
+        }
+        if(!decrypted)
+            throw std::runtime_error("legacy encrypted snapshot could not be opened with configured keys: "+last_error);
+        needs_key_rotation_=true;
     }
 
     if(bytes.size()>=4&&std::equal(kSnapshotMagic.begin(),kSnapshotMagic.end(),bytes.begin())) {
@@ -634,7 +655,8 @@ void Engine::write_snapshot(std::uint64_t wal_boundary) {
     }
     append_u32(bytes,crc32(bytes.data(),bytes.size()));
     if(wal_encryption_enabled_) {
-        auto encrypted=encrypt_snapshot(wal_key_,bytes);
+        const auto encrypted=replication::detail::encrypt_storage_file_keyed(
+            wal_key_,active_wal_key_id_,0,kEncryptedSnapshotMagicV3,kEngineSnapshotContextV3,bytes);
         atomic_write(snapshot_path_,encrypted,S_IRUSR|S_IWUSR);
     } else {
         atomic_write(snapshot_path_,bytes);
