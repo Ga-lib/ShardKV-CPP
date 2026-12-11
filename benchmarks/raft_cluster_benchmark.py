@@ -188,6 +188,8 @@ def main():
                         help="stop the leader and verify a replacement commits and reads data")
     parser.add_argument("--partition-follower", action="store_true",
                         help="isolate one follower with iptables, commit on the majority, then verify catch-up (requires root)")
+    parser.add_argument("--crash-leader", action="store_true",
+                        help="use SIGKILL rather than graceful shutdown for the failover phase")
     args = parser.parse_args()
     if args.operations < 2 or args.startup_timeout <= 0:
         parser.error("--operations must be >= 2 and startup timeout must be positive")
@@ -298,7 +300,10 @@ def main():
                 print(f"partition=passed isolated={follower['id']} majority_writes=12 healed=1 follower_caught_up={expected_index}")
             if args.failover:
                 old_leader = current
-                old_leader["process"].terminate()
+                if args.crash_leader:
+                    old_leader["process"].kill()
+                else:
+                    old_leader["process"].terminate()
                 old_leader["process"].wait(timeout=5)
                 remaining = [node for node in nodes if node is not old_leader]
                 replacement = wait_for_leader(remaining, args.startup_timeout)
@@ -312,7 +317,8 @@ def main():
                 response, replacement = request_current_leader(remaining, replacement, "GET after-failover", timeout=8.0)
                 if response != "VALUE durable":
                     raise RuntimeError("post-failover write was not readable")
-                print("failover=passed committed_data=verified replacement_leader=verified")
+                termination = "SIGKILL" if args.crash_leader else "SIGTERM"
+                print(f"failover=passed termination={termination} committed_data=verified replacement_leader=verified")
         finally:
             for node in nodes:
                 process = node["process"]
