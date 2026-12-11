@@ -18,7 +18,7 @@ trap 'rm -f "$tmp"' EXIT
 
 # Validate the complete membership map before changing any remote node.
 while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
-  [[ -z "${node_id:-}" || "$node_id" == #* ]] && continue
+  [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
   [[ -z "${extra:-}" && "$node_id" =~ ^[A-Za-z0-9._-]{1,64}$ &&
      "$target" =~ ^[A-Za-z0-9_.@:-]+$ && "$data_dir" =~ ^/[A-Za-z0-9_./-]+$ ]] || {
        echo "invalid node row in CSV" >&2; exit 2;
@@ -34,14 +34,14 @@ actual=$(sort "$tmp")
 
 # Preflight every target before copying any part of the snapshot.
 while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
-  [[ -z "${node_id:-}" || "$node_id" == #* ]] && continue
+  [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
   scp "$snapshot" "$target:$data_dir/raft-snapshot.bin.next"
   scp "$meta" "$target:$data_dir/snapshot.meta.next"
 done <"$nodes"
 
 # Publish only after every target has both staged files.
 while IFS=, read -r node_id target data_dir extra || [[ -n "${node_id:-}" ]]; do
-  [[ -z "${node_id:-}" || "$node_id" == #* ]] && continue
+  [[ -z "${node_id:-}" || "$node_id" == \#* ]] && continue
   ssh "$target" "set -eu
     chmod 600 '$data_dir/raft-snapshot.bin.next'
     chmod 600 '$data_dir/snapshot.meta.next'
