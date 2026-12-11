@@ -38,6 +38,7 @@ std::optional<ClientTlsConfig> ClientTlsConfig::from_environment() {
     const char* ca=std::getenv("SHARDKV_CLIENT_TLS_CA");
     const char* cert=std::getenv("SHARDKV_CLIENT_TLS_CERT");
     const char* key=std::getenv("SHARDKV_CLIENT_TLS_KEY");
+    const char* crl=std::getenv("SHARDKV_CLIENT_TLS_CRL");
     const char* required=std::getenv("SHARDKV_CLIENT_REQUIRE_MTLS");
     if(required&&*required&&std::string(required)!="0"&&std::string(required)!="1")
         throw std::invalid_argument("SHARDKV_CLIENT_REQUIRE_MTLS must be 0 or 1");
@@ -49,7 +50,7 @@ std::optional<ClientTlsConfig> ClientTlsConfig::from_environment() {
     }
     if(!ca||!*ca||!cert||!*cert||!key||!*key)
         throw std::invalid_argument("client TLS CA, certificate, and private key must be configured together");
-    ClientTlsConfig config{ca,cert,key};
+    ClientTlsConfig config{ca,cert,key,crl&&*crl?crl:""};
     config.validate();
     return config;
 }
@@ -57,6 +58,7 @@ std::optional<ClientTlsConfig> ClientTlsConfig::from_environment() {
 void ClientTlsConfig::validate() const {
     readable_file(ca_file,"CA file");
     readable_file(certificate_file,"server certificate");
+    if(!crl_file.empty()) readable_file(crl_file,"certificate revocation list");
     check_private_key_file(private_key_file);
     std::unique_ptr<BIO,decltype(&BIO_free)> bio(BIO_new_file(private_key_file.c_str(),"r"),BIO_free);
     if(!bio) throw std::runtime_error(ssl_error("cannot open client TLS private key"));
@@ -87,6 +89,13 @@ ClientTlsContext::ClientTlsContext(const ClientTlsConfig& config) {
     X509_VERIFY_PARAM_set_purpose(SSL_CTX_get0_param(context_.get()),X509_PURPOSE_SSL_CLIENT);
     if(SSL_CTX_load_verify_locations(context_.get(),config.ca_file.c_str(),nullptr)!=1)
         throw std::runtime_error(ssl_error("cannot load client trust CA"));
+    if(!config.crl_file.empty()) {
+        if(SSL_CTX_load_verify_locations(context_.get(),config.crl_file.c_str(),nullptr)!=1)
+            throw std::runtime_error(ssl_error("cannot load client certificate revocation list"));
+        if(X509_STORE_set_flags(SSL_CTX_get_cert_store(context_.get()),
+                X509_V_FLAG_CRL_CHECK|X509_V_FLAG_CRL_CHECK_ALL)!=1)
+            throw std::runtime_error(ssl_error("cannot enable client certificate revocation checks"));
+    }
     if(SSL_CTX_use_certificate_chain_file(context_.get(),config.certificate_file.c_str())!=1)
         throw std::runtime_error(ssl_error("cannot load client TLS server certificate chain"));
     if(SSL_CTX_use_PrivateKey_file(context_.get(),config.private_key_file.c_str(),SSL_FILETYPE_PEM)!=1||
