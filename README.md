@@ -296,10 +296,10 @@ This is an educational system, not a production database. This is an educational
 
 The following are the highest-value gaps; the project remains educational and experimental:
 
-1. **Complete Engine key lifecycle:** add durable key IDs, multi-key recovery, and crash-safe WAL/snapshot rotation; keep historical keys until every file has been re-encrypted and restart-verified.
-2. **Complete cluster disaster recovery:** the new signed offline cluster backup script requires every node to remain stopped. A live Raft snapshot coordinator, committed-index barrier, and automated multi-node restore drills remain future work.
+1. **Operationalize Engine key lifecycle:** Engine WAL/snapshot key IDs, multi-key recovery, and crash-safe snapshot-first rotation are implemented. Continue scheduled rotation drills, cross-version migration tests, and old-key retirement verification on real deployments.
+2. **Complete cluster disaster recovery:** the signed offline cluster backup script verifies all node backups and stages multi-node restores, but requires every node to remain stopped. A live Raft snapshot coordinator, committed-index barrier, and automated multi-host restore drills remain future work.
 3. **Complete certificate lifecycle:** gateway backend TLS can reload on SIGHUP. Inbound gateway, standalone server, and Raft server TLS identities still require controlled restarts after renewal or CRL updates.
-4. **Improve operations:** `INFO` now reports key count, WAL bytes, snapshot boundary, encryption state, and Raft role/term/commit/applied indexes. Structured logs, readiness/liveness endpoints, external metrics export, replication-lag gauges, and latency histograms remain outstanding.
+4. **Improve operations:** `INFO` reports key count, WAL bytes, snapshot boundary, encryption state, and Raft role/term/commit/applied indexes. Structured logs, readiness/liveness endpoints, external metrics export, replication-lag gauges, and latency histograms remain outstanding.
 5. **Expand distributed verification:** add sustained multi-host packet-loss/partition tests and model-based Raft membership/snapshot checks. Existing fault-injection and loopback tests are valuable but are not a formal safety proof or power-loss certification.
 6. **Measure realistic performance:** benchmark multiple hosts under sustained mixed workloads, follower lag, snapshot transfer, and failure recovery. Do not treat loopback timings as production capacity.
 
