@@ -8,6 +8,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
 find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS SSL Crypto)
 
+# TLS contexts support CRL validation and safe gateway certificate reload.
+
 add_library(shardkv
     src/backup/backup.cpp
     src/storage/engine.cpp
