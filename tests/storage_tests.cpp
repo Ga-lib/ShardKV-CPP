@@ -3972,6 +3972,58 @@ int main() {
                     throw std::runtime_error("restore legacy Engine key test configuration");
             }
 
+            // Migrate an existing single-key Engine generation into a keyring.
+            {
+                const auto migration_dir=root/"engine-legacy-keyring-migration";
+                {
+                    shardkv::Engine legacy(migration_dir);
+                    legacy.put("legacy-migration","preserve-existing-records");
+                    legacy.flush();
+                }
+                std::array<unsigned char,32> legacy_key{};
+                {
+                    std::ifstream input(key_path,std::ios::binary);
+                    input.read(reinterpret_cast<char*>(legacy_key.data()),static_cast<std::streamsize>(legacy_key.size()));
+                    require(input.gcount()==static_cast<std::streamsize>(legacy_key.size()),
+                            "legacy Engine key fixture must be readable");
+                }
+                static constexpr char digits[]="0123456789abcdef";
+                std::string legacy_hex;
+                for(const auto value:legacy_key) {
+                    legacy_hex.push_back(digits[value>>4U]);
+                    legacy_hex.push_back(digits[value&0x0fU]);
+                }
+                OPENSSL_cleanse(legacy_key.data(),legacy_key.size());
+                const auto migration_ring=root/"engine-legacy-migration-keyring.conf";
+                const auto write_migration_ring=[&](bool keep_legacy) {
+                    std::ofstream ring(migration_ring,std::ios::trunc);
+                    ring<<"active=engine-new\n";
+                    if(keep_legacy)ring<<"legacy="<<legacy_hex<<"\n";
+                    ring<<"engine-new="<<std::string(64,'2')<<"\n";
+                    ring.close();
+                    if(!ring||::chmod(migration_ring.c_str(),S_IRUSR|S_IWUSR)<0)
+                        throw std::runtime_error("write Engine legacy migration keyring");
+                };
+                write_migration_ring(true);
+                if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0||
+                   ::setenv("SHARDKV_WAL_KEYRING_FILE",migration_ring.c_str(),1)<0)
+                    throw std::runtime_error("enable Engine legacy keyring migration");
+                {
+                    shardkv::Engine migrated(migration_dir);
+                    require(migrated.get("legacy-migration")=="preserve-existing-records",
+                            "keyring migration must recover data encrypted with the legacy single key");
+                }
+                write_migration_ring(false);
+                {
+                    shardkv::Engine verified(migration_dir);
+                    require(verified.get("legacy-migration")=="preserve-existing-records",
+                            "migrated Engine must reopen after retiring the legacy key");
+                }
+                if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0||
+                   ::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                    throw std::runtime_error("restore legacy Engine key after migration test");
+            }
+
             // Raft log encryption uses a per-file HKDF subkey and fresh salt/nonce
             // for each atomic replacement. The same external master key is shared
             // with Engine storage, but cryptographic contexts remain separated.
