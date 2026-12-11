@@ -316,9 +316,9 @@ requires client mTLS (`SHARDKV_CLIENT_REQUIRE_MTLS=1` and the three
 `SHARDKV_CLIENT_TLS_*` files) plus encrypted storage
 (`SHARDKV_WAL_KEY_FILE`). The Raft node additionally requires peer mTLS
 (`SHARDKV_RAFT_REQUIRE_TLS=1` and the three `SHARDKV_RAFT_TLS_*` files).
-The gateway and legacy replica transport deliberately refuse production mode:
-gateway-to-backend mTLS/identity validation is absent, and the legacy replica
-transport is plaintext with an unencrypted ReplicaLog. The legacy server
+The gateway deliberately refuses production mode because gateway-to-backend
+mTLS/identity validation is absent. The legacy replica transport requires mTLS
+and encrypted ReplicaLog storage in production mode. The legacy server
 follower-replication mode is also blocked. This gate is a safety interlock,
 not a production-readiness certification; do not unset it to bypass these
 limitations in a production deployment.
