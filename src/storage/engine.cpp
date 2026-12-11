@@ -86,27 +86,6 @@ void verify_wal_frame_header(const std::array<unsigned char,32>& key,
 }
 
 
-std::array<unsigned char,32> load_wal_key() {
-    const char* configured=std::getenv("SHARDKV_WAL_KEY_FILE");
-    if(!configured||!*configured) return {};
-    const int fd=::open(configured,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
-    if(fd<0) throw std::system_error(errno,std::generic_category(),"open WAL encryption key");
-    struct Guard { int fd; ~Guard(){if(fd>=0)::close(fd);} } guard{fd};
-    struct stat st{};
-    if(::fstat(fd,&st)<0) throw std::system_error(errno,std::generic_category(),"stat WAL encryption key");
-    if(!S_ISREG(st.st_mode)||st.st_uid!=::geteuid()||(st.st_mode&0077)!=0||
-       st.st_nlink!=1||st.st_size!=32)
-        throw std::runtime_error("WAL key must be a 32-byte regular file owned by this user with mode 0600 or stricter");
-    std::array<unsigned char,32> key{};
-    std::size_t offset=0;
-    while(offset<key.size()) {
-        const auto n=::read(fd,key.data()+offset,key.size()-offset);
-        if(n<0&&errno==EINTR) continue;
-        if(n<=0) throw std::runtime_error("cannot read complete WAL encryption key");
-        offset+=static_cast<std::size_t>(n);
-    }
-    return key;
-}
 std::array<unsigned char,kWalHeaderSize> make_encrypted_wal_header(
     const std::array<unsigned char,32>& key) {
     std::array<unsigned char,kWalHeaderSize> header{};
@@ -707,6 +686,7 @@ void Engine::recover() {
             if(!std::equal(header.begin(),header.begin()+static_cast<std::ptrdiff_t>(prefix),kWalMagic.begin()))
                 throw std::runtime_error("unrecognized partial WAL header; refusing destructive repair");
             wal_generation_=initialize_encrypted_wal(wal_path_,wal_key_);
+            persist_wal_key_id(wal_key_id_path_,active_wal_key_id_);
             return;
         }
         throw std::runtime_error("plaintext WAL detected while encryption is enabled; perform an explicit offline WAL migration");
