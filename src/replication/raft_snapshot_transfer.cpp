@@ -1,4 +1,6 @@
 #include "shardkv/replication/raft_snapshot_transfer.hpp"
+#include "shardkv/replication/detail/encrypted_file.hpp"
+#include <openssl/crypto.h>
 
 #include <algorithm>
 #include <array>
@@ -14,6 +16,11 @@ namespace shardkv::replication {
 namespace {
 constexpr std::uint64_t kMaxSnapshot = 256ULL * 1024ULL * 1024ULL;
 constexpr std::array<std::uint8_t,4> kMetaMagic{'S','K','T','1'};
+constexpr std::array<std::uint8_t,8> kEncryptedMetaMagic{'S','K','V','T','R','N','1',0};
+constexpr std::string_view kTransferMetadataContext="ShardKV Raft snapshot transfer metadata v1";
+void cleanse_keyring(StorageKeyring& ring) {
+ for(auto& entry:ring.keys) OPENSSL_cleanse(entry.second.data(),entry.second.size());
+}
 void put32(std::vector<std::uint8_t>& b,std::uint32_t v){for(int s=24;s>=0;s-=8)b.push_back(static_cast<std::uint8_t>(v>>s));}
 void put64(std::vector<std::uint8_t>& b,std::uint64_t v){for(int s=56;s>=0;s-=8)b.push_back(static_cast<std::uint8_t>(v>>s));}
 std::uint32_t get32(const std::uint8_t*p){return(std::uint32_t(p[0])<<24U)|(std::uint32_t(p[1])<<16U)|(std::uint32_t(p[2])<<8U)|p[3];}
@@ -114,7 +121,15 @@ void RaftSnapshotTransferStore::persist_metadata(){
  const auto&x=*transfer_;std::vector<std::uint8_t>b(kMetaMagic.begin(),kMetaMagic.end());
  put32(b,static_cast<std::uint32_t>(x.transfer_id.size()));b.insert(b.end(),x.transfer_id.begin(),x.transfer_id.end());
  put64(b,x.last_included_index);put64(b,x.last_included_term);put64(b,x.total_bytes);put64(b,x.durable_offset);put32(b,x.checksum);put32(b,crc(b.data(),b.size()));
- auto tmp=metadata_path_.string()+".tmp";int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);
+ auto keyring=detail::load_storage_keyring();
+ if(keyring.enabled) {
+  const auto active=keyring.keys.find(keyring.active_id);
+  if(active==keyring.keys.end())throw std::runtime_error("active transfer-metadata encryption key is missing");
+  b=detail::encrypt_storage_file_keyed(active->second,keyring.active_id,x.durable_offset,
+       kEncryptedMetaMagic,kTransferMetadataContext,b);
+  cleanse_keyring(keyring);
+ }
+ auto tmp=metadata_path_.string()+".tmp";int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
  if(fd<0)throw std::system_error(errno,std::generic_category(),"create transfer metadata");
  try{write_file(fd,b);if(::fsync(fd)<0)throw std::system_error(errno,std::generic_category(),"fsync transfer metadata");if(::close(fd)<0)throw std::system_error(errno,std::generic_category(),"close transfer metadata");fd=-1;}
  catch(...){if(fd>=0)::close(fd);throw;}
@@ -123,9 +138,24 @@ void RaftSnapshotTransferStore::persist_metadata(){
 }
 void RaftSnapshotTransferStore::recover(){
  if(!std::filesystem::exists(metadata_path_)){std::error_code ec;std::filesystem::remove(data_path_,ec);return;}
- auto size=std::filesystem::file_size(metadata_path_);if(size<4+4+8*4+4+4||size>512)throw std::runtime_error("invalid snapshot transfer metadata size");
- std::vector<std::uint8_t>b(static_cast<std::size_t>(size));int fd=::open(metadata_path_.c_str(),O_RDONLY);if(fd<0)throw std::system_error(errno,std::generic_category(),"open transfer metadata");
- try{read_all_at(fd,b.data(),b.size(),0);::close(fd);}catch(...){::close(fd);throw;}
+ int fd=::open(metadata_path_.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);if(fd<0)throw std::system_error(errno,std::generic_category(),"open transfer metadata");
+ struct stat st{};if(::fstat(fd,&st)<0){int e=errno;::close(fd);throw std::system_error(e,std::generic_category(),"stat transfer metadata");}
+ if(!S_ISREG(st.st_mode)||st.st_size<0||st.st_size>1024){::close(fd);throw std::runtime_error("invalid snapshot transfer metadata size");}
+ std::vector<std::uint8_t>b(static_cast<std::size_t>(st.st_size));
+ try{if(!b.empty())read_all_at(fd,b.data(),b.size(),0);::close(fd);}catch(...){::close(fd);throw;}
+ auto keyring=detail::load_storage_keyring();
+ const bool encrypted=b.size()>=kEncryptedMetaMagic.size()&&
+     std::equal(kEncryptedMetaMagic.begin(),kEncryptedMetaMagic.end(),b.begin());
+ if(keyring.enabled) {
+  if(!encrypted){cleanse_keyring(keyring);throw std::runtime_error("plaintext snapshot transfer metadata refused while storage encryption is enabled");}
+  auto opened=detail::decrypt_storage_file_keyring(keyring,kEncryptedMetaMagic,
+       kTransferMetadataContext,b,512);
+  cleanse_keyring(keyring);
+  b=std::move(opened.plaintext);
+ } else {
+  cleanse_keyring(keyring);
+  if(encrypted)throw std::runtime_error("encrypted snapshot transfer metadata requires the storage keyring");
+ }
  if(!std::equal(kMetaMagic.begin(),kMetaMagic.end(),b.begin()))throw std::runtime_error("invalid transfer metadata magic");
  const auto n=get32(b.data()+4);if(n==0||n>128||size!=4+4+n+8*4+4+4)throw std::runtime_error("invalid transfer metadata fields");
  const auto stored=get32(b.data()+b.size()-4);if(crc(b.data(),b.size()-4)!=stored)throw std::runtime_error("transfer metadata checksum mismatch");
