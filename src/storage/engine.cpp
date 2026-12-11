@@ -431,6 +431,12 @@ void atomic_write(const std::filesystem::path& path,const std::vector<std::uint8
     }
     sync_directory(path.parent_path());
 }
+void persist_wal_key_id(const std::filesystem::path& path,const std::string& key_id) {
+    if(key_id.empty()||key_id.size()>64)
+        throw std::invalid_argument("invalid Engine WAL key ID");
+    std::vector<std::uint8_t> bytes(key_id.begin(),key_id.end());
+    atomic_write(path,bytes,S_IRUSR|S_IWUSR);
+}
 void truncate_file(const std::filesystem::path& path) {
     const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0644);
     if(fd<0) throw std::system_error(errno,std::generic_category(),"open WAL for truncation");
@@ -667,7 +673,10 @@ void Engine::write_snapshot(std::uint64_t wal_boundary) {
 void Engine::recover() {
     if(!std::filesystem::exists(wal_path_)) {
         if(snapshot_wal_boundary_>0) write_snapshot(0);
-        if(wal_encryption_enabled_) wal_generation_=initialize_encrypted_wal(wal_path_,wal_key_);
+        if(wal_encryption_enabled_) {
+            wal_generation_=initialize_encrypted_wal(wal_path_,wal_key_);
+            persist_wal_key_id(wal_key_id_path_,active_wal_key_id_);
+        }
         return;
     }
     auto wal_size=std::filesystem::file_size(wal_path_);
@@ -704,7 +713,22 @@ void Engine::recover() {
     }
     if(encrypted) {
         if(wal_size<kWalHeaderSize) throw std::runtime_error("truncated encrypted WAL header");
-        wal_generation_=verify_encrypted_wal_header(wal_key_,header.data());
+        bool header_authenticated=false;
+        std::string matched_key_id;
+        std::string last_key_error="no configured storage keys";
+        for(const auto& [id,key]:wal_keys_) {
+            try {
+                wal_generation_=verify_encrypted_wal_header(key,header.data());
+                wal_key_=key;
+                matched_key_id=id;
+                header_authenticated=true;
+                break;
+            } catch(const std::exception& error) { last_key_error=error.what(); }
+        }
+        if(!header_authenticated)
+            throw std::runtime_error("encrypted WAL could not be authenticated with configured keys: "+last_key_error);
+        if(matched_key_id!=active_wal_key_id_) needs_key_rotation_=true;
+        persist_wal_key_id(wal_key_id_path_,matched_key_id);
         if(snapshot_wal_boundary_!=0&&snapshot_wal_boundary_<kWalHeaderSize)
             throw std::runtime_error("snapshot WAL boundary points inside encrypted WAL header");
         std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),{});
