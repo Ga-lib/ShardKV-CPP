@@ -323,6 +323,7 @@ SHARDKV_CERT_WARN_DAYS=30 \
 SHARDKV_RAFT_TLS_CA=/etc/shardkv/ca.crt \
 SHARDKV_RAFT_TLS_CERT=/etc/shardkv/node.crt \
 SHARDKV_RAFT_TLS_CRL=/etc/shardkv/crl.pem \
+SHARDKV_TLS_METRICS_FILE=/var/lib/node_exporter/textfile_collector/shardkv_tls.prom \
 bash scripts/shardkv-cert-expiry-metrics.sh
 ```
 
