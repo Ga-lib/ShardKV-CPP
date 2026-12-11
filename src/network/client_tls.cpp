@@ -28,7 +28,7 @@ void readable_file(const std::filesystem::path& p,const char* label) {
 }
 void check_private_key_file(const std::filesystem::path& p) {
     struct stat st{};
-    if(::stat(p.c_str(),&st)!=0||!S_ISREG(st.st_mode)||st.st_uid!=::geteuid()||
+    if(::lstat(p.c_str(),&st)!=0||!S_ISREG(st.st_mode)||st.st_uid!=::geteuid()||
        (st.st_mode&0077)!=0||st.st_nlink!=1||::access(p.c_str(),R_OK)!=0)
         throw std::invalid_argument("client TLS private key must be owned by this user, mode 0600 or stricter, and have one hard link");
 }
