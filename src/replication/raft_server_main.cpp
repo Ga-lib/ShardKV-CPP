@@ -305,6 +305,9 @@ int main(int argc,char**argv){
                 throw std::runtime_error("production mode requires Raft peer mTLS and SHARDKV_RAFT_REQUIRE_TLS=1");
             if (!shardkv::network::storage_encryption_key_configured())
                 throw std::runtime_error("production mode requires SHARDKV_WAL_KEY_FILE for encrypted storage");
+            const char* crl=std::getenv("SHARDKV_CLIENT_TLS_CRL");
+            if(!crl||!*crl)
+                throw std::runtime_error("production mode requires SHARDKV_CLIENT_TLS_CRL for client certificate revocation");
         }
         shardkv::replication::RaftClusterRuntime runtime(node_id,peers,raft_port,node,log,progress,machine,snapshots,
             std::chrono::milliseconds(1000),std::chrono::milliseconds(2000),std::chrono::milliseconds(100),4096,&transfers,&configurations,std::move(raft_tls));
