@@ -29,6 +29,16 @@
 namespace {
 using shardkv::routing::Node;
 
+bool send_all(int fd,const std::string& data) {
+    std::size_t sent=0;
+    while(sent<data.size()) {
+        const auto n=::send(fd,data.data()+sent,data.size()-sent,MSG_NOSIGNAL);
+        if(n<=0) return false;
+        sent+=static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
 std::string forward(const Node& node,const std::string& command,SSL_CTX* backend_tls) {
     if(!backend_tls) throw std::runtime_error("gateway backend mTLS context is unavailable");
     addrinfo hints{};hints.ai_family=AF_UNSPEC;hints.ai_socktype=SOCK_STREAM;
@@ -64,7 +74,7 @@ std::string forward(const Node& node,const std::string& command,SSL_CTX* backend
                 if(n<=0) break;
                 response.append(buffer,static_cast<std::size_t>(n));
                 const auto newline=response.find('\\n');
-                if(newline!=std::string::npos) { response.resize(newline); return response; }
+                if(newline!=std::string::npos) { response.resize(newline); ::close(fd); return response; }
             }
         } catch(...) {
             ::close(fd);
