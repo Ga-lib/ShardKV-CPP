@@ -5265,10 +5265,14 @@ int main() {
         { const int fd=connect_idle(node_a_port);::close(fd); }
         { const int fd=connect_idle(node_b_port);::close(fd); }
         for(const auto child:gateway_children) {
-            ::kill(child,SIGTERM);
+            (void)::kill(child,SIGTERM);
             int child_status=0;(void)::waitpid(child,&child_status,0);
-            require(WIFEXITED(child_status) && WEXITSTATUS(child_status)==0,
-                    "gateway and storage servers should exit cleanly after SIGTERM");
+            if(!WIFEXITED(child_status)||WEXITSTATUS(child_status)!=0) {
+                std::string detail="gateway/storage child "+std::to_string(child)+" did not exit cleanly";
+                if(WIFSIGNALED(child_status)) detail+="; signal="+std::to_string(WTERMSIG(child_status));
+                else if(WIFEXITED(child_status)) detail+="; exit="+std::to_string(WEXITSTATUS(child_status));
+                throw std::runtime_error(detail);
+            }
         }
         gateway_children.clear();
         (void)::unsetenv("SHARDKV_GATEWAY_BACKEND_TLS_CA");
