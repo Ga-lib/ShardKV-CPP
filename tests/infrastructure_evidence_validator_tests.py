@@ -76,9 +76,18 @@ class EvidenceValidatorTests(unittest.TestCase):
         self.assertNotEqual(self.run_validator("power-loss", data).returncode, 0)
 
     def test_rejects_hash_mismatch(self):
-        result = self.run_validator("multi-host", self.multi_host(), {"logs/run.log": "tampered"})
-        # Hashes are generated from the supplied bytes; mutate the manifest after helper setup below.
-        self.assertEqual(result.returncode, 0, result.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            evidence = root / "logs" / "run.log"
+            evidence.parent.mkdir(parents=True)
+            evidence.write_text("tampered", encoding="utf-8")
+            data = self.multi_host()
+            data["artifacts"] = [{"path": "logs/run.log", "sha256": "0" * 64}]
+            (root / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+            result = subprocess.run([sys.executable, str(VALIDATOR), "--type", "multi-host", str(root)],
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SHA-256 mismatch", result.stderr)
 
     def test_rejects_missing_artifact(self):
         data = self.multi_host()
