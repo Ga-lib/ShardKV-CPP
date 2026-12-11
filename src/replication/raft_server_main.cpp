@@ -349,6 +349,14 @@ int main(int argc,char**argv){
                         std::cerr<<"Raft client TLS reload rejected; retaining previous context: "<<error.what()<<std::endl;
                     }
                 }
+                if(raft_tls) {
+                    try {
+                        runtime.reload_peer_tls();
+                        std::cout<<"Raft peer TLS credentials, trust roots, and CRL reloaded"<<std::endl;
+                    } catch(const std::exception& error) {
+                        std::cerr<<"Raft peer TLS reload rejected; retaining previous contexts: "<<error.what()<<std::endl;
+                    }
+                }
             }
             if(rc==0)continue;
             if(ready[1].revents&POLLIN)
