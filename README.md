@@ -337,7 +337,7 @@ The Raft node's client-facing TCP listener supports mutual TLS and the
 existing ShardKV client certificate roles. Configure
 `SHARDKV_CLIENT_TLS_CA`, `SHARDKV_CLIENT_TLS_CERT`, and
 `SHARDKV_CLIENT_TLS_KEY` on each node. Set `SHARDKV_CLIENT_REQUIRE_MTLS=1`
-to make missing credentials a startup error. Set `SHARDKV_CLIENT_TLS_CRL` to a PEM CRL to enable full-chain client-certificate revocation checks; the process fails startup if the configured CRL cannot be loaded. The standalone storage server and Raft node currently load their client TLS identity and CRL at startup; restart them after renewing certificates or changing their CRL. Client certificates must contain
+to make missing credentials a startup error. Set `SHARDKV_CLIENT_TLS_CRL` to a PEM CRL to enable full-chain client-certificate revocation checks. Set `SHARDKV_RAFT_TLS_CRL` to a PEM CRL to enable full-chain Raft peer-certificate revocation checks; the process fails startup if the configured CRL cannot be loaded. The standalone storage server and Raft node currently load their client TLS identity and CRL at startup; restart them after renewing certificates or changing their CRL. Client certificates must contain
 one supported URI SAN: `spiffe://shardkv/client/reader/<client-id>`,
 `spiffe://shardkv/client/writer/<client-id>`, or
 `spiffe://shardkv/client/admin/<client-id>`. Readers may issue GET, INFO,
