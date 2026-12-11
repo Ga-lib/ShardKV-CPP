@@ -61,9 +61,9 @@ bash scripts/shardkv-cluster-backup.sh restore "$tmp/cluster" "$tmp/restored" \
 [[ -f "$tmp/restored/node-a/restored-payload" && -f "$tmp/restored/node-b/restored-payload" ]]
 
 # Historical backup generations can be verified and restored through the keyring path.
-bash scripts/shardkv-cluster-backup.sh verify "$tmp/cluster" \\
+bash scripts/shardkv-cluster-backup.sh verify "$tmp/cluster" \
   --trusted-key "$tmp/signing-public.pem" --keyring "$tmp/backup-keyring"
-bash scripts/shardkv-cluster-backup.sh restore "$tmp/cluster" "$tmp/restored-keyring" \\
+bash scripts/shardkv-cluster-backup.sh restore "$tmp/cluster" "$tmp/restored-keyring" \
   --trusted-key "$tmp/signing-public.pem" --keyring "$tmp/backup-keyring"
 [[ -f "$tmp/restored-keyring/node-a/restored-payload" && -f "$tmp/restored-keyring/node-b/restored-payload" ]]
 
