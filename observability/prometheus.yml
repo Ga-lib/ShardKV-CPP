@@ -1,0 +1,26 @@
+# Install one local Prometheus instance per ShardKV host, or adapt the
+# scrape target through an authenticated local collector. The Raft metrics
+# listener intentionally binds to loopback only.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/shardkv-alerts.yml
+
+scrape_configs:
+  - job_name: shardkv-raft
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:9108"]
+        labels:
+          cluster: shardkv
+          node: replace-with-this-host-node-id
+
+  # Optional: expose certificate textfile metrics through node_exporter.
+  - job_name: node-exporter
+    static_configs:
+      - targets: ["127.0.0.1:9100"]
+        labels:
+          cluster: shardkv
+          node: replace-with-this-host-node-id
