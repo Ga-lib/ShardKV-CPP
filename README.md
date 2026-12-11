@@ -327,7 +327,7 @@ limitations in a production deployment.
 
 The legacy asynchronous ReplicaLog TCP transport now requires mutual TLS; it has
 no plaintext mode or downgrade fallback. Configure the existing
-`SHARDKV_RAFT_TLS_CA`, `SHARDKV_RAFT_TLS_CERT`, and `SHARDKV_RAFT_TLS_KEY`
+`SHARDKV_REPLICA_TLS_CA`, `SHARDKV_REPLICA_TLS_CERT`, and `SHARDKV_REPLICA_TLS_KEY`
 files on each sender and receiver. The certificate URI SAN identifies the
 local node as `spiffe://shardkv/raft/node/<node-id>`. Set
 `SHARDKV_REPLICA_NODE_ID` to that local certificate identity and
