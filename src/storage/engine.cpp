@@ -499,24 +499,34 @@ void Engine::append_wal(Op op,std::string_view key,std::string_view value) {
         fd=::open(wal_path_.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC|O_NOFOLLOW);
     if(fd<0) throw std::system_error(errno,std::generic_category(),"open WAL");
     struct stat wal_stat{};
-    if(::fstat(fd,&wal_stat)<0||!S_ISREG(wal_stat.st_mode)||::fchmod(fd,S_IRUSR|S_IWUSR)<0) {
-        const int saved=errno?errno:EINVAL;
+    if(::fstat(fd,&wal_stat)<0) {
+        const int saved=errno;(void)::close(fd);
+        throw std::system_error(saved,std::generic_category(),"stat WAL file");
+    }
+    if(!S_ISREG(wal_stat.st_mode)) {
         (void)::close(fd);
-        throw std::system_error(saved,std::generic_category(),"validate and restrict WAL file");
+        throw std::system_error(EINVAL,std::generic_category(),"WAL path is not a regular file");
+    }
+    if(::fchmod(fd,S_IRUSR|S_IWUSR)<0) {
+        const int saved=errno;(void)::close(fd);
+        throw std::system_error(saved,std::generic_category(),"restrict WAL permissions");
     }
     const bool written=write_all(fd,record.data(),record.size());
     const int write_error=errno;
     const int sync_result=written?::fsync(fd):-1;
     const int sync_error=errno;
     const int close_result=::close(fd);
-    int close_error=errno;
+    int close_error=close_result<0?errno:0;
+    bool close_failed=close_result<0;
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
-    if(const char* fail=std::getenv("SHARDKV_TEST_ENGINE_WAL_CLOSE");fail&&*fail=='1')
+    if(const char* fail=std::getenv("SHARDKV_TEST_ENGINE_WAL_CLOSE");fail&&*fail=='1') {
+        close_failed=true;
         close_error=EIO;
+    }
 #endif
-    if(!written||sync_result<0||close_result<0||close_error==EIO) {
+    if(!written||sync_result<0||close_failed) {
         recovery_required_=true;
-        const int saved=!written?write_error:(sync_result<0?sync_error:(close_error?close_error:EIO));
+        const int saved=!written?write_error:(sync_result<0?sync_error:close_error);
         throw std::system_error(saved?saved:EIO,std::generic_category(),"append/fsync/close WAL; restart required");
     }
     if(created) {
