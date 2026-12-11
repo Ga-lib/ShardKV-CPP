@@ -196,7 +196,7 @@ chmod 600 ./backup-encryption.key
 
 ## Raft cluster (experimental)
 
-Build includes `shardkv-raft-node`, which combines a Raft RPC listener and a client TCP listener. Each node needs a unique ID, data directory, client port, Raft port, and a peer endpoint registry. Peer arguments use `peer-id@host:raft-port`. The registry may include prospective voters; active voters are recovered from the durable committed configuration.
+Build includes `shardkv-raft-node`, which combines a Raft RPC listener and a client TCP listener. Each node needs a unique ID, data directory, client port, Raft port, and a peer endpoint registry. Peer arguments use `peer-id@host:raft-port`. The registry may include prospective voters; active voters are recovered from the durable committed configuration. On multi-interface hosts, set `SHARDKV_RAFT_BIND_ADDRESS` to the node's IPv4 address to bind the peer listener and source outbound peer RPCs from that address; `SHARDKV_CLIENT_BIND_ADDRESS` independently selects the client-listener address. If unset, the existing default bind behavior is retained.
 
 Run each command in a separate terminal:
 
