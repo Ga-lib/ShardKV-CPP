@@ -199,6 +199,7 @@ def percentile(values, p):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, help="path to shardkv-raft-node")
+    parser.add_argument("--backup-binary", help="optional path to shardkv-backup for signed/encrypted live snapshot round-trip")
     parser.add_argument("--operations", type=int, default=100)
     parser.add_argument("--startup-timeout", type=float, default=15.0)
     parser.add_argument("--failover", action="store_true",
@@ -297,6 +298,34 @@ def main():
                 if int(fields.get("last_applied", "0")) < snapshot_index:
                     raise RuntimeError(f"node {node['id']} did not apply the live snapshot barrier")
             print(f"live_snapshot=passed barrier_index={snapshot_index} nodes=3")
+            if args.backup_binary:
+                backup_binary = os.path.abspath(args.backup_binary)
+                if not os.path.isfile(backup_binary):
+                    raise RuntimeError("backup binary does not exist: " + backup_binary)
+                signing_private = root / "backup-signing-private.pem"
+                signing_public = root / "backup-signing-public.pem"
+                backup_key = root / "backup-encryption.key"
+                subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519",
+                                "-out", str(signing_private)], check=True)
+                subprocess.run(["openssl", "pkey", "-in", str(signing_private),
+                                "-pubout", "-out", str(signing_public)], check=True)
+                os.chmod(signing_private, 0o600)
+                backup_key.write_bytes(os.urandom(32))
+                os.chmod(backup_key, 0o600)
+                archive = root / "live-snapshot-archive"
+                restored_bundle = root / "restored-live-snapshot"
+                subprocess.run([backup_binary, "create", str(bundle), str(archive),
+                                "--signing-key", str(signing_private),
+                                "--encryption-key", str(backup_key)], check=True)
+                subprocess.run([backup_binary, "verify", str(archive),
+                                "--trusted-key", str(signing_public),
+                                "--encryption-key", str(backup_key)], check=True)
+                subprocess.run([backup_binary, "restore", str(archive), str(restored_bundle),
+                                "--trusted-key", str(signing_public),
+                                "--encryption-key", str(backup_key)], check=True)
+                if not (restored_bundle / "raft-snapshot.bin").is_file() or not (restored_bundle / "snapshot.meta").is_file():
+                    raise RuntimeError("signed live snapshot restore is missing required files")
+                print("live_backup=passed signed=1 encrypted=1 verified=1 restored=1")
 
             # Exercise the real HTTP probes and Prometheus scrape on every node.
             for node in nodes:
