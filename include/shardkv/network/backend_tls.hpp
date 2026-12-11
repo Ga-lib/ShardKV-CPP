@@ -3,6 +3,7 @@
 #include <openssl/ssl.h>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace shardkv::network {
@@ -22,10 +23,16 @@ public:
     ~BackendTlsContext() = default;
     BackendTlsContext(const BackendTlsContext&) = delete;
     BackendTlsContext& operator=(const BackendTlsContext&) = delete;
-    [[nodiscard]] SSL_CTX* native_handle() const noexcept { return context_.get(); }
+    [[nodiscard]] SSL_CTX* native_handle() const noexcept;
+    [[nodiscard]] std::shared_ptr<SSL_CTX> snapshot() const;
+    // Build a replacement completely before swapping it into service.
+    void reload();
 private:
     struct Deleter { void operator()(SSL_CTX* p) const noexcept { if (p) SSL_CTX_free(p); } };
-    std::unique_ptr<SSL_CTX, Deleter> context_;
+    [[nodiscard]] std::shared_ptr<SSL_CTX> build_context() const;
+    BackendTlsConfig config_;
+    mutable std::mutex mutex_;
+    std::shared_ptr<SSL_CTX> context_;
 };
 
 // Requires a verified CA chain and exactly one matching backend URI SAN:
