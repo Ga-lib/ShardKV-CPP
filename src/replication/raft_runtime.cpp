@@ -203,8 +203,10 @@ std::uint64_t RaftClusterRuntime::create_live_snapshot_bundle(
             const auto configuration=configurations_->configuration();
             const auto members=configuration.members();
             std::set<std::string> all_nodes=members;
+            std::set<std::string> learner_ids;
             for(const auto& [learner,endpoint]:configuration.learners()) {
                 (void)endpoint;
+                learner_ids.insert(learner);
                 all_nodes.insert(learner);
             }
             auto write_ids=[&meta](const char* label,const auto& ids) {
@@ -214,7 +216,7 @@ std::uint64_t RaftClusterRuntime::create_live_snapshot_bundle(
                 meta<<"\n";
             };
             write_ids("members=",members);
-            write_ids("learners=",configuration.learners());
+            write_ids("learners=",learner_ids);
             write_ids("nodes=",all_nodes);
         }
         meta.flush();
