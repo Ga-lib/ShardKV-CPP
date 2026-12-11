@@ -293,6 +293,7 @@ variables and run:
 
 ```bash
 SHARDKV_CERT_WARN_DAYS=30 \
+SHARDKV_RAFT_TLS_CA=/etc/shardkv/ca.crt \
 SHARDKV_RAFT_TLS_CERT=/etc/shardkv/node.crt \
 SHARDKV_RAFT_TLS_CRL=/etc/shardkv/crl.pem \
 bash scripts/shardkv-cert-expiry-metrics.sh
