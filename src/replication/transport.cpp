@@ -170,6 +170,7 @@ TransportReply send_record(const Endpoint& endpoint,std::uint64_t sequence,Opera
 }
 
 void run_replica_server(std::uint16_t port,const std::string& data_directory) {
+    (void)::signal(SIGPIPE,SIG_IGN);
     if (shardkv::network::production_mode_enabled()) {
         const char* keyring=std::getenv("SHARDKV_WAL_KEYRING_FILE");
         if(!keyring||!*keyring)
