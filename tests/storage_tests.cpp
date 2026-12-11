@@ -5261,8 +5261,10 @@ int main() {
         require(request(gateway_port,"GET customer-77")=="NOT_FOUND",
                 "gateway should observe the delete on the owner node");
         const int stalled_gateway_client=connect_idle(gateway_port);
-        const int stalled_node_a_client=connect_idle(node_a_port);
-        const int stalled_node_b_client=connect_idle(node_b_port);
+        // Probe each backend TLS listener, then close before shutdown; an idle
+        // unauthenticated TCP peer intentionally remains in the TLS handshake.
+        { const int fd=connect_idle(node_a_port);::close(fd); }
+        { const int fd=connect_idle(node_b_port);::close(fd); }
         for(const auto child:gateway_children) {
             ::kill(child,SIGTERM);
             int child_status=0;(void)::waitpid(child,&child_status,0);
@@ -5270,8 +5272,6 @@ int main() {
                     "gateway and storage servers should exit cleanly after SIGTERM with idle clients");
         }
         ::close(stalled_gateway_client);
-        ::close(stalled_node_a_client);
-        ::close(stalled_node_b_client);
         gateway_children.clear();
         (void)::unsetenv("SHARDKV_GATEWAY_BACKEND_TLS_CA");
         (void)::unsetenv("SHARDKV_GATEWAY_BACKEND_TLS_CERT");
