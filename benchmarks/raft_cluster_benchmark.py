@@ -194,7 +194,14 @@ def wait_for_leader(nodes, timeout):
                 log = pathlib.Path(node["log"]).read_text(errors="replace")
                 raise RuntimeError(f"Raft node {node['id']} exited: {log[-4000:]}")
         time.sleep(0.1)
-    raise RuntimeError("timed out waiting for exactly one Raft leader")
+    diagnostics = []
+    for node in nodes:
+        try:
+            status = admin_status(node)
+        except OSError as error:
+            status = f"admin-unavailable:{error}"
+        diagnostics.append(f"{node['id']}={status}")
+    raise RuntimeError("timed out waiting for exactly one Raft leader; " + "; ".join(diagnostics))
 
 def request_current_leader(nodes, current, command, timeout=8.0):
     """Follow Raft's NOT_LEADER redirect if leadership changes mid-workload."""
@@ -422,24 +429,51 @@ def main():
             if args.partition_follower:
                 if os.geteuid() != 0 or shutil.which("iptables") is None:
                     raise RuntimeError("--partition-follower requires root and iptables")
-                # Metrics scraping and snapshot export take time. Re-discover
-                # leadership immediately before selecting the isolated process;
-                # a stale current pointer could otherwise pause the new leader.
+                # Metrics scraping and snapshot export take time. Discover the
+                # leader immediately before choosing a follower, then verify a
+                # live leader remains among the two nodes outside the partition.
                 current = wait_for_leader(nodes, args.startup_timeout)
-                follower = next(node for node in nodes if node is not current)
+                follower = None
                 partitioned = False
+                for candidate in nodes:
+                    if candidate is current:
+                        continue
+                    try:
+                        candidate_info = parse_info(request(
+                            candidate["client"], "INFO", timeout=1.0, host=candidate["host"]))
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+                    if candidate_info.get("role") != "follower":
+                        continue
+                    partition_follower(candidate, True)
+                    try:
+                        remaining = [node for node in nodes if node is not candidate]
+                        current = wait_for_leader(remaining, min(args.startup_timeout, 6.0))
+                        follower = candidate
+                        partitioned = True
+                        break
+                    except RuntimeError:
+                        # The candidate may have changed roles between INFO and
+                        # SIGSTOP. Resume it and recover the full cluster before
+                        # trying another follower; never continue without quorum.
+                        partition_follower(candidate, False)
+                        current = wait_for_leader(nodes, args.startup_timeout)
+                if follower is None or not partitioned:
+                    raise RuntimeError("could not isolate a follower while preserving a discoverable majority leader")
+
                 expected_index = 0
                 try:
-                    partition_follower(follower, True)
-                    partitioned = True
                     for index in range(args.operations, args.operations + 12):
                         response, current = request_current_leader(
-                            nodes, current, f"SET partition:{index} committed", timeout=10.0)
+                            [node for node in nodes if node is not follower],
+                            current, f"SET partition:{index} committed", timeout=30.0)
                         if response != "OK":
                             raise RuntimeError(f"majority write failed during follower partition: {response}")
                     # A snapshot barrier may commit with the remaining majority,
                     # but export must fail closed until every configured voter
                     # has installed the identical snapshot.
+                    remaining = [node for node in nodes if node is not follower]
+                    current = wait_for_leader(remaining, args.startup_timeout)
                     rejected_bundle = root / "snapshot-must-not-publish-during-partition"
                     snapshot_reply = admin_command(current, f"LIVE_SNAPSHOT {rejected_bundle}")
                     if not snapshot_reply.startswith("ERROR ") or rejected_bundle.exists():
