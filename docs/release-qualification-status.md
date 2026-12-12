@@ -1,77 +1,82 @@
 # Release qualification status
 
-This report records repository-verifiable evidence separately from infrastructure
-claims that cannot be established by the current GitHub-hosted CI environment.
+This report separates repository-tested behavior from infrastructure claims that
+cannot be established by the available GitHub-hosted runner.
 
-## Verified CI run
+## Verified baseline
 
 - Repository: `Ga-lib/ShardKV-CPP`
 - Branch: `feature/crash-safe-encrypted-wal`
-- Commit: `d14b16ea142958b2749625f51da0d5aa02919282`
-- Workflow run: [48861504386](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/48861504386)
-- Result: all three jobs completed successfully.
+- Baseline implementation commit: `d14b16ea142958b2749625f51da0d5aa02919282`
+- Baseline workflow: [48861504386](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/48861504386)
+- Result: `build-and-test`, `sanitizers`, and `network-chaos` all passed.
+- Documentation follow-up workflow: [48950264074](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/48950264074)
+- Result: all three jobs passed for the documentation follow-up commit.
 
-| Job | Verified result |
-|---|---|
-| `build-and-test` | Build succeeded; 4/4 CTest tests passed; backup, certificate lifecycle, live snapshot restore preflight, benchmark, and three-node Raft smoke checks passed. |
-| `sanitizers` | ASan/UBSan build succeeded; 4/4 CTest tests passed. |
-| `network-chaos` | 500-operation mixed workload passed with loopback delay/loss/reordering; follower isolation and healing passed; live snapshot export failed closed during isolation; follower caught up; SIGKILL leader failover preserved acknowledged committed data. |
+The verified baseline included 4/4 CTest tests in normal and ASan/UBSan
+configurations; certificate issuance/renewal/expiry/CRL checks; offline backup
+script checks; live snapshot and signed/encrypted backup round trips; health,
+readiness, and Prometheus checks; a 500-operation mixed workload with loopback
+delay/loss/reordering; follower partition/heal/catch-up; and SIGKILL leader
+failover with committed-data verification.
 
-Additional observed output from the run:
+## Additional sustained workload automation
 
-- Sustained loopback workload: 500 operations (250 writes, 250 reads).
-- Follower partition: majority continued writing; live snapshot export was rejected; follower caught up after healing.
-- Live snapshot and signed/encrypted backup create, verify, and restore checks passed.
-- Health, readiness, and Prometheus endpoints were reported healthy on all three local nodes.
+The benchmark now accepts `--duration-seconds` to run a mixed read/write
+workload for a minimum duration instead of stopping at a fixed operation count.
+The CI network-chaos job now requests a five-minute workload while loopback
+network impairment is active.
 
-These results are CI evidence for the exact commit above. The three Raft processes
-ran on one GitHub-hosted runner using loopback addresses. This is not a
-three-independent-host network test. The benchmark output is not a production
-capacity or SLO claim.
+- Source change: `a842a3ea894aca34c1a4f77b5e6fed96670d3685`
+- CI change: `2bc2014ed1b2b8965ddbd052a7a1e6883a1fbaeb`
+- The CI result for these latest changes must be checked on the associated
+  workflow run before this additional soak is described as passed.
 
-## What can be tested without dedicated hardware
+This remains a single GitHub-hosted runner using loopback aliases. It is a
+longer local impairment soak, not independent multi-host or WAN validation.
 
-The repository CI and fault-injection suite can verify:
+## What repository CI and fault injection can verify
 
-- Process-crash recovery, including SIGKILL of the Raft leader.
+- Process-crash recovery, including SIGKILL of a Raft leader.
 - WAL and snapshot recovery under injected write, close, and storage errors.
 - Interrupted encryption/key-rotation recovery and integrity rejection.
 - Certificate issuance, identity validation, renewal repair, expiry, and CRL checks.
 - Signed/encrypted backup verification, restore, and live snapshot failure paths.
 - Loopback network delay, packet loss, reordering, partition, healing, and catch-up.
 - Sanitizer-detected memory and undefined-behaviour defects.
+- Five-minute sustained loopback workload under network impairment, once the
+  latest workflow run passes.
 
-A forced VM termination test can be added only when a VM/hypervisor runtime is
-available to the test environment. A process kill is not equivalent to
-terminating a VM, and neither is equivalent to removing physical power.
-
-## Release gates that remain open
+## Release gates still open
 
 | Gate | Status | Reason |
 |---|---|---|
-| Independent multi-host resilience | OPEN | Requires at least three independently hosted Linux nodes and a separate witness. Current CI is single-runner loopback. |
-| Abrupt VM termination | NOT RUN | No independently controlled VM/hypervisor is attached to this CI environment. |
-| Physical power-loss validation | NOT RUN | Requires abrupt power control and storage/controller evidence. SIGKILL, VM termination, and injected I/O failures cannot certify this. |
-| Production capacity and SLO | OPEN | No target deployment profile, hardware, workload envelope, or SLO has been supplied. |
+| Independent multi-host resilience | OPEN | Current runner runs all Raft processes on one host. |
+| Abrupt VM termination | NOT RUN | No separately controlled VM/hypervisor is attached to this environment. |
+| Physical power-loss validation | NOT RUN | Requires abrupt power control and storage/controller evidence. SIGKILL, VM termination, and injected I/O failures are not equivalent. |
+| Production capacity and SLO | OPEN | No target deployment hardware, workload envelope, or SLO has been specified. |
 | Independent security review | OPEN | Automated tests do not replace review by an independent security reviewer. |
 
-## How to close the cloud-hosted gates
+## No-credential alternatives and their limits
 
-A cloud-hosted multi-host drill does not require the project owner to own physical
-servers. It does require an account in a cloud provider and authorized
-provisioning credentials, or an already-provisioned set of VMs. The test needs
-three separate nodes plus a separate witness host. Credentials must be supplied
-through a secure secret mechanism; they must never be committed to this
-repository or pasted into source files.
+The repository automatically tests process crashes, injected storage faults,
+network impairment, backup restore, TLS/CRL behavior, and sanitizer builds.
+These require no additional user action once GitHub Actions runs.
 
-Until those prerequisites exist, the repository can provide the test harness,
-runbook, and evidence validator, but it cannot create real external host
-identities or claim that a cloud drill ran.
+A real multi-host cluster requires multiple independently networked hosts. A
+GitHub Actions job does not expose a stable inbound network or independent
+host provisioning interface suitable for safely forming such a cluster without
+an external relay or cloud account. This repository does not contain cloud
+credentials, and no credentials should be committed to source control.
 
-## Acceptance rule
+A VM-termination drill requires a hypervisor or cloud VM lifecycle API.
+Physical power-loss validation requires a remotely controlled power source and
+device-level evidence. Neither can be inferred from a container or process kill.
 
-Do not mark a gate closed based only on a green CI badge, a generated template,
-or a signed manifest. Review the raw logs, host identity evidence, witness
-provenance, artifact hashes, and recovery reconciliation. A signature verifies
-the attestation and manifest integrity; it does not independently prove the
-truth of the test claims.
+## Evidence acceptance
+
+Do not close a gate based only on a green CI badge, generated template, or
+signed manifest. Review raw logs, host identity evidence, witness provenance,
+artifact hashes, and acknowledged-write reconciliation. A signature verifies
+manifest integrity and signer identity; it does not independently prove that
+the described experiment occurred or that its claims are true.
