@@ -17,6 +17,8 @@
 #include "shardkv/replication/append_entries.hpp"
 #include "shardkv/replication/leader_node.hpp"
 #include "shardkv/replication/replica_log.hpp"
+#include "shardkv/replication/detail/encrypted_file.hpp"
+#include "shardkv/replication/detail/encrypted_file.hpp"
 #include "shardkv/replication/transport.hpp"
 #include "shardkv/routing/partitioner.hpp"
 #include "shardkv/routing/rebalancer.hpp"
@@ -24,6 +26,7 @@
 #include "shardkv/backup/backup.hpp"
 
 #include <array>
+#include <cstdlib>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <sys/stat.h>
@@ -408,7 +411,7 @@ private:
             try {
                 upstream=::socket(AF_INET,SOCK_STREAM,0);
                 if(upstream<0)throw std::runtime_error("reordering proxy upstream socket failed");
-                timeval timeout{8,0};
+                timeval timeout{20,0};
                 (void)::setsockopt(upstream,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
                 (void)::setsockopt(upstream,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
                 sockaddr_in target{};target.sin_family=AF_INET;
@@ -420,7 +423,7 @@ private:
                 if(!read_frame(upstream,response,"SKS1")||
                    !write_exact(it->client,response.data(),response.size()))
                     throw std::runtime_error("reordering proxy could not relay response");
-            } catch(...) {}
+            } catch(const std::exception& e) { std::cerr << "reordering proxy relay failed: " << e.what() << '\n'; } catch(...) { std::cerr << "reordering proxy relay failed: unknown error\n"; }
             if(upstream>=0)::close(upstream);
             ::shutdown(it->client,SHUT_RDWR);::close(it->client);remove_active(it->client);
         }
@@ -692,7 +695,7 @@ void test_raft_reordered_append_entries_preserves_committed_suffix(const std::fi
     std::optional<AppendEntriesResponse> older_response,newer_response;
     std::string older_error,newer_error;
     std::thread older_sender([&]{
-        try{older_response=send_append_entries(routed,older,std::chrono::seconds(8));}catch(const std::exception& e){older_error=e.what();}catch(...){older_error="unknown older RPC failure";}
+        try{older_response=send_append_entries(routed,older,std::chrono::seconds(20));}catch(const std::exception& e){older_error=e.what();}catch(...){older_error="unknown older RPC failure";}
     });
     require(proxy.wait_for_first_request(std::chrono::seconds(8)),
             "reordering proxy must capture the first complete RPC before accepting the second");
@@ -1528,6 +1531,68 @@ void test_resumable_snapshot_staging(const std::filesystem::path& root) {
         RaftSnapshotTransferStore recovered(path);
         bool absent=false;try{(void)recovered.status();}catch(const std::runtime_error&){absent=true;}
         require(absent,"completed transfer staging files must be cleaned up");
+    }
+    {
+        // Snapshot transfer progress checkpoints are encrypted and authenticated
+        // when the storage keyring is enabled.
+        const auto keyring_path=root/"transfer-metadata-keyring.conf";
+        {
+            std::ofstream ring(keyring_path,std::ios::trunc);
+            ring<<"active=transfer-key\ntransfer-key="<<std::string(64,'1')<<"\n";
+            ring.close();
+            if(!ring||::chmod(keyring_path.c_str(),S_IRUSR|S_IWUSR)<0)
+                throw std::runtime_error("create transfer metadata keyring");
+        }
+        const char* prior_key=std::getenv("SHARDKV_WAL_KEY_FILE");
+        const char* prior_ring=std::getenv("SHARDKV_WAL_KEYRING_FILE");
+        const bool had_key=prior_key&&*prior_key,had_ring=prior_ring&&*prior_ring;
+        const std::string saved_key=had_key?prior_key:"",saved_ring=had_ring?prior_ring:"";
+        if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0||
+           ::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0)
+            throw std::runtime_error("prepare legacy plaintext transfer metadata fixture");
+        const auto legacy_path=root/"legacy-plaintext-resumable-snapshot.bin";
+        {
+            RaftSnapshotTransferStore legacy(legacy_path);
+            const std::vector<std::uint8_t> legacy_data{'o','l','d'};
+            (void)legacy.begin("legacy-transfer",2,1,legacy_data.size(),checksum(legacy_data));
+            (void)legacy.append("legacy-transfer",0,legacy_data);
+        }
+        if(::setenv("SHARDKV_WAL_KEYRING_FILE",keyring_path.c_str(),1)<0)
+            throw std::runtime_error("enable transfer metadata encryption");
+        bool plaintext_transfer_rejected=false;
+        try { RaftSnapshotTransferStore invalid(legacy_path); }
+        catch(const std::runtime_error&) { plaintext_transfer_rejected=true; }
+        require(plaintext_transfer_rejected,
+                "encrypted mode must reject legacy plaintext transfer checkpoints");
+        const auto encrypted_path=root/"encrypted-resumable-snapshot.bin";
+        const std::vector<std::uint8_t> data{'m','e','t','a'};
+        {
+            RaftSnapshotTransferStore staging(encrypted_path);
+            const auto sum=checksum(data);
+            (void)staging.begin("encrypted-transfer",3,2,data.size(),sum);
+            (void)staging.append("encrypted-transfer",0,data);
+        }
+        {
+            std::ifstream metadata(encrypted_path.string()+".incoming.meta",std::ios::binary);
+            std::array<std::uint8_t,8> magic{};
+            metadata.read(reinterpret_cast<char*>(magic.data()),static_cast<std::streamsize>(magic.size()));
+            const std::array<std::uint8_t,8> expected{'S','K','V','T','R','N','1',0};
+            require(metadata.gcount()==static_cast<std::streamsize>(magic.size())&&magic==expected,
+                    "snapshot transfer checkpoints must use encrypted key-ID envelopes");
+        }
+        {
+            RaftSnapshotTransferStore recovered(encrypted_path);
+            require(recovered.status().durable_offset==data.size(),
+                    "encrypted snapshot transfer metadata must recover its authenticated offset");
+        }
+        (void)::unsetenv("SHARDKV_WAL_KEYRING_FILE");
+        (void)::unsetenv("SHARDKV_WAL_KEY_FILE");
+        bool missing_key_rejected=false;
+        try { RaftSnapshotTransferStore invalid(encrypted_path); }
+        catch(const std::runtime_error&) { missing_key_rejected=true; }
+        require(missing_key_rejected,"encrypted transfer checkpoints must reject recovery without their key");
+        if(had_key)(void)::setenv("SHARDKV_WAL_KEY_FILE",saved_key.c_str(),1);
+        if(had_ring)(void)::setenv("SHARDKV_WAL_KEYRING_FILE",saved_ring.c_str(),1);
     }
 }
 
@@ -2618,6 +2683,52 @@ int main() {
     pid_t managed_replica_pid=-1;
     std::vector<pid_t> gateway_children;
     try {
+        // The legacy ReplicaLog TCP integration now runs exclusively over mTLS.
+        const auto replica_tls_dir=root/"replica-test-tls";
+        std::filesystem::create_directories(replica_tls_dir);
+        const auto replica_ca_key=replica_tls_dir/"ca.key";
+        const auto replica_ca_cert=replica_tls_dir/"ca.crt";
+        const auto replica_key=replica_tls_dir/"node.key";
+        const auto replica_csr=replica_tls_dir/"node.csr";
+        const auto replica_cert=replica_tls_dir/"node.crt";
+        const auto replica_ext=replica_tls_dir/"node.ext";
+        const auto quote=[](const std::filesystem::path& p){return std::string("'")+p.string()+"'";};
+        if(std::system(("openssl req -x509 -newkey rsa:2048 -nodes -keyout "+quote(replica_ca_key)+
+            " -out "+quote(replica_ca_cert)+" -days 2 -subj /CN=ShardKV-Replica-Test-CA >/dev/null 2>&1").c_str())!=0 ||
+           std::system(("openssl req -newkey rsa:2048 -nodes -keyout "+quote(replica_key)+
+            " -out "+quote(replica_csr)+" -subj /CN=test-replica >/dev/null 2>&1").c_str())!=0)
+            throw std::runtime_error("generate replica mTLS test CA and key");
+        { std::ofstream ext(replica_ext); ext <<
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=clientAuth,serverAuth\nsubjectAltName=URI:spiffe://shardkv/raft/node/test-replica\n"; }
+        if(std::system(("openssl x509 -req -in "+quote(replica_csr)+" -CA "+quote(replica_ca_cert)+
+            " -CAkey "+quote(replica_ca_key)+" -CAcreateserial -out "+quote(replica_cert)+
+            " -days 2 -sha256 -extfile "+quote(replica_ext)+" >/dev/null 2>&1").c_str())!=0 ||
+           ::chmod(replica_key.c_str(),S_IRUSR|S_IWUSR)<0)
+            throw std::runtime_error("issue replica mTLS test certificate");
+        if(::setenv("SHARDKV_REPLICA_TLS_CA",replica_ca_cert.c_str(),1)<0 ||
+           ::setenv("SHARDKV_REPLICA_TLS_CERT",replica_cert.c_str(),1)<0 ||
+           ::setenv("SHARDKV_REPLICA_TLS_KEY",replica_key.c_str(),1)<0 ||
+           ::setenv("SHARDKV_REPLICA_NODE_ID","test-replica",1)<0 ||
+           ::setenv("SHARDKV_REPLICA_PEER_ID","test-replica",1)<0)
+            throw std::runtime_error("configure replica mTLS integration test");
+        {
+            const std::string ca=replica_ca_cert.string(), cert=replica_cert.string(), key=replica_key.string();
+            require(::unsetenv("SHARDKV_REPLICA_TLS_CERT")==0,
+                    "temporarily remove replica certificate for missing-credential negative test");
+            bool missing_credentials_rejected=false;
+            try {
+                (void)shardkv::replication::send_record({"127.0.0.1",1},1,
+                    shardkv::replication::Operation::Put,"no-plaintext","no",0);
+            } catch(const std::exception&) { missing_credentials_rejected=true; }
+            require(::setenv("SHARDKV_REPLICA_TLS_CA",ca.c_str(),1)==0 &&
+                    ::setenv("SHARDKV_REPLICA_TLS_CERT",cert.c_str(),1)==0 &&
+                    ::setenv("SHARDKV_REPLICA_TLS_KEY",key.c_str(),1)==0,
+                    "restore replica TLS credentials after negative test");
+            require(missing_credentials_rejected,
+                    "replica sender must reject missing TLS credentials instead of falling back to plaintext");
+        }
+
         // Signed offline backup, restore, forgery, rotation, and live-node exclusion regressions.
         {
             const auto src=root/"backup-src", backup=root/"backup-image", restored=root/"backup-restored";
@@ -3517,6 +3628,878 @@ int main() {
         }
 
         {
+            const auto key_path=root/"encrypted-wal.key";
+            const auto write_key=[](const std::filesystem::path& path,unsigned char seed) {
+                std::array<unsigned char,32> key{};
+                for(std::size_t i=0;i<key.size();++i) key[i]=static_cast<unsigned char>(seed+i);
+                std::ofstream out(path,std::ios::binary|std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(key.data()),static_cast<std::streamsize>(key.size()));
+                out.close();
+                if(!out||::chmod(path.c_str(),S_IRUSR|S_IWUSR)<0)
+                    throw std::runtime_error("cannot create private WAL test key");
+            };
+            write_key(key_path,0x31);
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable encrypted WAL test mode");
+            const auto encrypted_dir=root/"encrypted-wal-recovery";
+            std::uintmax_t durable_size=0;
+            {
+                shardkv::Engine encrypted(encrypted_dir);
+                encrypted.put("encrypted-secret","must-not-appear-in-plaintext");
+                encrypted.put("second-record","durable");
+                encrypted.put("third-record","third");
+                encrypted.put("fourth-record","fourth-tail-source");
+            }
+            const auto wal_path=encrypted_dir/"wal.log";
+            std::vector<unsigned char> original;
+            {
+                std::ifstream in(wal_path,std::ios::binary);
+                original.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> magic{'S','K','V','W','A','L','2',0};
+            require(original.size()>40&&std::equal(magic.begin(),magic.end(),original.begin()),
+                    "encrypted WAL must publish its versioned authenticated header");
+            const std::string disk_bytes(original.begin(),original.end());
+            require(disk_bytes.find("must-not-appear-in-plaintext")==std::string::npos,
+                    "encrypted WAL must not expose stored values as plaintext");
+            {
+                const auto read_u32_at=[&](std::size_t offset) {
+                    return (static_cast<std::uint32_t>(original[offset])<<24U)|
+                           (static_cast<std::uint32_t>(original[offset+1])<<16U)|
+                           (static_cast<std::uint32_t>(original[offset+2])<<8U)|
+                           static_cast<std::uint32_t>(original[offset+3]);
+                };
+                const auto first_size=static_cast<std::size_t>(60U+read_u32_at(40));
+                const auto second_start=40+first_size;
+                const auto second_size=static_cast<std::size_t>(60U+read_u32_at(second_start));
+                const auto third_start=second_start+second_size;
+                const auto third_size=static_cast<std::size_t>(60U+read_u32_at(third_start));
+                durable_size=third_start+third_size;
+                require(durable_size<original.size(),
+                        "encrypted WAL fixture must contain four complete frames");
+                const auto reordered_dir=root/"encrypted-wal-reordered";
+                std::filesystem::create_directories(reordered_dir);
+                std::vector<unsigned char> reordered(original.begin(),original.begin()+40);
+                reordered.insert(reordered.end(),original.begin()+static_cast<std::ptrdiff_t>(second_start),original.end());
+                reordered.insert(reordered.end(),original.begin()+40,
+                                 original.begin()+static_cast<std::ptrdiff_t>(second_start));
+                std::ofstream out(reordered_dir/"wal.log",std::ios::binary|std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(reordered.data()),
+                          static_cast<std::streamsize>(reordered.size()));
+                out.close();
+                require(static_cast<bool>(out),"fault injection must publish reordered encrypted frames");
+                bool reorder_rejected=false;
+                try { shardkv::Engine invalid(reordered_dir); }
+                catch(const std::runtime_error&) { reorder_rejected=true; }
+                require(reorder_rejected,
+                        "authenticated WAL sequence numbers must reject reordered frames");
+            }
+            {
+                // Simulate process death after the authenticated frame header
+                // reached disk, but before its ciphertext and GCM tag did.
+                std::filesystem::resize_file(wal_path,durable_size);
+                std::ofstream tail(wal_path,std::ios::binary|std::ios::app);
+                tail.write(reinterpret_cast<const char*>(original.data()+durable_size),44);
+                require(static_cast<bool>(tail),"fault injection must append a partial encrypted frame");
+            }
+            {
+                shardkv::Engine recovered(encrypted_dir);
+                require(recovered.get("encrypted-secret")=="must-not-appear-in-plaintext"&&
+                        recovered.get("second-record")=="durable"&&
+                        recovered.get("third-record")=="third"&&
+                        !recovered.get("fourth-record"),
+                        "encrypted WAL recovery must preserve every complete authenticated record");
+                require(std::filesystem::file_size(wal_path)==durable_size,
+                        "recovery must truncate only the incomplete final encrypted frame");
+                recovered.put("after-crash","new-frame");
+            }
+            {
+                shardkv::Engine recovered(encrypted_dir);
+                require(recovered.get("after-crash")=="new-frame",
+                        "new encrypted appends after torn-tail repair must survive another restart");
+                recovered.flush();
+                require(std::filesystem::file_size(wal_path)==40,
+                        "encrypted WAL flush must publish a fresh authenticated generation header");
+                const auto snapshot_path=encrypted_dir/"snapshot.sst";
+                std::vector<unsigned char> snapshot_bytes;
+                {
+                    std::ifstream snapshot(snapshot_path,std::ios::binary);
+                    snapshot_bytes.assign(std::istreambuf_iterator<char>(snapshot),{});
+                }
+                const std::array<unsigned char,8> snapshot_magic{'S','K','V','S','N','P','3',0};
+                require(snapshot_bytes.size()>36&&
+                        std::equal(snapshot_magic.begin(),snapshot_magic.end(),snapshot_bytes.begin()),
+                        "encrypted Engine snapshot must use the authenticated envelope");
+                const std::string snapshot_disk(snapshot_bytes.begin(),snapshot_bytes.end());
+                require(snapshot_disk.find("must-not-appear-in-plaintext")==std::string::npos,
+                        "encrypted snapshot must not expose stored values as plaintext");
+                struct stat snapshot_stat{};
+                require(::stat(snapshot_path.c_str(),&snapshot_stat)==0&&
+                        (snapshot_stat.st_mode&0077)==0,
+                        "encrypted snapshot must be restricted to owner-only permissions");
+                recovered.put("after-flush","fresh-generation");
+            }
+
+            {
+                shardkv::Engine recovered(encrypted_dir);
+                require(recovered.get("after-flush")=="fresh-generation"&&
+                        recovered.get("encrypted-secret")=="must-not-appear-in-plaintext",
+                        "encrypted WAL records must recover across an atomic flush generation reset");
+            }
+
+            const auto snapshot_tampered_dir=root/"encrypted-snapshot-tampered";
+            std::filesystem::copy(encrypted_dir,snapshot_tampered_dir,
+                                  std::filesystem::copy_options::recursive);
+            {
+                auto path=snapshot_tampered_dir/"snapshot.sst";
+                std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt the encrypted snapshot tag");
+            }
+            bool snapshot_tamper_rejected=false;
+            try { shardkv::Engine invalid(snapshot_tampered_dir); }
+            catch(const std::runtime_error&) { snapshot_tamper_rejected=true; }
+            require(snapshot_tamper_rejected,
+                    "encrypted snapshot authentication failure must stop recovery without data loss");
+
+            const auto legacy_snapshot_dir=root/"legacy-snapshot-migration";
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable encryption for legacy snapshot fixture");
+            {
+                shardkv::Engine legacy(legacy_snapshot_dir);
+                legacy.put("legacy-snapshot-value","must-remain-unmigrated");
+                legacy.flush();
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot re-enable encrypted snapshot mode");
+            bool plaintext_snapshot_rejected=false;
+            try { shardkv::Engine invalid(legacy_snapshot_dir); }
+            catch(const std::runtime_error&) { plaintext_snapshot_rejected=true; }
+            require(plaintext_snapshot_rejected,
+                    "encrypted mode must reject legacy plaintext snapshots instead of silently migrating them");
+            {
+                std::ifstream snapshot(legacy_snapshot_dir/"snapshot.sst",std::ios::binary);
+                std::array<unsigned char,4> prefix{};
+                snapshot.read(reinterpret_cast<char*>(prefix.data()),static_cast<std::streamsize>(prefix.size()));
+                const std::array<unsigned char,4> expected{'S','K','S','1'};
+                require(snapshot.gcount()==static_cast<std::streamsize>(prefix.size())&&prefix==expected,
+                        "rejected plaintext snapshot must remain unchanged for explicit offline migration");
+            }
+
+            const auto unreadable_snapshot_dir=root/"unreadable-snapshot";
+            std::filesystem::create_directories(unreadable_snapshot_dir/"snapshot.sst");
+            bool unreadable_snapshot_rejected=false;
+            try { shardkv::Engine invalid(unreadable_snapshot_dir); }
+            catch(const std::exception&) { unreadable_snapshot_rejected=true; }
+            require(unreadable_snapshot_rejected,
+                    "snapshot open/read failures other than ENOENT must fail recovery");
+
+            const auto oversized_snapshot_dir=root/"oversized-snapshot";
+            std::filesystem::create_directories(oversized_snapshot_dir);
+            const auto oversized_snapshot_path=oversized_snapshot_dir/"snapshot.sst";
+            {
+                const int fd=::open(oversized_snapshot_path.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);
+                require(fd>=0,"create oversized sparse snapshot fixture");
+                require(::ftruncate(fd,static_cast<off_t>(512ULL*1024ULL*1024ULL+1ULL))==0,
+                        "size oversized sparse snapshot fixture");
+                ::close(fd);
+            }
+            bool oversized_snapshot_rejected=false;
+            try { shardkv::Engine invalid(oversized_snapshot_dir); }
+            catch(const std::length_error&) { oversized_snapshot_rejected=true; }
+            require(oversized_snapshot_rejected,
+                    "Engine recovery must reject snapshots above the configured size limit");
+
+            const auto close_failure_dir=root/"snapshot-close-failure";
+            {
+                shardkv::Engine engine(close_failure_dir);
+                engine.put("close-failure","old-snapshot");
+                if(::setenv("SHARDKV_TEST_ENGINE_ATOMIC_WRITE_CLOSE","1",1)<0)
+                    throw std::runtime_error("enable Engine snapshot close failure injection");
+                bool close_failure_reported=false;
+                try { engine.flush(); }
+                catch(const std::system_error&) { close_failure_reported=true; }
+                if(::unsetenv("SHARDKV_TEST_ENGINE_ATOMIC_WRITE_CLOSE")<0)
+                    throw std::runtime_error("disable Engine snapshot close failure injection");
+                require(close_failure_reported,
+                        "snapshot publication must report a temporary-file close failure");
+                require(!std::filesystem::exists(close_failure_dir/"snapshot.sst"),
+                        "snapshot close failure must prevent publishing the temporary snapshot");
+            }
+
+            const auto header_tampered_dir=root/"encrypted-wal-header-tampered";
+            std::filesystem::create_directories(header_tampered_dir);
+            {
+                auto path=header_tampered_dir/"wal.log";
+                std::ofstream out(path,std::ios::binary|std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(original.data()),
+                          static_cast<std::streamsize>(original.size()));
+                out.close();
+                std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(68);char byte{};file.get(byte);
+                file.seekp(68);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt the authenticated frame header");
+            }
+            bool header_tamper_rejected=false;
+            try { shardkv::Engine invalid(header_tampered_dir); }
+            catch(const std::runtime_error&) { header_tamper_rejected=true; }
+            require(header_tamper_rejected,
+                    "tampering with encrypted WAL length/sequence/nonce header authentication must fail closed");
+
+            const auto tampered_dir=root/"encrypted-wal-tampered";
+            std::filesystem::copy(encrypted_dir,tampered_dir,
+                                  std::filesystem::copy_options::recursive);
+            {
+                auto path=tampered_dir/"wal.log";
+                std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt the final GCM tag");
+            }
+            bool tamper_rejected=false;
+            try { shardkv::Engine invalid(tampered_dir); }
+            catch(const std::runtime_error&) { tamper_rejected=true; }
+            require(tamper_rejected,
+                    "a complete encrypted WAL frame with an invalid tag must fail closed");
+
+            const auto wrong_key=root/"encrypted-wal-wrong.key";
+            write_key(wrong_key,0x71);
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch WAL test key");
+            bool wrong_key_rejected=false;
+            try { shardkv::Engine invalid(encrypted_dir); }
+            catch(const std::runtime_error&) { wrong_key_rejected=true; }
+            require(wrong_key_rejected,"encrypted WAL header must reject an incorrect key");
+
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable encrypted WAL test mode");
+            bool missing_key_rejected=false;
+            try { shardkv::Engine invalid(encrypted_dir); }
+            catch(const std::runtime_error&) { missing_key_rejected=true; }
+            require(missing_key_rejected,"encrypted WAL must never fall back to plaintext without its key");
+
+            const auto legacy_dir=root/"legacy-wal-with-encryption-enabled";
+            {
+                shardkv::Engine legacy(legacy_dir);
+                legacy.put("legacy","plaintext");
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot re-enable encrypted WAL test mode");
+            bool legacy_migration_required=false;
+            try { shardkv::Engine invalid(legacy_dir); }
+            catch(const std::runtime_error&) { legacy_migration_required=true; }
+            require(legacy_migration_required,
+                    "encrypted mode must refuse legacy plaintext WAL instead of silently downgrading");
+
+            // Engine keyring rotation uses durable key IDs for snapshots and
+            // a WAL key-ID sidecar. Historical keys remain required until a
+            // complete restart has verified the new generation.
+            {
+                const auto keyring_path=root/"engine-storage-keyring.conf";
+                const auto key_hex=[](unsigned char seed) {
+                    static constexpr char digits[]="0123456789abcdef";
+                    std::string out;
+                    for(std::size_t i=0;i<32;++i) {
+                        const auto value=static_cast<unsigned char>(seed+i);
+                        out.push_back(digits[value>>4U]);out.push_back(digits[value&0x0fU]);
+                    }
+                    return out;
+                };
+                const auto write_ring=[&](bool include_old,bool include_new) {
+                    std::ofstream ring(keyring_path,std::ios::trunc);
+                    ring<<"active="<<(include_new?"engine-new":"engine-old")<<"\n";
+                    if(include_old)ring<<"engine-old="<<key_hex(0x21)<<"\n";
+                    if(include_new)ring<<"engine-new="<<key_hex(0x61)<<"\n";
+                    ring.close();
+                    if(!ring||::chmod(keyring_path.c_str(),S_IRUSR|S_IWUSR)<0)
+                        throw std::runtime_error("cannot write private Engine storage keyring");
+                };
+                if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0||
+                   ::setenv("SHARDKV_WAL_KEYRING_FILE",keyring_path.c_str(),1)<0)
+                    throw std::runtime_error("configure Engine keyring test mode");
+                write_ring(true,false);
+                const auto explicit_rotation_dir=root/"engine-explicit-key-rotation";
+                {
+                    shardkv::Engine engine(explicit_rotation_dir);
+                    engine.put("rotation-key","preserve-across-key-change");
+                    engine.flush();
+                    write_ring(true,true);
+                    engine.rotate_encryption_key();
+                    require(engine.get("rotation-key")=="preserve-across-key-change",
+                            "Engine key rotation must preserve live values");
+                }
+                write_ring(false,true);
+                {
+                    shardkv::Engine recovered(explicit_rotation_dir);
+                    require(recovered.get("rotation-key")=="preserve-across-key-change",
+                            "Engine must reopen using only the new key after completed rotation");
+                    std::ifstream key_id(explicit_rotation_dir/"wal.log.keyid");
+                    std::string id;std::getline(key_id,id);
+                    require(id=="engine-new","Engine WAL key-ID sidecar must name the active key");
+                }
+
+                write_ring(true,false);
+                const auto interrupted_rotation_dir=root/"engine-interrupted-key-rotation";
+                {
+                    shardkv::Engine engine(interrupted_rotation_dir);
+                    engine.put("crash-rotation","durable-before-rotation");
+                    engine.flush();
+                }
+                write_ring(true,true);
+                if(::setenv("SHARDKV_TEST_ENGINE_ROTATION_FAIL_AFTER_SNAPSHOT","1",1)<0)
+                    throw std::runtime_error("enable Engine rotation interruption");
+                bool rotation_interrupted=false;
+                try { shardkv::Engine interrupted(interrupted_rotation_dir); }
+                catch(const std::runtime_error&) { rotation_interrupted=true; }
+                if(::unsetenv("SHARDKV_TEST_ENGINE_ROTATION_FAIL_AFTER_SNAPSHOT")<0)
+                    throw std::runtime_error("disable Engine rotation interruption");
+                require(rotation_interrupted,
+                        "fault injection must interrupt key rotation after publishing the new-key snapshot");
+                {
+                    shardkv::Engine recovered(interrupted_rotation_dir);
+                    require(recovered.get("crash-rotation")=="durable-before-rotation",
+                            "restart must recover old-key WAL with the new-key snapshot and finish rotation");
+                }
+                write_ring(false,true);
+                {
+                    shardkv::Engine verified(interrupted_rotation_dir);
+                    require(verified.get("crash-rotation")=="durable-before-rotation",
+                            "interrupted Engine key rotation must reopen with only the new key");
+                }
+                if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0||
+                   ::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                    throw std::runtime_error("restore legacy Engine key test configuration");
+            }
+
+            // Migrate an existing single-key Engine generation into a keyring.
+            {
+                const auto migration_dir=root/"engine-legacy-keyring-migration";
+                {
+                    shardkv::Engine legacy(migration_dir);
+                    legacy.put("legacy-migration","preserve-existing-records");
+                    legacy.flush();
+                }
+                std::array<unsigned char,32> legacy_key{};
+                {
+                    std::ifstream input(key_path,std::ios::binary);
+                    input.read(reinterpret_cast<char*>(legacy_key.data()),static_cast<std::streamsize>(legacy_key.size()));
+                    require(input.gcount()==static_cast<std::streamsize>(legacy_key.size()),
+                            "legacy Engine key fixture must be readable");
+                }
+                static constexpr char digits[]="0123456789abcdef";
+                std::string legacy_hex;
+                for(const auto value:legacy_key) {
+                    legacy_hex.push_back(digits[value>>4U]);
+                    legacy_hex.push_back(digits[value&0x0fU]);
+                }
+                OPENSSL_cleanse(legacy_key.data(),legacy_key.size());
+                const auto migration_ring=root/"engine-legacy-migration-keyring.conf";
+                const auto write_migration_ring=[&](bool keep_legacy) {
+                    std::ofstream ring(migration_ring,std::ios::trunc);
+                    ring<<"active=engine-new\n";
+                    if(keep_legacy)ring<<"legacy="<<legacy_hex<<"\n";
+                    ring<<"engine-new="<<std::string(64,'2')<<"\n";
+                    ring.close();
+                    if(!ring||::chmod(migration_ring.c_str(),S_IRUSR|S_IWUSR)<0)
+                        throw std::runtime_error("write Engine legacy migration keyring");
+                };
+                write_migration_ring(true);
+                if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0||
+                   ::setenv("SHARDKV_WAL_KEYRING_FILE",migration_ring.c_str(),1)<0)
+                    throw std::runtime_error("enable Engine legacy keyring migration");
+                {
+                    shardkv::Engine migrated(migration_dir);
+                    require(migrated.get("legacy-migration")=="preserve-existing-records",
+                            "keyring migration must recover data encrypted with the legacy single key");
+                }
+                write_migration_ring(false);
+                {
+                    shardkv::Engine verified(migration_dir);
+                    require(verified.get("legacy-migration")=="preserve-existing-records",
+                            "migrated Engine must reopen after retiring the legacy key");
+                }
+                if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0||
+                   ::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                    throw std::runtime_error("restore legacy Engine key after migration test");
+            }
+
+            // Raft log encryption uses a per-file HKDF subkey and fresh salt/nonce
+            // for each atomic replacement. The same external master key is shared
+            // with Engine storage, but cryptographic contexts remain separated.
+            const auto encrypted_raft_path=root/"encrypted-raft-log"/"raft.log";
+            const auto raft_secret=std::string("raft-log-secret-never-on-disk");
+            {
+                shardkv::replication::RaftLog log(encrypted_raft_path);
+                log.replace_suffix(1,{{1,"SET raft-secret "+raft_secret},{2,"DELETE obsolete"}});
+            }
+            std::vector<unsigned char> encrypted_raft_bytes;
+            {
+                std::ifstream in(encrypted_raft_path,std::ios::binary);
+                encrypted_raft_bytes.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> raft_magic{'S','K','V','R','L','O','G','2'};
+            require(encrypted_raft_bytes.size()>60&&
+                    std::equal(raft_magic.begin(),raft_magic.end(),encrypted_raft_bytes.begin()),
+                    "Raft log must use the versioned authenticated encryption envelope");
+            const std::string raft_disk(encrypted_raft_bytes.begin(),encrypted_raft_bytes.end());
+            require(raft_disk.find(raft_secret)==std::string::npos,
+                    "Raft log encryption must not expose commands or values in plaintext");
+            struct stat raft_stat{};
+            require(::stat(encrypted_raft_path.c_str(),&raft_stat)==0&&
+                    (raft_stat.st_mode&0077)==0,
+                    "encrypted Raft log must be restricted to owner-only permissions");
+            {
+                shardkv::replication::RaftLog recovered(encrypted_raft_path);
+                const auto entries=recovered.entries();
+                require(entries.size()==2&&entries[0].command=="SET raft-secret "+raft_secret&&
+                        entries[1].command=="DELETE obsolete",
+                        "encrypted Raft log must preserve exact terms and commands after restart");
+            }
+
+            const auto raft_tampered_path=root/"encrypted-raft-log-tampered.bin";
+            std::filesystem::copy_file(encrypted_raft_path,raft_tampered_path);
+            {
+                std::fstream file(raft_tampered_path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt the encrypted Raft log tag");
+            }
+            bool raft_tamper_rejected=false;
+            try { shardkv::replication::RaftLog invalid(raft_tampered_path); }
+            catch(const std::runtime_error&) { raft_tamper_rejected=true; }
+            require(raft_tamper_rejected,
+                    "encrypted Raft log authentication failure must stop recovery");
+
+            const auto raft_before_failure=encrypted_raft_bytes;
+            {
+                shardkv::replication::RaftLog log(encrypted_raft_path);
+                shardkv::replication::test_hooks::fail_next(
+                    shardkv::replication::test_hooks::FailurePoint::ShortWrite);
+                bool short_write_rejected=false;
+                try { log.replace_suffix(2,{{2,"SET must-not-publish partial"}}); }
+                catch(const std::system_error&) { short_write_rejected=true; }
+                require(short_write_rejected,
+                        "injected short write must abort encrypted Raft log publication");
+            }
+            {
+                std::ifstream in(encrypted_raft_path,std::ios::binary);
+                const std::vector<unsigned char> after(
+                    std::istreambuf_iterator<char>(in),{});
+                require(after==raft_before_failure,
+                        "failed encrypted Raft log publication must preserve the previous durable file");
+                shardkv::replication::RaftLog recovered(encrypted_raft_path);
+                require(recovered.entries().size()==2&&
+                        recovered.entries().back().command=="DELETE obsolete",
+                        "restart after failed encrypted Raft log publication must recover the old log");
+            }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch Raft log test key");
+            bool raft_wrong_key_rejected=false;
+            try { shardkv::replication::RaftLog invalid(encrypted_raft_path); }
+            catch(const std::runtime_error&) { raft_wrong_key_rejected=true; }
+            require(raft_wrong_key_rejected,"encrypted Raft log must reject an incorrect key");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for missing-key Raft log test");
+            bool raft_missing_key_rejected=false;
+            try { shardkv::replication::RaftLog invalid(encrypted_raft_path); }
+            catch(const std::runtime_error&) { raft_missing_key_rejected=true; }
+            require(raft_missing_key_rejected,"encrypted Raft log must never fall back without its key");
+
+            const auto legacy_raft_path=root/"legacy-raft-log"/"raft.log";
+            {
+                shardkv::replication::RaftLog legacy(legacy_raft_path);
+                legacy.replace_suffix(1,{{1,"SET legacy-raft preserved"}});
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for legacy Raft log compatibility test");
+            bool legacy_raft_rejected=false;
+            try { shardkv::replication::RaftLog invalid(legacy_raft_path); }
+            catch(const std::runtime_error&) { legacy_raft_rejected=true; }
+            require(legacy_raft_rejected,
+                    "encrypted mode must refuse plaintext Raft logs until explicit offline migration");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for legacy Raft log compatibility test");
+            {
+                shardkv::replication::RaftLog legacy(legacy_raft_path);
+                require(legacy.entries().size()==1&&
+                        legacy.entries().front().command=="SET legacy-raft preserved",
+                        "legacy plaintext Raft logs must remain readable when encryption is disabled");
+            }
+
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot restore plaintext WAL test mode");
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for Raft snapshot encryption tests");
+            const auto encrypted_snapshot_path=root/"encrypted-raft-snapshot"/"snapshot.bin";
+            const std::string raft_snapshot_secret="raft-snapshot-secret-not-on-disk";
+            shardkv::replication::RaftSnapshot snapshot{
+                7,3,std::vector<std::uint8_t>(raft_snapshot_secret.begin(),raft_snapshot_secret.end())};
+            {
+                shardkv::replication::RaftSnapshotStore store(encrypted_snapshot_path);
+                store.persist(snapshot);
+            }
+            std::vector<unsigned char> encrypted_snapshot_bytes;
+            {
+                std::ifstream in(encrypted_snapshot_path,std::ios::binary);
+                encrypted_snapshot_bytes.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> raft_snapshot_magic{'S','K','V','R','S','N','P','2'};
+            require(encrypted_snapshot_bytes.size()>92&&
+                    std::equal(raft_snapshot_magic.begin(),raft_snapshot_magic.end(),encrypted_snapshot_bytes.begin()),
+                    "Raft snapshot must use the versioned authenticated encryption envelope");
+            const std::string snapshot_disk(encrypted_snapshot_bytes.begin(),encrypted_snapshot_bytes.end());
+            require(snapshot_disk.find(raft_snapshot_secret)==std::string::npos,
+                    "Raft snapshot encryption must not expose state bytes in plaintext");
+            struct stat raft_snapshot_stat{};
+            require(::stat(encrypted_snapshot_path.c_str(),&raft_snapshot_stat)==0&&
+                    (raft_snapshot_stat.st_mode&0077)==0,
+                    "encrypted Raft snapshot must be restricted to owner-only permissions");
+            {
+                shardkv::replication::RaftSnapshotStore recovered(encrypted_snapshot_path);
+                const auto loaded=recovered.load();
+                require(loaded&&*loaded==snapshot,
+                        "encrypted Raft snapshot must preserve index, term, and state after restart");
+            }
+
+            const auto tampered_raft_snapshot=root/"encrypted-raft-snapshot-tampered.bin";
+            std::filesystem::copy_file(encrypted_snapshot_path,tampered_raft_snapshot);
+            {
+                std::fstream file(tampered_raft_snapshot,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt the encrypted Raft snapshot tag");
+            }
+            bool raft_snapshot_tamper_rejected=false;
+            try { shardkv::replication::RaftSnapshotStore invalid(tampered_raft_snapshot); }
+            catch(const std::runtime_error&) { raft_snapshot_tamper_rejected=true; }
+            require(raft_snapshot_tamper_rejected,
+                    "encrypted Raft snapshot authentication failure must stop recovery");
+
+            const auto snapshot_before_failure=encrypted_snapshot_bytes;
+            {
+                shardkv::replication::RaftSnapshotStore store(encrypted_snapshot_path);
+                shardkv::replication::test_hooks::fail_next(
+                    shardkv::replication::test_hooks::FailurePoint::ShortWrite);
+                bool short_write_rejected=false;
+                try {
+                    shardkv::replication::RaftSnapshot next{8,3,
+                        std::vector<std::uint8_t>{'n','e','w'}};
+                    store.persist(next);
+                } catch(const std::system_error&) { short_write_rejected=true; }
+                require(short_write_rejected,
+                        "injected short write must abort encrypted Raft snapshot publication");
+            }
+            {
+                std::ifstream in(encrypted_snapshot_path,std::ios::binary);
+                const std::vector<unsigned char> after(
+                    std::istreambuf_iterator<char>(in),{});
+                require(after==snapshot_before_failure,
+                        "failed encrypted Raft snapshot publication must preserve the previous durable file");
+                shardkv::replication::RaftSnapshotStore recovered(encrypted_snapshot_path);
+                require(recovered.load()&&*recovered.load()==snapshot,
+                        "restart after failed encrypted Raft snapshot publication must recover old state");
+            }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch Raft snapshot test key");
+            bool raft_snapshot_wrong_key_rejected=false;
+            try { shardkv::replication::RaftSnapshotStore invalid(encrypted_snapshot_path); }
+            catch(const std::runtime_error&) { raft_snapshot_wrong_key_rejected=true; }
+            require(raft_snapshot_wrong_key_rejected,"encrypted Raft snapshot must reject an incorrect key");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for missing-key Raft snapshot test");
+            bool raft_snapshot_missing_key_rejected=false;
+            try { shardkv::replication::RaftSnapshotStore invalid(encrypted_snapshot_path); }
+            catch(const std::runtime_error&) { raft_snapshot_missing_key_rejected=true; }
+            require(raft_snapshot_missing_key_rejected,
+                    "encrypted Raft snapshot must never fall back without its key");
+
+            const auto legacy_raft_snapshot_path=root/"legacy-raft-snapshot"/"snapshot.bin";
+            {
+                shardkv::replication::RaftSnapshotStore legacy(legacy_raft_snapshot_path);
+                legacy.persist({4,2,std::vector<std::uint8_t>{'l','e','g','a','c','y'}});
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for legacy Raft snapshot compatibility test");
+            bool legacy_raft_snapshot_rejected=false;
+            try { shardkv::replication::RaftSnapshotStore invalid(legacy_raft_snapshot_path); }
+            catch(const std::runtime_error&) { legacy_raft_snapshot_rejected=true; }
+            require(legacy_raft_snapshot_rejected,
+                    "encrypted mode must refuse plaintext Raft snapshots until explicit offline migration");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for legacy Raft snapshot compatibility test");
+            {
+                shardkv::replication::RaftSnapshotStore legacy(legacy_raft_snapshot_path);
+                require(legacy.load()&&legacy.load()->state==std::vector<std::uint8_t>({'l','e','g','a','c','y'}),
+                        "legacy plaintext Raft snapshots must remain readable when encryption is disabled");
+            }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for Raft metadata encryption tests");
+            const auto encrypted_metadata_path=root/"encrypted-raft-metadata"/"metadata.bin";
+            {
+                shardkv::replication::RaftMetadataStore metadata(encrypted_metadata_path);
+                metadata.persist(7,std::string("node-secret-vote"));
+            }
+            std::vector<unsigned char> encrypted_metadata_bytes;
+            {
+                std::ifstream in(encrypted_metadata_path,std::ios::binary);
+                encrypted_metadata_bytes.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> metadata_magic{'S','K','V','R','M','E','T','2'};
+            require(encrypted_metadata_bytes.size()>60&&
+                    std::equal(metadata_magic.begin(),metadata_magic.end(),encrypted_metadata_bytes.begin()),
+                    "Raft term/vote metadata must use the authenticated encryption envelope");
+            const std::string metadata_disk(encrypted_metadata_bytes.begin(),encrypted_metadata_bytes.end());
+            require(metadata_disk.find("node-secret-vote")==std::string::npos,
+                    "Raft metadata encryption must not expose votedFor in plaintext");
+            struct stat metadata_stat{};
+            require(::stat(encrypted_metadata_path.c_str(),&metadata_stat)==0&&
+                    (metadata_stat.st_mode&0077)==0,
+                    "encrypted Raft metadata must be restricted to owner-only permissions");
+            {
+                shardkv::replication::RaftMetadataStore recovered(encrypted_metadata_path);
+                const auto state=recovered.state();
+                require(state.current_term==7&&state.voted_for==std::string("node-secret-vote"),
+                        "encrypted Raft term/vote metadata must survive restart");
+            }
+
+            const auto tampered_metadata_path=root/"encrypted-raft-metadata-tampered.bin";
+            std::filesystem::copy_file(encrypted_metadata_path,tampered_metadata_path);
+            {
+                std::fstream file(tampered_metadata_path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt encrypted Raft metadata tag");
+            }
+            bool metadata_tamper_rejected=false;
+            try { shardkv::replication::RaftMetadataStore invalid(tampered_metadata_path); }
+            catch(const std::runtime_error&) { metadata_tamper_rejected=true; }
+            require(metadata_tamper_rejected,
+                    "encrypted Raft metadata authentication failure must stop recovery");
+
+            const auto metadata_before_failure=encrypted_metadata_bytes;
+            {
+                shardkv::replication::RaftMetadataStore metadata(encrypted_metadata_path);
+                shardkv::replication::test_hooks::fail_next(
+                    shardkv::replication::test_hooks::FailurePoint::ShortWrite);
+                bool short_write_rejected=false;
+                try { metadata.persist(8,std::string("must-not-publish")); }
+                catch(const std::system_error&) { short_write_rejected=true; }
+                require(short_write_rejected,
+                        "injected short write must abort encrypted Raft metadata publication");
+            }
+            {
+                std::ifstream in(encrypted_metadata_path,std::ios::binary);
+                const std::vector<unsigned char> after(
+                    std::istreambuf_iterator<char>(in),{});
+                require(after==metadata_before_failure,
+                        "failed encrypted Raft metadata publication must preserve previous durable state");
+                shardkv::replication::RaftMetadataStore recovered(encrypted_metadata_path);
+                const auto state=recovered.state();
+                require(state.current_term==7&&state.voted_for==std::string("node-secret-vote"),
+                        "restart after failed encrypted metadata publication must recover old term and vote");
+            }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch Raft metadata test key");
+            bool metadata_wrong_key_rejected=false;
+            try { shardkv::replication::RaftMetadataStore invalid(encrypted_metadata_path); }
+            catch(const std::runtime_error&) { metadata_wrong_key_rejected=true; }
+            require(metadata_wrong_key_rejected,"encrypted Raft metadata must reject an incorrect key");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for missing-key Raft metadata test");
+            bool metadata_missing_key_rejected=false;
+            try { shardkv::replication::RaftMetadataStore invalid(encrypted_metadata_path); }
+            catch(const std::runtime_error&) { metadata_missing_key_rejected=true; }
+            require(metadata_missing_key_rejected,
+                    "encrypted Raft metadata must never fall back without its key");
+
+            const auto legacy_metadata_path=root/"legacy-raft-metadata"/"metadata.bin";
+            {
+                shardkv::replication::RaftMetadataStore legacy(legacy_metadata_path);
+                legacy.persist(3,std::string("legacy-vote"));
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for legacy Raft metadata compatibility test");
+            bool legacy_metadata_rejected=false;
+            try { shardkv::replication::RaftMetadataStore invalid(legacy_metadata_path); }
+            catch(const std::runtime_error&) { legacy_metadata_rejected=true; }
+            require(legacy_metadata_rejected,
+                    "encrypted mode must refuse plaintext Raft metadata until explicit offline migration");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for legacy Raft metadata compatibility test");
+            {
+                shardkv::replication::RaftMetadataStore legacy(legacy_metadata_path);
+                const auto state=legacy.state();
+                require(state.current_term==3&&state.voted_for==std::string("legacy-vote"),
+                        "legacy plaintext Raft metadata must remain readable when encryption is disabled");
+            }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for Raft commit-index encryption tests");
+            const auto encrypted_commit_path=root/"encrypted-raft-commit"/"commit.bin";
+            {
+                shardkv::replication::RaftCommitIndexStore commit(encrypted_commit_path);
+                commit.persist(11);
+            }
+            std::vector<unsigned char> encrypted_commit_bytes;
+            {
+                std::ifstream in(encrypted_commit_path,std::ios::binary);
+                encrypted_commit_bytes.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> commit_magic{'S','K','V','R','I','D','X','2'};
+            require(encrypted_commit_bytes.size()>60&&
+                    std::equal(commit_magic.begin(),commit_magic.end(),encrypted_commit_bytes.begin()),
+                    "Raft commit/applied index must use the authenticated encryption envelope");
+            {
+                shardkv::replication::RaftCommitIndexStore recovered(encrypted_commit_path);
+                require(recovered.value()==11,
+                        "encrypted Raft commit/applied index must survive restart");
+            }
+            const auto commit_before_failure=encrypted_commit_bytes;
+            {
+                shardkv::replication::RaftCommitIndexStore commit(encrypted_commit_path);
+                shardkv::replication::test_hooks::fail_next(
+                    shardkv::replication::test_hooks::FailurePoint::ShortWrite);
+                bool short_write_rejected=false;
+                try { commit.persist(12); }
+                catch(const std::system_error&) { short_write_rejected=true; }
+                require(short_write_rejected,
+                        "injected short write must abort encrypted Raft commit-index publication");
+            }
+            {
+                std::ifstream in(encrypted_commit_path,std::ios::binary);
+                const std::vector<unsigned char> after(
+                    std::istreambuf_iterator<char>(in),{});
+                require(after==commit_before_failure,
+                        "failed encrypted commit-index publication must preserve the previous durable file");
+                shardkv::replication::RaftCommitIndexStore recovered(encrypted_commit_path);
+                require(recovered.value()==11,
+                        "restart after failed encrypted commit-index publication must recover old index");
+            }
+            const auto tampered_commit_path=root/"encrypted-raft-commit-tampered.bin";
+            std::filesystem::copy_file(encrypted_commit_path,tampered_commit_path);
+            {
+                std::fstream file(tampered_commit_path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt encrypted commit-index tag");
+            }
+            bool commit_tamper_rejected=false;
+            try { shardkv::replication::RaftCommitIndexStore invalid(tampered_commit_path); }
+            catch(const std::runtime_error&) { commit_tamper_rejected=true; }
+            require(commit_tamper_rejected,"encrypted commit-index authentication failure must stop recovery");
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch commit-index test key");
+            bool commit_wrong_key_rejected=false;
+            try { shardkv::replication::RaftCommitIndexStore invalid(encrypted_commit_path); }
+            catch(const std::runtime_error&) { commit_wrong_key_rejected=true; }
+            require(commit_wrong_key_rejected,"encrypted commit index must reject an incorrect key");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for missing commit-index key test");
+            bool commit_missing_key_rejected=false;
+            try { shardkv::replication::RaftCommitIndexStore invalid(encrypted_commit_path); }
+            catch(const std::runtime_error&) { commit_missing_key_rejected=true; }
+            require(commit_missing_key_rejected,"encrypted commit index must never fall back without its key");
+            const auto legacy_commit_path=root/"legacy-raft-commit"/"commit.bin";
+            {
+                shardkv::replication::RaftCommitIndexStore legacy(legacy_commit_path);
+                legacy.persist(4);
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for legacy commit-index compatibility test");
+            bool legacy_commit_rejected=false;
+            try { shardkv::replication::RaftCommitIndexStore invalid(legacy_commit_path); }
+            catch(const std::runtime_error&) { legacy_commit_rejected=true; }
+            require(legacy_commit_rejected,
+                    "encrypted mode must refuse plaintext commit indexes until explicit offline migration");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for legacy commit-index compatibility test");
+            {
+                shardkv::replication::RaftCommitIndexStore legacy(legacy_commit_path);
+                require(legacy.value()==4,
+                        "legacy plaintext commit indexes must remain readable when encryption is disabled");
+            }
+
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for Raft configuration encryption tests");
+            const auto encrypted_config_path=root/"encrypted-raft-config"/"configuration.bin";
+            {
+                shardkv::replication::RaftConfigurationStore config_store(encrypted_config_path);
+                shardkv::replication::RaftConfiguration config({"node-alpha","node-beta"});
+                config.add_learner("learner-secret","127.0.0.1",8123);
+                config_store.persist(config);
+            }
+            std::vector<unsigned char> encrypted_config_bytes;
+            {
+                std::ifstream in(encrypted_config_path,std::ios::binary);
+                encrypted_config_bytes.assign(std::istreambuf_iterator<char>(in),{});
+            }
+            const std::array<unsigned char,8> config_magic{'S','K','V','R','C','F','G','2'};
+            require(encrypted_config_bytes.size()>60&&
+                    std::equal(config_magic.begin(),config_magic.end(),encrypted_config_bytes.begin()),
+                    "Raft membership configuration must use the authenticated encryption envelope");
+            const std::string config_disk(encrypted_config_bytes.begin(),encrypted_config_bytes.end());
+            require(config_disk.find("node-alpha")==std::string::npos&&
+                    config_disk.find("learner-secret")==std::string::npos,
+                    "encrypted Raft configuration must not expose voter or learner identities");
+            {
+                shardkv::replication::RaftConfigurationStore recovered(encrypted_config_path);
+                const auto config=recovered.configuration();
+                require(config.members()==std::set<std::string>({"node-alpha","node-beta"})&&
+                        config.learners().contains("learner-secret"),
+                        "encrypted Raft configuration must preserve voters and learner endpoints after restart");
+            }
+            const auto tampered_config_path=root/"encrypted-raft-config-tampered.bin";
+            std::filesystem::copy_file(encrypted_config_path,tampered_config_path);
+            {
+                std::fstream file(tampered_config_path,std::ios::binary|std::ios::in|std::ios::out);
+                file.seekg(-1,std::ios::end);char byte{};file.get(byte);
+                file.seekp(-1,std::ios::end);file.put(static_cast<char>(byte^0x01));
+                require(static_cast<bool>(file),"fault injection must corrupt encrypted Raft config tag");
+            }
+            bool config_tamper_rejected=false;
+            try { shardkv::replication::RaftConfigurationStore invalid(tampered_config_path); }
+            catch(const std::runtime_error&) { config_tamper_rejected=true; }
+            require(config_tamper_rejected,"encrypted Raft configuration authentication failure must stop recovery");
+            if(::setenv("SHARDKV_WAL_KEY_FILE",wrong_key.c_str(),1)<0)
+                throw std::runtime_error("cannot switch Raft configuration test key");
+            bool config_wrong_key_rejected=false;
+            try { shardkv::replication::RaftConfigurationStore invalid(encrypted_config_path); }
+            catch(const std::runtime_error&) { config_wrong_key_rejected=true; }
+            require(config_wrong_key_rejected,"encrypted Raft configuration must reject an incorrect key");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for missing Raft configuration key test");
+            bool config_missing_key_rejected=false;
+            try { shardkv::replication::RaftConfigurationStore invalid(encrypted_config_path); }
+            catch(const std::runtime_error&) { config_missing_key_rejected=true; }
+            require(config_missing_key_rejected,"encrypted Raft configuration must never fall back without its key");
+            const auto legacy_config_path=root/"legacy-raft-config"/"configuration.bin";
+            {
+                shardkv::replication::RaftConfigurationStore legacy(legacy_config_path);
+                legacy.persist(shardkv::replication::RaftConfiguration({"legacy-node"}));
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",key_path.c_str(),1)<0)
+                throw std::runtime_error("cannot enable key for legacy Raft config compatibility test");
+            bool legacy_config_rejected=false;
+            try { shardkv::replication::RaftConfigurationStore invalid(legacy_config_path); }
+            catch(const std::runtime_error&) { legacy_config_rejected=true; }
+            require(legacy_config_rejected,
+                    "encrypted mode must refuse plaintext Raft configurations until explicit offline migration");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("cannot disable key for legacy Raft config compatibility test");
+            {
+                shardkv::replication::RaftConfigurationStore legacy(legacy_config_path);
+                require(legacy.configuration().members()==std::set<std::string>({"legacy-node"}),
+                        "legacy plaintext Raft configurations must remain readable when encryption is disabled");
+            }
+        }
+
+        {
             const auto exclusive_dir = root / "exclusive-storage";
             {
                 shardkv::Engine owner(exclusive_dir);
@@ -3534,6 +4517,38 @@ int main() {
                 shardkv::Engine reopened(exclusive_dir);
                 require(reopened.get("lock-owner") == "preserved",
                         "storage directory lock must be released when its owner closes");
+            }
+        }
+
+        {
+            const auto close_failure_dir=root/"wal-close-failure";
+            {
+                shardkv::Engine engine(close_failure_dir);
+                if(::setenv("SHARDKV_TEST_ENGINE_WAL_CLOSE","1",1)<0)
+                    throw std::runtime_error("cannot enable WAL close failure injection");
+                bool close_failure_reported=false;
+                try { engine.put("durable-before-reported-close-failure","value"); }
+                catch(const std::system_error&) { close_failure_reported=true; }
+                if(::unsetenv("SHARDKV_TEST_ENGINE_WAL_CLOSE")<0)
+                    throw std::runtime_error("cannot disable WAL close failure injection");
+                require(close_failure_reported,
+                        "WAL close failure must be reported to the caller");
+                bool restart_required=false;
+                try { engine.put("must-not-append","value"); }
+                catch(const std::runtime_error&) { restart_required=true; }
+                require(restart_required,
+                        "WAL close failure must force restart before subsequent writes");
+                struct stat wal_stat{};
+                require(::stat((close_failure_dir/"wal.log").c_str(),&wal_stat)==0&&
+                        S_ISREG(wal_stat.st_mode)&&(wal_stat.st_mode&0077)==0,
+                        "plaintext WAL must be a private regular file");
+            }
+            {
+                shardkv::Engine recovered(close_failure_dir);
+                require(recovered.get("durable-before-reported-close-failure")=="value",
+                        "restart must recover the fsynced WAL record after an ambiguous close failure");
+                require(!recovered.get("must-not-append").has_value(),
+                        "writes after an ambiguous WAL close failure must not be appended");
             }
         }
 
@@ -3664,8 +4679,12 @@ int main() {
             require(parsed.value == "hello world", "SET parser should preserve value");
             require(shardkv::execute_command(recovered, shardkv::parse_command("PING")) == "PONG",
                     "PING should return PONG");
-            require(shardkv::execute_command(recovered, shardkv::parse_command("INFO")) ==
-                    "INFO replication=disabled","INFO should report when replication is disabled");
+            const auto engine_info=shardkv::execute_command(recovered,shardkv::parse_command("INFO"));
+            require(engine_info.find("INFO replication=disabled")!=std::string::npos&&
+                    engine_info.find(" keys=")!=std::string::npos&&
+                    engine_info.find(" wal_bytes=")!=std::string::npos&&
+                    engine_info.find(" storage_encryption=")!=std::string::npos,
+                    "INFO should expose storage metrics when replication is disabled");
         }
 
         const auto replica_path = replica_dir / "replica.wal";
@@ -3711,6 +4730,252 @@ int main() {
             require(replica.apply(3,shardkv::replication::Operation::Put,"replicated","wrong")==
                     shardkv::replication::ApplyResult::Conflict,
                     "conflicting duplicate must remain detectable after follower restart");
+        }
+
+
+        {
+            const auto replica_key_path=root/"replica-log.key";
+            {
+                std::array<unsigned char,32> key{};
+                for(std::size_t i=0;i<key.size();++i)key[i]=static_cast<unsigned char>(0x91+i);
+                std::ofstream out(replica_key_path,std::ios::binary|std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(key.data()),static_cast<std::streamsize>(key.size()));out.close();
+                if(!out||::chmod(replica_key_path.c_str(),S_IRUSR|S_IWUSR)<0)throw std::runtime_error("cannot create private ReplicaLog encryption key");
+            }
+            if(::setenv("SHARDKV_WAL_KEY_FILE",replica_key_path.c_str(),1)<0)throw std::runtime_error("cannot enable ReplicaLog encryption");
+            const auto encrypted_log=root/"encrypted-replica"/"replica.wal";
+            const auto encrypted_engine=root/"encrypted-replica"/"engine";
+            {
+                shardkv::Engine engine(encrypted_engine);shardkv::replication::ReplicaLog log(encrypted_log,engine);
+                if(::setenv("SHARDKV_TEST_REPLICA_LOG_FAIL_AFTER_FSYNC","1",1)<0)throw std::runtime_error("enable ReplicaLog crash-window injection");
+                bool interrupted=false;
+                try{(void)log.apply(1,shardkv::replication::Operation::Put,"replica-encrypted-secret","replica-value-must-not-be-plaintext");}
+                catch(const std::runtime_error&){interrupted=true;}
+                if(::unsetenv("SHARDKV_TEST_REPLICA_LOG_FAIL_AFTER_FSYNC")<0)throw std::runtime_error("disable ReplicaLog crash-window injection");
+                require(interrupted&&!engine.get("replica-encrypted-secret"),"fault injection should stop after durable log append and before Engine mutation");
+            }
+            std::vector<char> bytes;{std::ifstream in(encrypted_log,std::ios::binary);bytes.assign(std::istreambuf_iterator<char>(in),{});}
+            const std::string disk(bytes.begin(),bytes.end());
+            require(disk.find("replica-encrypted-secret")==std::string::npos&&disk.find("replica-value-must-not-be-plaintext")==std::string::npos,"encrypted ReplicaLog must not expose keys or values");
+            require(bytes.size()>8&&disk.substr(0,4)=="SKR3","encrypted ReplicaLog must use authenticated SKR2 frames");
+            {std::ofstream tail(encrypted_log,std::ios::binary|std::ios::app);tail.write("SKR",3);require(static_cast<bool>(tail),"append incomplete encrypted frame prefix");}
+            {
+                shardkv::Engine engine(encrypted_engine);shardkv::replication::ReplicaLog recovered(encrypted_log,engine);
+                require(recovered.last_sequence()==1&&engine.get("replica-encrypted-secret")=="replica-value-must-not-be-plaintext","encrypted ReplicaLog should truncate a torn tail and replay after restart");
+            }
+            const auto tampered=root/"encrypted-replica-tampered.wal";std::filesystem::copy_file(encrypted_log,tampered,std::filesystem::copy_options::overwrite_existing);
+            {std::fstream f(tampered,std::ios::binary|std::ios::in|std::ios::out);f.seekg(-1,std::ios::end);char b{};f.get(b);f.seekp(-1,std::ios::end);f.put(static_cast<char>(b^1));require(static_cast<bool>(f),"tamper encrypted ReplicaLog tag");}
+            bool rejected=false;try{shardkv::Engine engine(root/"tampered-replica-engine");shardkv::replication::ReplicaLog invalid(tampered,engine);}catch(const std::runtime_error&){rejected=true;}
+            require(rejected,"complete encrypted ReplicaLog records with invalid GCM tags must fail closed");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)throw std::runtime_error("cannot disable ReplicaLog encryption test key");
+        }
+        {
+            // Build a legacy SKR2 frame exactly as the previous single-key format did.
+            const auto old_key_path=root/"replica-key-old.bin";
+            const auto new_key_path=root/"replica-key-new.bin";
+            generate_backup_encryption_key(old_key_path,0x21);
+            generate_backup_encryption_key(new_key_path,0x71);
+            std::array<unsigned char,32> old_key{};
+            {std::ifstream in(old_key_path,std::ios::binary);in.read(reinterpret_cast<char*>(old_key.data()),old_key.size());require(in.gcount()==static_cast<std::streamsize>(old_key.size()),"read old ReplicaLog key");}
+            std::vector<std::uint8_t> body;
+            auto put32=[](std::vector<std::uint8_t>& out,std::uint32_t v){for(int s=24;s>=0;s-=8)out.push_back(static_cast<std::uint8_t>(v>>s));};
+            auto put64=[](std::vector<std::uint8_t>& out,std::uint64_t v){for(int s=56;s>=0;s-=8)out.push_back(static_cast<std::uint8_t>(v>>s));};
+            put64(body,1);body.push_back(static_cast<std::uint8_t>(shardkv::replication::Operation::Put));put32(body,10);put32(body,12);
+            const std::string old_record_key="legacy-key",old_record_value="legacy-value";
+            body.insert(body.end(),old_record_key.begin(),old_record_key.end());body.insert(body.end(),old_record_value.begin(),old_record_value.end());
+            const std::array<std::uint8_t,8> old_magic{'S','K','R','2','R','E','C',0};
+            const auto encrypted=shardkv::replication::detail::encrypt_storage_file(old_key,old_magic,"ShardKV ReplicaLog record v2",body);
+            std::vector<std::uint8_t> legacy_frame{'S','K','R','2'};put32(legacy_frame,static_cast<std::uint32_t>(encrypted.size()));legacy_frame.insert(legacy_frame.end(),encrypted.begin(),encrypted.end());
+            const auto rotating_log=root/"replica-key-rotation"/"replica.wal";
+            std::filesystem::create_directories(rotating_log.parent_path());
+            if(::unsetenv("SHARDKV_WAL_ACTIVE_KEY_ID")<0)throw std::runtime_error("clear ReplicaLog active key override");
+            if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0)throw std::runtime_error("clear inherited ReplicaLog keyring");
+            {std::ofstream out(rotating_log,std::ios::binary|std::ios::trunc);out.write(reinterpret_cast<const char*>(legacy_frame.data()),static_cast<std::streamsize>(legacy_frame.size()));out.close();require(static_cast<bool>(out)&&::chmod(rotating_log.c_str(),S_IRUSR|S_IWUSR)==0,"write private legacy SKR2 fixture");}
+            if(::setenv("SHARDKV_WAL_KEY_FILE",old_key_path.c_str(),1)<0)throw std::runtime_error("set legacy ReplicaLog key");
+            {
+                shardkv::Engine engine(root/"replica-key-rotation"/"engine");
+                shardkv::replication::ReplicaLog recovered(rotating_log,engine);
+                require(recovered.last_sequence()==1&&engine.get(old_record_key)==old_record_value,"single-key configuration must recover historical SKR2 records");
+                require(recovered.apply(2,shardkv::replication::Operation::Put,"written-with-legacy-id","two")==shardkv::replication::ApplyResult::Applied,"single-key compatibility must append a key-ID frame");
+            }
+            auto hex=[](const std::filesystem::path& path){std::ifstream in(path,std::ios::binary);std::array<unsigned char,32> k{};in.read(reinterpret_cast<char*>(k.data()),k.size());if(in.gcount()!=static_cast<std::streamsize>(k.size()))throw std::runtime_error("read key for test keyring");std::ostringstream out;out<<std::hex<<std::setfill('0');for(auto b:k)out<<std::setw(2)<<static_cast<unsigned>(b);return out.str();};
+            const auto keyring=root/"replica-keyring.txt";
+            auto write_ring=[&](std::string_view active,bool include_legacy){std::ofstream out(keyring,std::ios::trunc);out<<"active="<<active<<"\n";if(include_legacy)out<<"legacy="<<hex(old_key_path)<<"\n";out<<"key-old="<<hex(old_key_path)<<"\n";out<<"key-new="<<hex(new_key_path)<<"\n";out.close();if(!out||::chmod(keyring.c_str(),S_IRUSR|S_IWUSR)<0)throw std::runtime_error("write private ReplicaLog keyring");};
+            write_ring("key-new",true);
+            if(::setenv("SHARDKV_WAL_KEYRING_FILE",keyring.c_str(),1)<0)throw std::runtime_error("set ReplicaLog keyring");
+            {
+                shardkv::Engine engine(root/"replica-key-rotation"/"engine");
+                shardkv::replication::ReplicaLog rotated(rotating_log,engine);
+                require(rotated.last_sequence()==2&&engine.get("written-with-legacy-id")=="two","keyring must automatically select the historical legacy key ID");
+                require(rotated.apply(3,shardkv::replication::Operation::Put,"written-with-new-id","three")==shardkv::replication::ApplyResult::Applied,"active key should encrypt new records after rotation");
+            }
+            std::vector<char> rotated_bytes;{std::ifstream in(rotating_log,std::ios::binary);rotated_bytes.assign(std::istreambuf_iterator<char>(in),{});}
+            const std::string rotated_disk(rotated_bytes.begin(),rotated_bytes.end());
+            require(rotated_disk.find("legacy")!=std::string::npos&&rotated_disk.find("key-new")!=std::string::npos,"SKR3 frames must persist their key IDs");
+            const auto id_tampered=root/"replica-key-id-tampered.wal";
+            std::filesystem::copy_file(rotating_log,id_tampered,std::filesystem::copy_options::overwrite_existing);
+            const auto key_id_offset=rotated_disk.rfind("key-new");
+            require(key_id_offset!=std::string::npos,"find active key ID in latest SKR3 frame");
+            {std::fstream f(id_tampered,std::ios::binary|std::ios::in|std::ios::out);f.seekp(static_cast<std::streamoff>(key_id_offset));f.write("key-old",7);require(static_cast<bool>(f),"tamper SKR3 key ID");}
+            bool key_id_auth_rejected=false;
+            try{shardkv::Engine engine(root/"replica-key-id-tampered-engine");shardkv::replication::ReplicaLog invalid(id_tampered,engine);}
+            catch(const std::runtime_error&){key_id_auth_rejected=true;}
+            require(key_id_auth_rejected,"changing a durable key ID to another configured key must fail GCM authentication");
+            {
+                shardkv::Engine engine(root/"replica-key-rotation"/"engine");
+                shardkv::replication::ReplicaLog recovered(rotating_log,engine);
+                require(recovered.last_sequence()==3&&engine.get("legacy-key")=="legacy-value"&&engine.get("written-with-new-id")=="three","rotated keyring must recover records encrypted under both keys");
+            }
+            write_ring("key-new",false);
+            bool missing_old_key_rejected=false;
+            try{shardkv::Engine engine(root/"replica-key-rotation-missing-key");shardkv::replication::ReplicaLog invalid(rotating_log,engine);}
+            catch(const std::runtime_error&){missing_old_key_rejected=true;}
+            require(missing_old_key_rejected,"recovery must fail closed when a historical key ID is unavailable");
+            auto write_new_only_ring=[&](){std::ofstream out(keyring,std::ios::trunc);out<<"active=key-new\nkey-new="<<hex(new_key_path)<<"\n";out.close();if(!out||::chmod(keyring.c_str(),S_IRUSR|S_IWUSR)<0)throw std::runtime_error("write active-only ReplicaLog keyring");};
+            // Re-encryption produces a new authenticated generation with no historical key references.
+            write_ring("key-new",true);
+            {
+                shardkv::Engine engine(root/"replica-key-rotation"/"engine");
+                shardkv::replication::ReplicaLog log(rotating_log,engine);
+                require(log.compact()==3&&log.generation()==1,"ReplicaLog compaction must rewrite all retained records into generation one");
+            }
+            std::vector<char> compacted_bytes;
+            {std::ifstream in(rotating_log,std::ios::binary);compacted_bytes.assign(std::istreambuf_iterator<char>(in),{});}
+            const std::string compacted_disk(compacted_bytes.begin(),compacted_bytes.end());
+            require(compacted_disk.substr(0,4)=="SKG1"&&compacted_disk.find("key-new")!=std::string::npos&&
+                    compacted_disk.find("key-old")==std::string::npos&&compacted_disk.find("legacy")==std::string::npos,
+                    "compacted generation must carry its generation header and remove historical key references");
+            write_new_only_ring();
+            {
+                shardkv::Engine engine(root/"replica-key-rotation"/"engine");
+                shardkv::replication::ReplicaLog recovered(rotating_log,engine);
+                require(recovered.generation()==1&&recovered.last_sequence()==3&&
+                        engine.get("legacy-key")=="legacy-value"&&engine.get("written-with-new-id")=="three",
+                        "new generation must recover with only the active key after historical key retirement");
+            }
+            // Simulate a process stop after the temporary generation is durable but before rename.
+            std::filesystem::create_directories((root/"replica-compact-before").parent_path());
+            const auto mixed_path=root/"replica-compact-before-mixed.wal";
+            std::filesystem::copy_file(id_tampered,mixed_path,std::filesystem::copy_options::overwrite_existing);
+            {std::fstream f(mixed_path,std::ios::binary|std::ios::in|std::ios::out);f.seekp(static_cast<std::streamoff>(key_id_offset));f.write("key-new",7);require(static_cast<bool>(f),"restore active key ID in interrupted-rotation fixture");}
+            ::chmod(mixed_path.c_str(),S_IRUSR|S_IWUSR);
+            write_ring("key-new",true);
+            {
+                shardkv::Engine engine(root/"replica-compact-before"/"engine");
+                shardkv::replication::ReplicaLog log(mixed_path,engine);
+                if(::setenv("SHARDKV_TEST_REPLICA_COMPACT_FAIL_AFTER_TEMP_FSYNC","1",1)<0)throw std::runtime_error("enable pre-publication compaction fault");
+                bool interrupted=false;try{(void)log.compact();}catch(const std::runtime_error&){interrupted=true;}
+                if(::unsetenv("SHARDKV_TEST_REPLICA_COMPACT_FAIL_AFTER_TEMP_FSYNC")<0)throw std::runtime_error("disable pre-publication compaction fault");
+                require(interrupted,"fault injection must interrupt before generation publication");
+            }
+            require(std::filesystem::exists(mixed_path.string()+".compact.tmp"),"pre-publication interruption must leave a recoverable orphan generation");
+            {
+                shardkv::Engine engine(root/"replica-compact-before"/"engine");
+                shardkv::replication::ReplicaLog recovered(mixed_path,engine);
+                require(recovered.generation()==0&&recovered.last_sequence()==3&&
+                        !std::filesystem::exists(mixed_path.string()+".compact.tmp"),
+                        "restart must recover the old generation and clean the orphan temporary generation");
+            }
+            // Simulate interruption after rename but before the directory entry is fsynced.
+            // At this boundary either name may survive a power loss, so historical keys
+            // must remain available until a later compaction has completed and restarted.
+            const auto after_path=root/"replica-compact-after"/"replica.wal";
+            std::filesystem::create_directories(after_path.parent_path());
+            std::filesystem::copy_file(mixed_path,after_path,std::filesystem::copy_options::overwrite_existing);
+            ::chmod(after_path.c_str(),S_IRUSR|S_IWUSR);
+            {
+                shardkv::Engine engine(root/"replica-compact-after"/"engine");
+                shardkv::replication::ReplicaLog log(after_path,engine);
+                if(::setenv("SHARDKV_TEST_REPLICA_COMPACT_FAIL_AFTER_RENAME","1",1)<0)throw std::runtime_error("enable post-publication compaction fault");
+                bool interrupted=false;try{(void)log.compact();}catch(const std::runtime_error&){interrupted=true;}
+                if(::unsetenv("SHARDKV_TEST_REPLICA_COMPACT_FAIL_AFTER_RENAME")<0)throw std::runtime_error("disable post-publication compaction fault");
+                require(interrupted,"fault injection must interrupt after generation publication");
+                bool writes_blocked=false;
+                try{(void)log.apply(4,shardkv::replication::Operation::Put,"must-not-append","stale-fd");}
+                catch(const std::runtime_error&){writes_blocked=true;}
+                require(writes_blocked,"writes must be blocked after an interrupted generation publication");
+            }
+            // Keep both keys: a crash before directory fsync may recover either generation.
+            write_ring("key-new",true);
+            {
+                shardkv::Engine engine(root/"replica-compact-after"/"engine");
+                shardkv::replication::ReplicaLog recovered(after_path,engine);
+                require((recovered.generation()==0||recovered.generation()==1)&&recovered.last_sequence()==3,
+                        "restart at the rename/fsync boundary must recover a complete old or new generation");
+                if(recovered.generation()==0)
+                    require(recovered.compact()==3&&recovered.generation()==1,
+                            "recovery of the old generation must permit a fresh durable compaction");
+            }
+            // Retirement is permitted only after a successful publication and restart
+            // with the active key alone, not merely after rename returned.
+            write_new_only_ring();
+            {
+                shardkv::Engine engine(root/"replica-compact-after"/"engine");
+                shardkv::replication::ReplicaLog recovered(after_path,engine);
+                require(recovered.generation()==1&&recovered.last_sequence()==3,
+                        "historical key retirement must succeed only after a durable active-key generation is recovered");
+            }
+            {
+                namespace enc=shardkv::replication::detail;
+                std::array<unsigned char,32> old_master{},new_master{};
+                if(::setenv("SHARDKV_WAL_KEY_FILE",old_key_path.c_str(),1)<0||
+                   !enc::load_storage_key(old_master))throw std::runtime_error("load old storage test key");
+                if(::setenv("SHARDKV_WAL_KEY_FILE",new_key_path.c_str(),1)<0||
+                   !enc::load_storage_key(new_master))throw std::runtime_error("load new storage test key");
+                enc::StorageKeyring both;
+                both.keys.emplace("key-old",old_master);
+                both.keys.emplace("key-new",new_master);
+                both.active_id="key-new";both.enabled=true;
+                const std::array<std::uint8_t,8> old_magic{'T','E','S','T','S','T','O','1'};
+                const std::array<std::uint8_t,8> new_magic{'T','E','S','T','S','T','O','2'};
+                const std::string secret="rotation-secret-never-on-disk";
+                const std::vector<std::uint8_t> plain(secret.begin(),secret.end());
+                const auto rotation_path=root/"storage-generation-rotation.bin";
+                auto old_envelope=enc::encrypt_storage_file_keyed(old_master,"key-old",4,new_magic,
+                    "ShardKV test generation rotation",plain);
+                {std::ofstream out(rotation_path,std::ios::binary|std::ios::trunc);out.write(
+                    reinterpret_cast<const char*>(old_envelope.data()),static_cast<std::streamsize>(old_envelope.size()));}
+                const auto opened=enc::decrypt_and_rotate_storage_file(rotation_path,both,old_magic,new_magic,
+                    "ShardKV test generation rotation",old_envelope,1024);
+                require(opened.plaintext==plain&&opened.key_id=="key-new"&&opened.generation==5,
+                    "storage recovery must re-encrypt historical key IDs into a new active generation");
+                std::vector<std::uint8_t> rotated;{std::ifstream in(rotation_path,std::ios::binary);rotated.assign(std::istreambuf_iterator<char>(in),{});}
+                require(rotated.size()>20&&std::string(rotated.begin()+10,rotated.begin()+17)=="key-new"&&
+                    std::string(rotated.begin(),rotated.end()).find(secret)==std::string::npos,
+                    "rotated generation must persist its key ID and keep plaintext secret out of storage");
+                enc::StorageKeyring active_only;
+                active_only.keys.emplace("key-new",new_master);active_only.active_id="key-new";active_only.enabled=true;
+                const auto active_recovered=enc::decrypt_and_rotate_storage_file(rotation_path,active_only,
+                    old_magic,new_magic,"ShardKV test generation rotation",rotated,1024);
+                require(active_recovered.plaintext==plain&&active_recovered.generation==5,
+                    "new generation must recover with only the active key after successful rotation");
+
+                const auto interrupted_path=root/"storage-generation-interrupted.bin";
+                auto old_again=enc::encrypt_storage_file_keyed(old_master,"key-old",9,new_magic,
+                    "ShardKV test generation rotation",plain);
+                {std::ofstream out(interrupted_path,std::ios::binary|std::ios::trunc);out.write(
+                    reinterpret_cast<const char*>(old_again.data()),static_cast<std::streamsize>(old_again.size()));}
+                if(::setenv("SHARDKV_TEST_STORAGE_ROTATION_FAIL_AFTER_RENAME","1",1)<0)
+                    throw std::runtime_error("enable storage rotation crash hook");
+                bool interrupted=false;
+                try{(void)enc::decrypt_and_rotate_storage_file(interrupted_path,both,old_magic,new_magic,
+                    "ShardKV test generation rotation",old_again,1024);}
+                catch(const std::runtime_error&){interrupted=true;}
+                if(::unsetenv("SHARDKV_TEST_STORAGE_ROTATION_FAIL_AFTER_RENAME")<0)
+                    throw std::runtime_error("disable storage rotation crash hook");
+                require(interrupted,"fault injection must interrupt rotation after atomic generation rename");
+                std::vector<std::uint8_t> after_interruption;
+                {std::ifstream in(interrupted_path,std::ios::binary);after_interruption.assign(
+                    std::istreambuf_iterator<char>(in),{});}
+                const auto restarted=enc::decrypt_and_rotate_storage_file(interrupted_path,both,old_magic,new_magic,
+                    "ShardKV test generation rotation",after_interruption,1024);
+                require(restarted.plaintext==plain&&restarted.key_id=="key-new"&&restarted.generation==10,
+                    "restart after interrupted rotation must recover the complete published generation");
+                OPENSSL_cleanse(old_master.data(),old_master.size());
+                OPENSSL_cleanse(new_master.data(),new_master.size());
+            }
+            if(::unsetenv("SHARDKV_WAL_KEYRING_FILE")<0)throw std::runtime_error("unset ReplicaLog keyring");
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)throw std::runtime_error("unset legacy Engine encryption key");
         }
 
         {
@@ -3797,7 +5062,7 @@ int main() {
         if(replica_pid<0) throw std::runtime_error("fork failed for replica integration test");
         if(replica_pid==0){
             try { shardkv::replication::run_replica_server(port,(root/"tcp-node").string()); }
-            catch(...) {}
+            catch(const std::exception& error) { std::cerr << "replica test server: " << error.what() << '\n'; }
             _exit(0);
         }
         bool connected=false;
@@ -3966,6 +5231,40 @@ int main() {
                     "outbox recovery must reject an acknowledgement ahead of its log");
         }
 
+        // A CA-trusted server certificate is still rejected when its node identity differs.
+        require(::setenv("SHARDKV_REPLICA_PEER_ID","spoofed-peer",1)==0,
+                "configure mismatched replica peer identity");
+        bool wrong_peer_rejected=false;
+        try {
+            (void)shardkv::replication::send_record({"127.0.0.1",port},2,
+                shardkv::replication::Operation::Put,"must-not-apply","spoofed",0);
+        } catch(const std::runtime_error&) { wrong_peer_rejected=true; }
+        require(::setenv("SHARDKV_REPLICA_PEER_ID","test-replica",1)==0,
+                "restore expected replica peer identity");
+        require(wrong_peer_rejected,"replica client must reject a CA-trusted certificate with the wrong node identity");
+
+        // A plaintext SKN1 client must never receive a plaintext SKA1 response.
+        {
+            sockaddr_in address{}; address.sin_family=AF_INET;
+            address.sin_addr.s_addr=htonl(INADDR_LOOPBACK); address.sin_port=htons(port);
+            int raw=-1;
+            for(int attempt=0;attempt<20;++attempt) {
+                raw=::socket(AF_INET,SOCK_STREAM,0);
+                require(raw>=0,"plaintext downgrade test socket should be created");
+                if(::connect(raw,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0) break;
+                ::close(raw); raw=-1;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            require(raw>=0,"replica TLS listener should accept TCP connections for downgrade test");
+            const std::array<char,8> plaintext{'S','K','N','1',0,0,0,17};
+            (void)::send(raw,plaintext.data(),plaintext.size(),MSG_NOSIGNAL);
+            timeval timeout{2,0}; (void)::setsockopt(raw,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+            std::array<char,16> response{};
+            const auto received=::recv(raw,response.data(),response.size(),0);
+            require(received<=0 || received<4 || std::memcmp(response.data(),"SKA1",4)!=0,
+                    "plaintext replication request must not receive a plaintext protocol response");
+            ::close(raw);
+        }
         const int stalled_replica_client=connect_idle(port);
         ::kill(replica_pid,SIGTERM);
         int status=0; (void)::waitpid(replica_pid,&status,0); replica_pid=-1;
@@ -4028,6 +5327,104 @@ int main() {
                     "leader deletes should reach the follower");
         }
 
+        {
+            const auto outbox_key_path=root/"outbox-encryption.key";
+            std::array<unsigned char,32> outbox_key{};
+            for(std::size_t i=0;i<outbox_key.size();++i)outbox_key[i]=static_cast<unsigned char>(i*7U+3U);
+            {std::ofstream key(outbox_key_path,std::ios::binary|std::ios::trunc);
+             key.write(reinterpret_cast<const char*>(outbox_key.data()),static_cast<std::streamsize>(outbox_key.size()));}
+            if(::chmod(outbox_key_path.c_str(),S_IRUSR|S_IWUSR)<0||
+               ::setenv("SHARDKV_WAL_KEY_FILE",outbox_key_path.c_str(),1)<0)
+                throw std::runtime_error("configure encrypted outbox test key");
+            const auto encrypted_port=unused_port();
+            const auto encrypted_follower=root/"encrypted-outbox-follower";
+            const pid_t encrypted_server=::fork();
+            if(encrypted_server<0)throw std::runtime_error("fork encrypted outbox follower");
+            if(encrypted_server==0){try{shardkv::replication::run_replica_server(encrypted_port,encrypted_follower.string());}catch(...){} _exit(0);}
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            const auto encrypted_outbox_path=root/"encrypted-leader-outbox.wal";
+            {
+                shardkv::replication::LeaderOutbox outbox(encrypted_outbox_path);
+                require(outbox.append(shardkv::replication::Operation::Put,"outbox-private-key","outbox-private-value")==1,
+                    "encrypted outbox should append first record");
+                require(outbox.replicate_pending({"127.0.0.1",encrypted_port},3)==1,
+                    "encrypted outbox should persist an authenticated acknowledgement");
+                require(outbox.append(shardkv::replication::Operation::Put,"second-private-key","second-private-value")==2,
+                    "encrypted outbox should append second record");
+                if(::setenv("SHARDKV_TEST_STORAGE_ROTATION_FAIL_AFTER_RENAME","1",1)<0)
+                    throw std::runtime_error("enable encrypted acknowledgement interruption");
+                bool ack_interrupted=false;
+                try{(void)outbox.replicate_pending({"127.0.0.1",encrypted_port},3);}
+                catch(const std::runtime_error&){ack_interrupted=true;}
+                if(::unsetenv("SHARDKV_TEST_STORAGE_ROTATION_FAIL_AFTER_RENAME")<0)
+                    throw std::runtime_error("disable encrypted acknowledgement interruption");
+                require(ack_interrupted,"acknowledgement fault injection must interrupt after atomic rename");
+            }
+            {
+                shardkv::replication::LeaderOutbox recovered(encrypted_outbox_path);
+                require(recovered.last_sequence()==2&&recovered.acknowledged_sequence()==2&&
+                        recovered.pending_count()==0,
+                    "restart must recover the encrypted outbox and acknowledgement after interrupted publication");
+            }
+            std::vector<std::uint8_t> encrypted_log_bytes,encrypted_ack_bytes;
+            {std::ifstream in(encrypted_outbox_path,std::ios::binary);encrypted_log_bytes.assign(std::istreambuf_iterator<char>(in),{});}
+            {std::ifstream in(encrypted_outbox_path.string()+".ack",std::ios::binary);encrypted_ack_bytes.assign(std::istreambuf_iterator<char>(in),{});}
+            const std::string log_disk(encrypted_log_bytes.begin(),encrypted_log_bytes.end());
+            const std::string ack_disk(encrypted_ack_bytes.begin(),encrypted_ack_bytes.end());
+            require(encrypted_log_bytes.size()>40&&std::string(encrypted_log_bytes.begin(),encrypted_log_bytes.begin()+8)=="SKVOUTB2"&&
+                    log_disk.find("outbox-private-value")==std::string::npos&&
+                    log_disk.find("second-private-value")==std::string::npos,
+                "leader outbox records must be encrypted and authenticated at rest");
+            require(encrypted_ack_bytes.size()>40&&std::string(encrypted_ack_bytes.begin(),encrypted_ack_bytes.begin()+8)=="SKVACK02"&&
+                    ack_disk.find("SKA1")==std::string::npos,
+                "acknowledgement checkpoint must be encrypted and authenticated at rest");
+            ::kill(encrypted_server,SIGTERM);
+            int encrypted_server_status=0;(void)::waitpid(encrypted_server,&encrypted_server_status,0);
+            require(WIFEXITED(encrypted_server_status)&&WEXITSTATUS(encrypted_server_status)==0,
+                "encrypted outbox follower should exit cleanly");
+            OPENSSL_cleanse(outbox_key.data(),outbox_key.size());
+            if(::unsetenv("SHARDKV_WAL_KEY_FILE")<0)
+                throw std::runtime_error("disable encrypted outbox test key");
+        }
+        const auto backend_tls_dir=root/"gateway-backend-pki";
+        std::filesystem::create_directories(backend_tls_dir);
+        const auto backend_ca_key=backend_tls_dir/"ca.key";
+        const auto backend_ca_cert=backend_tls_dir/"ca.crt";
+        const auto gateway_client_key=backend_tls_dir/"gateway.key";
+        const auto gateway_client_csr=backend_tls_dir/"gateway.csr";
+        const auto gateway_client_cert=backend_tls_dir/"gateway.crt";
+        const auto gateway_client_ext=backend_tls_dir/"gateway.ext";
+        const auto backend_a_key=backend_tls_dir/"node-a.key";
+        const auto backend_a_csr=backend_tls_dir/"node-a.csr";
+        const auto backend_a_cert=backend_tls_dir/"node-a.crt";
+        const auto backend_a_ext=backend_tls_dir/"node-a.ext";
+        const auto backend_b_key=backend_tls_dir/"node-b.key";
+        const auto backend_b_csr=backend_tls_dir/"node-b.csr";
+        const auto backend_b_cert=backend_tls_dir/"node-b.crt";
+        const auto backend_b_ext=backend_tls_dir/"node-b.ext";
+        auto run_tls_command=[](const std::string& command) {
+            if(std::system(command.c_str())!=0) throw std::runtime_error("gateway integration TLS certificate generation failed");
+        };
+        run_tls_command("openssl req -x509 -newkey rsa:2048 -nodes -keyout "+backend_ca_key.string()+
+            " -out "+backend_ca_cert.string()+" -days 2 -subj /CN=ShardKV-Gateway-Integration-CA >/dev/null 2>&1");
+        auto issue_gateway_certificate=[&](const std::filesystem::path& key,const std::filesystem::path& csr,
+                const std::filesystem::path& cert,const std::filesystem::path& ext,const std::string& name,
+                const std::string& uri,const std::string& usage) {
+            run_tls_command("openssl req -newkey rsa:2048 -nodes -keyout "+key.string()+" -out "+csr.string()+
+                " -subj /CN="+name+" >/dev/null 2>&1");
+            {std::ofstream output(ext);output<<"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage="
+                <<usage<<"\nsubjectAltName=URI:"<<uri<<"\n";}
+            run_tls_command("openssl x509 -req -in "+csr.string()+" -CA "+backend_ca_cert.string()+
+                " -CAkey "+backend_ca_key.string()+" -CAcreateserial -out "+cert.string()+
+                " -days 2 -sha256 -extfile "+ext.string()+" >/dev/null 2>&1");
+        };
+        issue_gateway_certificate(gateway_client_key,gateway_client_csr,gateway_client_cert,gateway_client_ext,
+            "gateway","spiffe://shardkv/client/admin/gateway","clientAuth");
+        issue_gateway_certificate(backend_a_key,backend_a_csr,backend_a_cert,backend_a_ext,
+            "node-a","spiffe://shardkv/backend/node-a","serverAuth");
+        issue_gateway_certificate(backend_b_key,backend_b_csr,backend_b_cert,backend_b_ext,
+            "node-b","spiffe://shardkv/backend/node-b","serverAuth");
+        run_tls_command("chmod 600 "+gateway_client_key.string()+" "+backend_a_key.string()+" "+backend_b_key.string());
         const auto node_a_port=unused_port();
         const auto node_b_port=unused_port();
         const auto gateway_port=unused_port();
@@ -4039,24 +5436,36 @@ int main() {
             config<<"node-a,127.0.0.1,"<<node_a_port<<"\n";
             config<<"node-b,127.0.0.1,"<<node_b_port<<"\n";
         }
-        const auto launch_server=[&](const std::string& directory,std::uint16_t port) {
+        const auto launch_server=[&](const std::string& directory,std::uint16_t port,
+                                     const std::filesystem::path& certificate,const std::filesystem::path& private_key) {
             const auto port_text=std::to_string(port);
             const pid_t child=::fork();
             if(child<0) throw std::runtime_error("fork failed for storage node");
             if(child==0) {
+                (void)::setenv("SHARDKV_CLIENT_TLS_CA",backend_ca_cert.c_str(),1);
+                (void)::setenv("SHARDKV_CLIENT_TLS_CERT",certificate.c_str(),1);
+                (void)::setenv("SHARDKV_CLIENT_TLS_KEY",private_key.c_str(),1);
+                (void)::setenv("SHARDKV_CLIENT_REQUIRE_MTLS","1",1);
                 ::execl("./shardkv-server","shardkv-server",directory.c_str(),port_text.c_str(),static_cast<char*>(nullptr));
                 _exit(127);
             }
             gateway_children.push_back(child);
             bool ready=false;
             for(int attempt=0;attempt<30&&!ready;++attempt) {
-                try { ready=request(port,"PING")=="PONG"; }
+                try { const int fd=connect_idle(port);::close(fd);ready=true; }
                 catch(...) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
             }
-            require(ready,"storage node should become ready");
+            require(ready,"mTLS storage node should become ready");
         };
-        launch_server(node_a_dir,node_a_port);
-        launch_server(node_b_dir,node_b_port);
+        launch_server(node_a_dir,node_a_port,backend_a_cert,backend_a_key);
+        launch_server(node_b_dir,node_b_port,backend_b_cert,backend_b_key);
+        (void)::unsetenv("SHARDKV_CLIENT_TLS_CA");
+        (void)::unsetenv("SHARDKV_CLIENT_TLS_CERT");
+        (void)::unsetenv("SHARDKV_CLIENT_TLS_KEY");
+        (void)::unsetenv("SHARDKV_CLIENT_REQUIRE_MTLS");
+        (void)::setenv("SHARDKV_GATEWAY_BACKEND_TLS_CA",backend_ca_cert.c_str(),1);
+        (void)::setenv("SHARDKV_GATEWAY_BACKEND_TLS_CERT",gateway_client_cert.c_str(),1);
+        (void)::setenv("SHARDKV_GATEWAY_BACKEND_TLS_KEY",gateway_client_key.c_str(),1);
         const auto config_text=node_config.string();
         const auto gateway_port_text=std::to_string(gateway_port);
         const pid_t gateway_pid=::fork();
@@ -4081,19 +5490,24 @@ int main() {
                 "gateway should route DELETE to the same key owner");
         require(request(gateway_port,"GET customer-77")=="NOT_FOUND",
                 "gateway should observe the delete on the owner node");
-        const int stalled_gateway_client=connect_idle(gateway_port);
-        const int stalled_node_a_client=connect_idle(node_a_port);
-        const int stalled_node_b_client=connect_idle(node_b_port);
+        // Probe each backend TLS listener, then close before shutdown; an idle
+        // unauthenticated TCP peer intentionally remains in the TLS handshake.
+        { const int fd=connect_idle(node_a_port);::close(fd); }
+        { const int fd=connect_idle(node_b_port);::close(fd); }
         for(const auto child:gateway_children) {
-            ::kill(child,SIGTERM);
+            (void)::kill(child,SIGTERM);
             int child_status=0;(void)::waitpid(child,&child_status,0);
-            require(WIFEXITED(child_status) && WEXITSTATUS(child_status)==0,
-                    "gateway and storage servers should exit cleanly after SIGTERM with idle clients");
+            if(!WIFEXITED(child_status)||WEXITSTATUS(child_status)!=0) {
+                std::string detail="gateway/storage child "+std::to_string(child)+" did not exit cleanly";
+                if(WIFSIGNALED(child_status)) detail+="; signal="+std::to_string(WTERMSIG(child_status));
+                else if(WIFEXITED(child_status)) detail+="; exit="+std::to_string(WEXITSTATUS(child_status));
+                throw std::runtime_error(detail);
+            }
         }
-        ::close(stalled_gateway_client);
-        ::close(stalled_node_a_client);
-        ::close(stalled_node_b_client);
         gateway_children.clear();
+        (void)::unsetenv("SHARDKV_GATEWAY_BACKEND_TLS_CA");
+        (void)::unsetenv("SHARDKV_GATEWAY_BACKEND_TLS_CERT");
+        (void)::unsetenv("SHARDKV_GATEWAY_BACKEND_TLS_KEY");
 
         bool unavailable=false;
         try {

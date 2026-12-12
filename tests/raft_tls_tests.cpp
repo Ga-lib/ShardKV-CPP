@@ -62,6 +62,33 @@ int main() {
             " -days 2 -sha256 -extfile " + extensions.string() + " >/dev/null 2>&1");
         run("chmod 600 " + key.string());
 
+        // A certificate present in the configured CA's CRL must be rejected.
+        {
+            const auto index=root/"ca-index.txt",serial=root/"ca-serial",crlnumber=root/"ca-crlnumber";
+            const auto newcerts=root/"newcerts",ca_config=root/"ca.cnf",crl=root/"revoked.crl";
+            std::filesystem::create_directories(newcerts);
+            {std::ofstream(index).close();std::ofstream(serial)<<"1000\n";std::ofstream(crlnumber)<<"1000\n";}
+            {
+                std::ofstream cfg(ca_config);
+                cfg<<"[ ca ]\ndefault_ca = CA_default\n[ CA_default ]\n"
+                   <<"dir = "<<root.string()<<"\n"
+                   <<"database = "<<index.string()<<"\n"
+                   <<"new_certs_dir = "<<newcerts.string()<<"\n"
+                   <<"certificate = "<<ca_cert.string()<<"\n"
+                   <<"private_key = "<<ca_key.string()<<"\n"
+                   <<"serial = "<<serial.string()<<"\n"
+                   <<"crlnumber = "<<crlnumber.string()<<"\n"
+                   <<"default_md = sha256\ndefault_days = 2\ndefault_crl_days = 2\n"
+                   <<"policy = policy_any\n[ policy_any ]\ncommonName = supplied\n";
+            }
+            run("openssl ca -batch -config "+ca_config.string()+" -revoke "+cert.string()+" >/dev/null 2>&1");
+            run("openssl ca -batch -config "+ca_config.string()+" -gencrl -out "+crl.string()+" >/dev/null 2>&1");
+            expect_rejected([&] {
+                shardkv::replication::RaftTlsConfig revoked{"n1",ca_cert,cert,key,crl};
+                revoked.validate();
+            },"Raft TLS configuration must reject a revoked node certificate");
+        }
+
         // Verify opt-in fail-closed deployment mode and all-or-none TLS settings.
         const auto previous_ca = std::getenv("SHARDKV_RAFT_TLS_CA")
             ? std::optional<std::string>(std::getenv("SHARDKV_RAFT_TLS_CA")) : std::nullopt;
@@ -71,6 +98,8 @@ int main() {
             ? std::optional<std::string>(std::getenv("SHARDKV_RAFT_TLS_KEY")) : std::nullopt;
         const auto previous_required = std::getenv("SHARDKV_RAFT_REQUIRE_TLS")
             ? std::optional<std::string>(std::getenv("SHARDKV_RAFT_REQUIRE_TLS")) : std::nullopt;
+        const auto previous_crl = std::getenv("SHARDKV_RAFT_TLS_CRL")
+            ? std::optional<std::string>(std::getenv("SHARDKV_RAFT_TLS_CRL")) : std::nullopt;
         const auto restore_env = [&] {
             const auto restore = [](const char* name, const std::optional<std::string>& value) {
                 if (value) (void)::setenv(name, value->c_str(), 1);
@@ -80,6 +109,7 @@ int main() {
             restore("SHARDKV_RAFT_TLS_CERT", previous_cert);
             restore("SHARDKV_RAFT_TLS_KEY", previous_key);
             restore("SHARDKV_RAFT_REQUIRE_TLS", previous_required);
+            restore("SHARDKV_RAFT_TLS_CRL", previous_crl);
         };
         try {
             (void)::unsetenv("SHARDKV_RAFT_TLS_CA");

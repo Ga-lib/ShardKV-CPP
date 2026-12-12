@@ -1,4 +1,5 @@
 #include "shardkv/replication/raft_configuration.hpp"
+#include "shardkv/replication/detail/encrypted_file.hpp"
 
 #include <stdexcept>
 #include <utility>
@@ -97,10 +98,14 @@ void RaftConfiguration::finalize() {
 #include <vector>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <openssl/crypto.h>
 
 namespace shardkv::replication {
 namespace {
 constexpr std::array<std::uint8_t,4> kConfigMagic{'S','K','C','2'};
+constexpr std::array<std::uint8_t,8> kEncryptedConfigMagic{'S','K','V','R','C','F','G','1'};
+constexpr std::array<std::uint8_t,8> kEncryptedConfigMagicV2{'S','K','V','R','C','F','G','2'};
 constexpr std::array<std::uint8_t,4> kLegacyConfigMagic{'S','K','C','1'};
 constexpr std::size_t kMaxConfigBytes=2U*1024U*1024U;
 
@@ -151,8 +156,15 @@ std::vector<std::uint8_t> encode_configuration(const RaftConfiguration& config) 
 }
 RaftConfigurationStore::RaftConfigurationStore(std::filesystem::path path)
     :path_(std::move(path)) {
+    auto keyring=detail::load_storage_keyring();
+    encryption_enabled_=keyring.enabled;
+    active_key_id_=std::move(keyring.active_id);
+    storage_keys_=std::move(keyring.keys);
     if(!path_.parent_path().empty())std::filesystem::create_directories(path_.parent_path());
     recover();
+}
+RaftConfigurationStore::~RaftConfigurationStore() {
+    for(auto& entry:storage_keys_) OPENSSL_cleanse(entry.second.data(),entry.second.size());
 }
 RaftConfiguration RaftConfigurationStore::configuration() const {
     std::lock_guard lock(mutex_);
@@ -164,7 +176,11 @@ bool RaftConfigurationStore::initialized() const {
     return configuration_.has_value();
 }
 void RaftConfigurationStore::persist(const RaftConfiguration& config) {
-    const auto bytes=encode_configuration(config);
+    const auto plain=encode_configuration(config);
+    const auto bytes = encryption_enabled_
+        ? detail::encrypt_storage_file_keyed(storage_keys_.at(active_key_id_),active_key_id_,
+            storage_generation_+1,kEncryptedConfigMagicV2,"ShardKV Raft configuration file encryption v1",plain)
+        : plain;
     std::lock_guard lock(mutex_);
     const auto temp=path_.string()+".tmp."+std::to_string(::getpid());
     {
@@ -174,9 +190,12 @@ void RaftConfigurationStore::persist(const RaftConfiguration& config) {
         out.flush();if(!out)throw std::runtime_error("cannot write Raft configuration file");
         out.close();if(!out)throw std::runtime_error("cannot close Raft configuration file");
     }
+    if(::chmod(temp.c_str(),S_IRUSR|S_IWUSR)<0)
+        throw std::system_error(errno,std::generic_category(),"restrict Raft configuration file permissions");
     config_sync(temp);
     std::error_code ec;std::filesystem::rename(temp,path_,ec);
     if(ec)throw std::filesystem::filesystem_error("publish Raft configuration failed",temp,path_,ec);
+    if(encryption_enabled_) ++storage_generation_;
     const auto parent=path_.parent_path().empty()?std::filesystem::path("."):path_.parent_path();
     config_sync(parent,true);
     configuration_=config;
@@ -186,6 +205,20 @@ void RaftConfigurationStore::recover() {
     std::ifstream in(path_,std::ios::binary);
     if(!in)throw std::runtime_error("cannot read Raft configuration file");
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),{});
+    const bool encrypted_v1=bytes.size()>=kEncryptedConfigMagic.size()&&
+        std::equal(kEncryptedConfigMagic.begin(),kEncryptedConfigMagic.end(),bytes.begin());
+    const bool encrypted_v2=bytes.size()>=kEncryptedConfigMagicV2.size()&&
+        std::equal(kEncryptedConfigMagicV2.begin(),kEncryptedConfigMagicV2.end(),bytes.begin());
+    if(encrypted_v1||encrypted_v2) {
+        if(!encryption_enabled_)
+            throw std::runtime_error("encrypted Raft storage requires SHARDKV_WAL_KEY_FILE or SHARDKV_WAL_KEYRING_FILE");
+        auto opened=detail::decrypt_and_rotate_storage_file(path_,detail::StorageKeyring{storage_keys_,active_key_id_,encryption_enabled_},
+            kEncryptedConfigMagic,kEncryptedConfigMagicV2,"ShardKV Raft configuration file encryption v1",bytes,kMaxConfigBytes);
+        bytes=std::move(opened.plaintext);
+        storage_generation_=opened.generation;
+    } else if(encryption_enabled_) {
+        throw std::runtime_error("plaintext Raft storage detected while encryption is enabled; perform an explicit offline migration");
+    }
     const bool legacy=bytes.size()>=4&&std::equal(kLegacyConfigMagic.begin(),kLegacyConfigMagic.end(),bytes.begin());
     if(bytes.size()<17||bytes.size()>kMaxConfigBytes||
        (!legacy&&!std::equal(kConfigMagic.begin(),kConfigMagic.end(),bytes.begin())))

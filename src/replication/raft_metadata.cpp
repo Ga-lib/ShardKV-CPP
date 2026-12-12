@@ -1,5 +1,6 @@
 #include "shardkv/replication/raft_metadata.hpp"
 #include "shardkv/replication/detail/unique_fd.hpp"
+#include "shardkv/replication/detail/encrypted_file.hpp"
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
 #include "shardkv/replication/raft_test_hooks.hpp"
 #endif
@@ -14,10 +15,13 @@
 #include <vector>
 #include <fcntl.h>
 #include <unistd.h>
+#include <openssl/crypto.h>
 
 namespace shardkv::replication {
 namespace {
 constexpr std::array<std::uint8_t, 4> kMagic{'S', 'K', 'R', '1'};
+constexpr std::array<std::uint8_t,8> kEncryptedMagic{'S','K','V','R','M','E','T','1'};
+constexpr std::array<std::uint8_t,8> kEncryptedMagicV2{'S','K','V','R','M','E','T','2'};
 constexpr std::size_t kFixedSize = 4 + 8 + 4 + 4;
 constexpr std::uint32_t kMaxVoteLength = 1024;
 
@@ -78,8 +82,15 @@ std::vector<std::uint8_t> encode(std::uint64_t term, const std::optional<std::st
 } // namespace
 
 RaftMetadataStore::RaftMetadataStore(std::filesystem::path path) : path_(std::move(path)) {
+    auto keyring=detail::load_storage_keyring();
+    encryption_enabled_=keyring.enabled;
+    active_key_id_=std::move(keyring.active_id);
+    storage_keys_=std::move(keyring.keys);
     if (!path_.parent_path().empty()) std::filesystem::create_directories(path_.parent_path());
     recover();
+}
+RaftMetadataStore::~RaftMetadataStore() {
+    for(auto& entry:storage_keys_) OPENSSL_cleanse(entry.second.data(),entry.second.size());
 }
 
 RaftMetadataStore::State RaftMetadataStore::state() const {
@@ -98,7 +109,11 @@ void RaftMetadataStore::persist(std::uint64_t term, std::optional<std::string> v
         throw std::invalid_argument("a node cannot change or clear its vote within one term");
     if (term == state_.current_term && voted_for == state_.voted_for) return;
 
-    const auto bytes = encode(term, voted_for);
+    const auto plain = encode(term, voted_for);
+    const auto bytes = encryption_enabled_
+        ? detail::encrypt_storage_file_keyed(storage_keys_.at(active_key_id_),active_key_id_,
+            storage_generation_+1,kEncryptedMagicV2,"ShardKV Raft metadata file encryption v1",plain)
+        : plain;
     const auto temp = path_.string() + ".tmp." + std::to_string(::getpid());
     detail::UniqueFd fd(::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600));
     if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft metadata");
@@ -137,6 +152,7 @@ void RaftMetadataStore::persist(std::uint64_t term, std::optional<std::string> v
     #endif
         std::filesystem::rename(temp, path_, ec);
         if (ec) throw std::filesystem::filesystem_error("publish Raft metadata failed", temp, path_, ec);
+        if(encryption_enabled_) ++storage_generation_;
         // rename() has published the new file. Keep memory aligned with that visible
         // state even if the following directory fsync reports uncertain durability.
         state_ = State{term, std::move(voted_for)};
@@ -154,6 +170,20 @@ void RaftMetadataStore::recover() {
     std::ifstream in(path_, std::ios::binary);
     if (!in) throw std::runtime_error("cannot read Raft metadata file");
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
+    const bool encrypted_v1=bytes.size()>=kEncryptedMagic.size()&&
+        std::equal(kEncryptedMagic.begin(),kEncryptedMagic.end(),bytes.begin());
+    const bool encrypted_v2=bytes.size()>=kEncryptedMagicV2.size()&&
+        std::equal(kEncryptedMagicV2.begin(),kEncryptedMagicV2.end(),bytes.begin());
+    if(encrypted_v1||encrypted_v2) {
+        if(!encryption_enabled_)
+            throw std::runtime_error("encrypted Raft storage requires SHARDKV_WAL_KEY_FILE or SHARDKV_WAL_KEYRING_FILE");
+        auto opened=detail::decrypt_and_rotate_storage_file(path_,detail::StorageKeyring{storage_keys_,active_key_id_,encryption_enabled_},
+            kEncryptedMagic,kEncryptedMagicV2,"ShardKV Raft metadata file encryption v1",bytes,kFixedSize+kMaxVoteLength);
+        bytes=std::move(opened.plaintext);
+        storage_generation_=opened.generation;
+    } else if(encryption_enabled_) {
+        throw std::runtime_error("plaintext Raft storage detected while encryption is enabled; perform an explicit offline migration");
+    }
     if (bytes.size() < kFixedSize ||
         !std::equal(kMagic.begin(), kMagic.end(), bytes.begin()))
         throw std::runtime_error("invalid or truncated Raft metadata header");

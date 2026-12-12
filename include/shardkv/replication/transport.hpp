@@ -18,15 +18,16 @@ struct TransportReply {
     std::uint64_t last_sequence{};
 };
 
-// Sends one bounded replication frame. A fresh TCP connection is used per request,
-// so callers can safely reconnect and retry the same sequence after a timeout.
+// Sends one bounded replication frame over mandatory mTLS. A fresh TLS connection
+// is used per request; SHARDKV_REPLICA_NODE_ID identifies this node and
+// SHARDKV_REPLICA_PEER_ID pins the remote node identity. Plaintext is never used.
 [[nodiscard]] TransportReply send_record(const Endpoint& endpoint, std::uint64_t sequence,
                                          Operation operation, std::string_view key,
                                          std::string_view value = {},
                                          unsigned retries = 2);
 
-// Runs a blocking follower TCP listener. The process exits when the listener is closed
-// or a fatal socket error occurs.
+// Runs a blocking mTLS-only follower listener. The configured peer node identity
+// is checked before any replication frame is parsed or applied.
 void run_replica_server(std::uint16_t port, const std::string& data_directory);
 
 } // namespace shardkv::replication

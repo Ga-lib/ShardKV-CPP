@@ -44,8 +44,9 @@ void require_readable_regular_file(const std::filesystem::path& path, const char
 
 void require_private_key_permissions(const std::filesystem::path& path) {
     struct stat info{};
-    if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
-        info.st_uid != ::geteuid() || (info.st_mode & (S_IRWXG | S_IRWXO)) != 0 ||
+    if (::lstat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_uid != ::geteuid() || info.st_nlink != 1 ||
+        (info.st_mode & (S_IRWXG | S_IRWXO)) != 0 ||
         ::access(path.c_str(), R_OK) != 0) {
         throw std::invalid_argument(
             "Raft TLS private key must be owned by this user and inaccessible to group/others");
@@ -56,12 +57,19 @@ using StorePtr = std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)>;
 using StoreContextPtr = std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)>;
 using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
 
-StorePtr load_store(const std::filesystem::path& ca_file) {
+StorePtr load_store(const std::filesystem::path& ca_file,const std::filesystem::path& crl_file = {}) {
     require_readable_regular_file(ca_file, "CA file");
     StorePtr store(X509_STORE_new(), X509_STORE_free);
     if (!store) throw std::runtime_error(openssl_error("cannot allocate certificate trust store"));
     if (X509_STORE_load_locations(store.get(), ca_file.c_str(), nullptr) != 1)
         throw std::runtime_error(openssl_error("cannot load Raft TLS CA certificates"));
+    if(!crl_file.empty()) {
+        require_readable_regular_file(crl_file,"certificate revocation list");
+        if(X509_STORE_load_locations(store.get(),crl_file.c_str(),nullptr)!=1)
+            throw std::runtime_error(openssl_error("cannot load Raft TLS certificate revocation list"));
+        if(X509_STORE_set_flags(store.get(),X509_V_FLAG_CRL_CHECK|X509_V_FLAG_CRL_CHECK_ALL)!=1)
+            throw std::runtime_error(openssl_error("cannot enable Raft TLS certificate revocation checks"));
+    }
     X509_STORE_set_flags(store.get(), X509_V_FLAG_TRUSTED_FIRST);
     return store;
 }
@@ -88,6 +96,7 @@ std::optional<RaftTlsConfig> RaftTlsConfig::from_environment(const std::string& 
     const char* ca = std::getenv("SHARDKV_RAFT_TLS_CA");
     const char* cert = std::getenv("SHARDKV_RAFT_TLS_CERT");
     const char* key = std::getenv("SHARDKV_RAFT_TLS_KEY");
+    const char* crl = std::getenv("SHARDKV_RAFT_TLS_CRL");
     const char* required = std::getenv("SHARDKV_RAFT_REQUIRE_TLS");
     const bool tls_required = required != nullptr && std::string(required) == "1";
     if (required != nullptr && *required != '\0' &&
@@ -106,7 +115,7 @@ std::optional<RaftTlsConfig> RaftTlsConfig::from_environment(const std::string& 
     if (!(has_ca && has_cert && has_key && *ca && *cert && *key))
         throw std::invalid_argument(
             "Raft TLS requires SHARDKV_RAFT_TLS_CA, SHARDKV_RAFT_TLS_CERT, and SHARDKV_RAFT_TLS_KEY together");
-    RaftTlsConfig config{id, ca, cert, key};
+    RaftTlsConfig config{id, ca, cert, key, crl&&*crl?crl:""};
     config.validate();
     return config;
 }
@@ -121,9 +130,10 @@ X509* load_raft_certificate(const std::filesystem::path& path) {
 }
 
 void verify_raft_certificate_chain(const X509* certificate,
-                                   const std::filesystem::path& ca_file) {
+                                   const std::filesystem::path& ca_file,
+                                   const std::filesystem::path& crl_file) {
     if (!certificate) throw std::invalid_argument("Raft TLS peer certificate is missing");
-    auto store = load_store(ca_file);
+    auto store = load_store(ca_file,crl_file);
     StoreContextPtr context(X509_STORE_CTX_new(), X509_STORE_CTX_free);
     if (!context) throw std::runtime_error(openssl_error("cannot allocate certificate verification context"));
     if (X509_STORE_CTX_init(context.get(), store.get(),
@@ -171,6 +181,7 @@ void RaftTlsConfig::validate() const {
     require_node_id(node_id);
     require_readable_regular_file(ca_file, "CA file");
     require_readable_regular_file(certificate_file, "certificate");
+    if(!crl_file.empty()) require_readable_regular_file(crl_file,"certificate revocation list");
     require_private_key_permissions(private_key_file);
 
     BioPtr key_bio(BIO_new_file(private_key_file.c_str(), "r"), BIO_free);
@@ -187,13 +198,14 @@ void RaftTlsConfig::validate() const {
     verify_raft_certificate_identity(certificate.get(), node_id);
     verify_purpose(certificate.get(), X509_PURPOSE_SSL_CLIENT);
     verify_purpose(certificate.get(), X509_PURPOSE_SSL_SERVER);
-    verify_raft_certificate_chain(certificate.get(), ca_file);
+    verify_raft_certificate_chain(certificate.get(), ca_file, crl_file);
 }
 
 RaftTlsContext::RaftTlsContext(const RaftTlsConfig& config, RaftTlsRole role) {
     config.validate();
-    context_.reset(SSL_CTX_new(TLS_method()));
-    if (!context_) throw std::runtime_error(openssl_error("cannot allocate Raft TLS context"));
+    SSL_CTX* raw_context = SSL_CTX_new(TLS_method());
+    if (!raw_context) throw std::runtime_error(openssl_error("cannot allocate Raft TLS context"));
+    context_ = std::shared_ptr<SSL_CTX>(raw_context, ContextDeleter{});
     if (SSL_CTX_set_min_proto_version(context_.get(), TLS1_2_VERSION) != 1)
         throw std::runtime_error(openssl_error("cannot set minimum TLS protocol version"));
     SSL_CTX_set_options(context_.get(), SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
@@ -203,6 +215,13 @@ RaftTlsContext::RaftTlsContext(const RaftTlsConfig& config, RaftTlsRole role) {
     SSL_CTX_set_verify(context_.get(), verify_mode, nullptr);
     if (SSL_CTX_load_verify_locations(context_.get(), config.ca_file.c_str(), nullptr) != 1)
         throw std::runtime_error(openssl_error("cannot load Raft TLS trust anchors"));
+    if(!config.crl_file.empty()) {
+        if(SSL_CTX_load_verify_locations(context_.get(),config.crl_file.c_str(),nullptr)!=1)
+            throw std::runtime_error(openssl_error("cannot load Raft TLS certificate revocation list"));
+        if(X509_STORE_set_flags(SSL_CTX_get_cert_store(context_.get()),
+                X509_V_FLAG_CRL_CHECK|X509_V_FLAG_CRL_CHECK_ALL)!=1)
+            throw std::runtime_error(openssl_error("cannot enable Raft TLS certificate revocation checks"));
+    }
     if (SSL_CTX_use_certificate_chain_file(context_.get(), config.certificate_file.c_str()) != 1)
         throw std::runtime_error(openssl_error("cannot load Raft TLS certificate chain"));
     if (SSL_CTX_use_PrivateKey_file(context_.get(), config.private_key_file.c_str(), SSL_FILETYPE_PEM) != 1)
