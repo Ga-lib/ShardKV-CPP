@@ -250,6 +250,8 @@ def main():
     parser.add_argument("--backup-binary", help="optional path to shardkv-backup for signed/encrypted live snapshot round-trip")
     parser.add_argument("--admin-binary", help="optional path to shardkv-raft-admin for live backup wrapper integration")
     parser.add_argument("--operations", type=int, default=100)
+    parser.add_argument("--duration-seconds", type=float, default=0.0,
+                        help="run the mixed workload for at least this many seconds; zero uses --operations")
     parser.add_argument("--startup-timeout", type=float, default=15.0)
     parser.add_argument("--failover", action="store_true",
                         help="stop the leader and verify a replacement commits and reads data")
@@ -260,8 +262,8 @@ def main():
     parser.add_argument("--skip-live-snapshot", action="store_true",
                         help="skip live snapshot export/backup checks when running under severe network impairment")
     args = parser.parse_args()
-    if args.operations < 2 or args.startup_timeout <= 0:
-        parser.error("--operations must be >= 2 and startup timeout must be positive")
+    if args.operations < 2 or args.startup_timeout <= 0 or args.duration_seconds < 0:
+        parser.error("--operations must be >= 2, startup timeout positive, and duration non-negative")
 
     binary = os.path.abspath(args.binary)
     if not os.path.isfile(binary):
@@ -315,13 +317,17 @@ def main():
         reads = 0
         try:
             current = wait_for_leader(nodes, args.startup_timeout)
-            for index in range(args.operations):
-                if index % 2 == 0:
-                    command = f"SET bench:{index} value:{index}"
+            workload_started = time.monotonic()
+            operation_index = 0
+            while (operation_index < args.operations or
+                   (args.duration_seconds > 0 and
+                    time.monotonic() - workload_started < args.duration_seconds)):
+                if operation_index % 2 == 0:
+                    command = f"SET bench:{operation_index} value:{operation_index}"
                     expected = "OK"
                     writes += 1
                 else:
-                    key_index = index - 1
+                    key_index = operation_index - 1
                     command = f"GET bench:{key_index}"
                     expected = f"VALUE value:{key_index}"
                     reads += 1
@@ -332,10 +338,13 @@ def main():
                     raise RuntimeError(
                         f"{command!r} returned {response!r}, expected {expected!r}")
                 samples_us.append(elapsed)
+                operation_index += 1
 
+            actual_duration = time.monotonic() - workload_started
             elapsed_s = sum(samples_us) / 1_000_000.0
             print(
-                f"nodes=3 operations={args.operations} writes={writes} reads={reads} "
+                f"nodes=3 operations={len(samples_us)} writes={writes} reads={reads} "
+                f"workload_duration_seconds={actual_duration:.3f} "
                 f"latency_us_p50={percentile(samples_us, 0.50):.1f} "
                 f"latency_us_p95={percentile(samples_us, 0.95):.1f} "
                 f"latency_us_p99={percentile(samples_us, 0.99):.1f} "
