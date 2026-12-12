@@ -62,7 +62,7 @@ jobs:
 
   network-chaos:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Configure
@@ -75,7 +75,7 @@ jobs:
           trap 'sudo tc qdisc del dev lo root 2>/dev/null || true' EXIT
           sudo python3 benchmarks/raft_cluster_benchmark.py \
             --binary ./build/shardkv-raft-node --operations 500 \
-            --skip-live-snapshot
+            --duration-seconds 300 --skip-live-snapshot
           sudo tc qdisc del dev lo root
       - name: Test follower partition, live-snapshot rejection, catch-up, and SIGKILL failover
         run: |
