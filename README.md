@@ -12,6 +12,8 @@ For reproducible local demonstrations and genuine terminal evidence, follow the 
 
 See the [release qualification status](docs/release-qualification-status.md) for the latest commit-specific CI evidence and the release gates that remain open.
 
+Use the [production capacity and SLO qualification plan](docs/production-capacity-slo-validation.md) before making performance or production-readiness claims. The [independent security review plan](docs/independent-security-review-plan.md) defines the external review scope and merge gate.
+
 The two infrastructure-only validation drills require independent hosts and physical power control. Their [evidence bundle format and validator](docs/infrastructure-evidence.md) help collect and review real results; CI validates the validator only, not those infrastructure claims.
 
 ## Implemented
