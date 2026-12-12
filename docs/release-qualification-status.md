@@ -1,77 +1,87 @@
 # Release qualification status
 
-This report separates repository-tested behavior from infrastructure claims that
-cannot be established by the available GitHub-hosted runner.
+This report separates repository-tested behavior from infrastructure claims
+that cannot be established by the available GitHub-hosted runner.
 
-## Verified baseline
+## Latest automated verification
 
 - Repository: `Ga-lib/ShardKV-CPP`
 - Branch: `feature/crash-safe-encrypted-wal`
-- Baseline implementation commit: `d14b16ea142958b2749625f51da0d5aa02919282`
-- Baseline workflow: [48861504386](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/48861504386)
-- Result: `build-and-test`, `sanitizers`, and `network-chaos` all passed.
-- Documentation follow-up workflow: [48950264074](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/48950264074)
-- Result: all three jobs passed for the documentation follow-up commit.
+- Tested source commit: `fb6d2aa4b202dbc26b5db9d665143769a250c702`
+- C++ CI run [48962244287](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/48962244287): passed.
+- CodeQL workflow run [48962244217](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/48962244217): passed.
+- CI evidence artifact [16611284949](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/48962244287/artifacts/16611284949)
+- Artifact SHA-256: `48990d7f46fb234c9657498d510bfe4c535ace7c9ea795a9ce1a8b3eb8f05ed7`
 
-The verified baseline included 4/4 CTest tests in normal and ASan/UBSan
-configurations; certificate issuance/renewal/expiry/CRL checks; offline backup
-script checks; live snapshot and signed/encrypted backup round trips; health,
-readiness, and Prometheus checks; a 500-operation mixed workload with loopback
-delay/loss/reordering; follower partition/heal/catch-up; and SIGKILL leader
-failover with committed-data verification.
+The C++ CI run completed build-and-test, sanitizers, and network-chaos. The
+network-chaos evidence records a five-minute mixed workload under loopback
+delay/loss/reordering (300.084 seconds; 2,403 operations), health/readiness/
+metrics checks on 3/3 local nodes, follower isolation and majority writes,
+live-snapshot rejection while isolated, healing and catch-up to index 66,
+SIGKILL leader failover, and signed/encrypted backup verification and restore.
+Three evidence files were uploaded.
 
-## Additional sustained workload automation
+The benchmark declares its scope as `three_node_raft_loopback`. These results
+are a local regression and resilience signal, not independent-host or
+production capacity evidence. The CodeQL workflow passed; this statement does
+not assert that the repository has zero open code-scanning alerts.
 
-The benchmark now accepts `--duration-seconds` to run a mixed read/write
-workload for a minimum duration instead of stopping at a fixed operation count.
-The CI network-chaos job now requests a five-minute workload while loopback
-network impairment is active.
+## Existing automated coverage
 
-- Source change: `a842a3ea894aca34c1a4f77b5e6fed96670d3685`
-- CI change: `2bc2014ed1b2b8965ddbd052a7a1e6883a1fbaeb`
-- The CI result for these latest changes must be checked on the associated
-  workflow run before this additional soak is described as passed.
+Repository CI and tests cover:
 
-This remains a single GitHub-hosted runner using loopback aliases. It is a
-longer local impairment soak, not independent multi-host or WAN validation.
-
-## What repository CI and fault injection can verify
-
+- Normal build/tests and AddressSanitizer/UndefinedBehaviorSanitizer.
 - Process-crash recovery, including SIGKILL of a Raft leader.
-- WAL and snapshot recovery under injected write, close, and storage errors.
+- WAL/snapshot recovery and injected write, close, and storage errors.
 - Interrupted encryption/key-rotation recovery and integrity rejection.
 - Certificate issuance, identity validation, renewal repair, expiry, and CRL checks.
 - Signed/encrypted backup verification, restore, and live snapshot failure paths.
 - Loopback network delay, packet loss, reordering, partition, healing, and catch-up.
-- Sanitizer-detected memory and undefined-behaviour defects.
-- Five-minute sustained loopback workload under network impairment, once the
-  latest workflow run passes.
+- Five-minute sustained mixed workload under loopback network impairment.
 
 ## Release gates still open
 
 | Gate | Status | Reason |
 |---|---|---|
-| Independent multi-host resilience | OPEN | Current runner runs all Raft processes on one host. |
-| Abrupt VM termination | NOT RUN | No separately controlled VM/hypervisor is attached to this environment. |
-| Physical power-loss validation | NOT RUN | Requires abrupt power control and storage/controller evidence. SIGKILL, VM termination, and injected I/O failures are not equivalent. |
-| Production capacity and SLO | OPEN | No target deployment hardware, workload envelope, or SLO has been specified. |
-| Independent security review | OPEN | Automated tests do not replace review by an independent security reviewer. |
+| Independent multi-host resilience | OPEN | Current CI runs all Raft processes on one host. |
+| Abrupt VM termination | NOT RUN | No separately controlled VM/hypervisor is attached. |
+| Physical power-loss validation | NOT RUN | Requires abrupt physical power control and storage/controller evidence. |
+| Production capacity and SLO | OPEN | Target hardware, workload envelope, and approved SLO thresholds are not defined. |
+| Independent security review | OPEN | An external reviewer must inspect the exact PR head and record findings. |
+| PR review and merge | OPEN | PR #2 is ready for review, but remains unmerged pending the security gate. |
 
-## No-credential alternatives and their limits
+## Qualification plans and procedures
 
-The repository automatically tests process crashes, injected storage faults,
-network impairment, backup restore, TLS/CRL behavior, and sanitizer builds.
-These require no additional user action once GitHub Actions runs.
+- [Multi-host chaos validation](multi-host-chaos-validation.md) defines
+  independent voter hosts, an external witness, impairment, partition/heal,
+  leader failure, and reconciliation.
+- [Physical power-loss validation](power-loss-validation.md) defines a
+  destructive power-controller drill and explicitly excludes SIGKILL or
+  graceful shutdown as substitutes.
+- [Infrastructure evidence bundles](infrastructure-evidence.md) defines
+  signed manifests, raw artifacts, and validation commands. A valid signature
+  proves manifest integrity and signer identity, not that the experiment claims
+  are true.
+- [Production capacity and SLO qualification](production-capacity-slo-validation.md)
+  defines the profile freeze, SLO sheet, workload matrix, metrics, and
+  acceptance report. No production SLO is claimed until an owner approves
+  thresholds and target hardware is tested.
+- [Independent security review plan](independent-security-review-plan.md)
+  defines the external audit scope and merge-blocking findings.
 
-A real multi-host cluster requires multiple independently networked hosts. A
-GitHub Actions job does not expose a stable inbound network or independent
-host provisioning interface suitable for safely forming such a cluster without
-an external relay or cloud account. This repository does not contain cloud
-credentials, and no credentials should be committed to source control.
+## Infrastructure limits
 
-A VM-termination drill requires a hypervisor or cloud VM lifecycle API.
-Physical power-loss validation requires a remotely controlled power source and
-device-level evidence. Neither can be inferred from a container or process kill.
+A real multi-host cluster requires multiple independently networked hosts and
+a separate witness. The current GitHub-hosted workflow does not provide the
+required stable cross-host network or independent host provisioning.
+
+Physical power-loss validation requires a remotely controlled power source
+and device-level evidence. A VM termination drill requires a separately
+controlled hypervisor or cloud VM lifecycle API. Neither is connected here.
+
+Production capacity/SLO validation requires representative target hardware,
+dataset, traffic profile, and approved thresholds. The loopback benchmark has
+no production timing threshold and cannot be extrapolated into one.
 
 ## Evidence acceptance
 
