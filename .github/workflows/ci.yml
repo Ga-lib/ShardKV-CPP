@@ -4,12 +4,40 @@ on:
   push:
   pull_request:
 
+# CI only builds and tests untrusted source. Do not grant the workflow a
+# repository write token; CodeQL has its own narrowly scoped workflow.
+permissions:
+  contents: read
+
+concurrency:
+  group: shardkv-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Validate operational script syntax
+        run: |
+          bash -n scripts/shardkv-cluster-backup.sh
+          bash -n scripts/shardkv-cert-expiry-metrics.sh
+          bash -n scripts/shardkv-rotate-certificates.sh
+          bash -n scripts/shardkv-live-cluster-backup.sh
+          bash -n scripts/shardkv-install-live-snapshot.sh
+          bash -n tests/cert_rotation_script_tests.sh
+          bash -n tests/live_snapshot_install_tests.sh
+      - name: Validate infrastructure evidence bundle validator
+        run: python3 tests/infrastructure_evidence_validator_tests.py
+      - name: Test offline cluster backup orchestration
+        run: bash tests/cluster_backup_script_tests.sh
+      - name: Test certificate expiry and CRL monitoring
+        run: bash tests/cert_expiry_script_tests.sh
+      - name: Test certificate issuance, identity validation, and renewal repair
+        run: bash tests/cert_rotation_script_tests.sh
+      - name: Test live snapshot restore preflight and staging
+        run: bash tests/live_snapshot_install_tests.sh
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSHARDKV_BUILD_BENCHMARKS=ON
       - name: Build
@@ -19,7 +47,7 @@ jobs:
       - name: Benchmark smoke test
         run: ./build/shardkv-benchmark 10000 2
       - name: Three-node Raft benchmark and failover smoke test
-        run: python3 benchmarks/raft_cluster_benchmark.py --binary ./build/shardkv-raft-node --operations 20 --failover
+        run: python3 benchmarks/raft_cluster_benchmark.py --binary ./build/shardkv-raft-node --backup-binary ./build/shardkv-backup --admin-binary ./build/shardkv-raft-admin --operations 20 --failover
 
   sanitizers:
     runs-on: ubuntu-latest
@@ -36,3 +64,44 @@ jobs:
         run: cmake --build build-sanitized --parallel 2
       - name: Run tests under sanitizers
         run: ctest --test-dir build-sanitized --output-on-failure --timeout 300
+
+  network-chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --parallel 2
+      - name: Capture chaos runner metadata
+        run: |
+          mkdir -p artifacts
+          {
+            date -u --iso-8601=seconds
+            uname -a
+            ip -brief address
+            ip route
+            tc -s qdisc show
+            df -h
+            lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS
+          } > artifacts/runner-metadata.txt
+      - name: Run sustained mixed workload under delay, packet loss, and reordering
+        run: |
+          set -o pipefail
+          sudo tc qdisc add dev lo root netem delay 5ms 2ms loss 0.5% reorder 0.1% 50%
+          trap 'sudo tc qdisc del dev lo root 2>/dev/null || true' EXIT
+          sudo python3 benchmarks/raft_cluster_benchmark.py --binary ./build/shardkv-raft-node --operations 500 --duration-seconds 300 --skip-live-snapshot 2>&1 | tee artifacts/sustained-chaos.log
+          sudo tc qdisc del dev lo root
+      - name: Test follower partition, live-snapshot rejection, catch-up, and SIGKILL failover
+        run: |
+          set -o pipefail
+          sudo python3 benchmarks/raft_cluster_benchmark.py --binary ./build/shardkv-raft-node --backup-binary ./build/shardkv-backup --admin-binary ./build/shardkv-raft-admin --operations 100 --partition-follower --failover --crash-leader 2>&1 | tee artifacts/partition-failover.log
+      - name: Upload reproducible chaos evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shardkv-chaos-evidence-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 30

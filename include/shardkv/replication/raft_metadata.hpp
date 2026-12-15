@@ -1,8 +1,11 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <map>
+#include <string>
 #include <optional>
 #include <string>
 
@@ -18,6 +21,7 @@ public:
     };
 
     explicit RaftMetadataStore(std::filesystem::path path);
+    ~RaftMetadataStore();
     RaftMetadataStore(const RaftMetadataStore&) = delete;
     RaftMetadataStore& operator=(const RaftMetadataStore&) = delete;
 
@@ -34,6 +38,10 @@ private:
     std::filesystem::path path_;
     mutable std::mutex mutex_;
     State state_;
+    std::map<std::string, std::array<unsigned char, 32>> storage_keys_;
+    std::string active_key_id_;
+    std::uint64_t storage_generation_{0};
+    bool encryption_enabled_{false};
 };
 
 } // namespace shardkv::replication

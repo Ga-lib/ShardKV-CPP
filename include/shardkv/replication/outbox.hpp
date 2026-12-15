@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shardkv/replication/transport.hpp"
+#include "shardkv/replication/detail/encrypted_file.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -22,6 +23,7 @@ struct OutboxRecord {
 class LeaderOutbox {
 public:
     explicit LeaderOutbox(std::filesystem::path path);
+    ~LeaderOutbox();
     LeaderOutbox(const LeaderOutbox&) = delete;
     LeaderOutbox& operator=(const LeaderOutbox&) = delete;
 
@@ -40,6 +42,7 @@ public:
 
 private:
     void recover();
+    void persist_log();
     void persist_ack(std::uint64_t sequence);
 
     std::filesystem::path path_;
@@ -50,5 +53,8 @@ private:
     std::uint64_t base_sequence_{0};
     std::uint64_t acknowledged_sequence_{0};
     bool append_failed_{false};
+    detail::StorageKeyring storage_keyring_;
+    std::uint64_t outbox_generation_{0};
+    std::uint64_t ack_generation_{0};
 };
 } // namespace shardkv::replication

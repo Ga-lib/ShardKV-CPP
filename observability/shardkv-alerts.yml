@@ -1,0 +1,88 @@
+groups:
+  - name: shardkv-raft
+    rules:
+      - alert: ShardKVRaftMetricsTargetDown
+        expr: up{job="shardkv-raft"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ShardKV Raft metrics endpoint is unavailable"
+          description: "The local Raft metrics endpoint has been unreachable for more than one minute."
+
+      - alert: ShardKVRaftNotReady
+        expr: shardkv_raft_ready == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ShardKV Raft node is not ready"
+          description: "The node has no known leader or has unapplied committed entries."
+
+      - alert: ShardKVRaftApplyLag
+        expr: shardkv_raft_apply_lag > 100
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ShardKV Raft apply lag is elevated"
+          description: "More than 100 committed entries are waiting for state-machine application."
+
+      - alert: ShardKVClientErrorRate
+        expr: |
+          (
+            rate(shardkv_client_errors_total[5m])
+            /
+            clamp_min(rate(shardkv_client_requests_total[5m]), 0.001)
+          ) > 0.05
+          and rate(shardkv_client_requests_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ShardKV client error rate exceeds 5%"
+          description: "More than five percent of completed client commands have returned errors."
+
+      - alert: ShardKVClientP99LatencyHigh
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (cluster, node, le) (
+              rate(shardkv_client_request_duration_seconds_bucket[5m])
+            )
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ShardKV client p99 latency exceeds 500ms"
+          description: "The five-minute p99 client command latency is above 500 milliseconds."
+
+  - name: shardkv-certificates
+    rules:
+      - alert: ShardKVCertificateInvalid
+        expr: shardkv_tls_certificate_valid == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ShardKV TLS certificate is invalid"
+          description: "A configured certificate is missing, expired, untrusted, or revoked."
+
+      - alert: ShardKVCertificateExpiringSoon
+        expr: shardkv_tls_certificate_expiring_soon == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ShardKV TLS certificate is nearing expiry"
+          description: "Renew and distribute this certificate before it expires."
+
+      - alert: ShardKVCertificateRevocationListInvalid
+        expr: shardkv_tls_crl_valid == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ShardKV certificate revocation list is invalid or stale"
+          description: "The configured CRL is missing, untrusted, expired, or not yet valid."

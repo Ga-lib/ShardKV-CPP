@@ -3,6 +3,7 @@
 #include <climits>
 #include <optional>
 #include <filesystem>
+#include <mutex>
 #include "shardkv/network/server_runtime.hpp"
 #include <arpa/inet.h>
 #include <array>
@@ -10,6 +11,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
@@ -43,8 +45,8 @@ struct Reader{
 };
 class RpcStream {
 public:
- RpcStream(int fd,const RaftRpcTlsClientConfig* c):fd_(fd),owns_fd_(true){if(c){if(!c->context||c->ca_file.empty()||c->expected_peer_id.empty())throw std::invalid_argument("incomplete outbound mTLS config");tls_=std::make_unique<RaftTlsSession>(c->context,fd_);fd_=-1;owns_fd_=false;tls_->handshake(false);verify_peer(c->expected_peer_id,c->ca_file);}}
- RpcStream(int fd,const RaftRpcTlsServerConfig* c):fd_(fd){if(c){if(!c->context||c->ca_file.empty())throw std::invalid_argument("incomplete inbound mTLS config");int copy=::dup(fd);if(copy<0)throw std::runtime_error("cannot duplicate Raft TLS socket");tls_=std::make_unique<RaftTlsSession>(c->context,copy);tls_->handshake(true);}}
+ RpcStream(int fd,const RaftRpcTlsClientConfig* c):fd_(fd),owns_fd_(true){if(c){SSL_CTX* context=c->context_owner?c->context_owner.get():c->context;if(!context||c->ca_file.empty()||c->expected_peer_id.empty())throw std::invalid_argument("incomplete outbound mTLS config");tls_=std::make_unique<RaftTlsSession>(context,fd_);fd_=-1;owns_fd_=false;tls_->handshake(false);verify_peer(c->expected_peer_id,c->ca_file);}}
+ RpcStream(int fd,const RaftRpcTlsServerConfig* c):fd_(fd){if(c){SSL_CTX* context=c->context_owner?c->context_owner.get():c->context;if(!context||c->ca_file.empty())throw std::invalid_argument("incomplete inbound mTLS config");int copy=::dup(fd);if(copy<0)throw std::runtime_error("cannot duplicate Raft TLS socket");tls_=std::make_unique<RaftTlsSession>(context,copy);tls_->handshake(true);}}
  ~RpcStream(){if(owns_fd_&&fd_>=0)::close(fd_);} RpcStream(const RpcStream&)=delete;RpcStream& operator=(const RpcStream&)=delete;
  bool read(void* data,std::size_t n){auto*p=static_cast<char*>(data);std::size_t d=0;while(d<n){int r=0;if(tls_)r=tls_->read(p+d,static_cast<int>(std::min<std::size_t>(n-d,INT_MAX)));else{auto x=::recv(fd_,p+d,n-d,0);if(x<=0)return false;r=static_cast<int>(x);}if(r<=0)return false;d+=static_cast<std::size_t>(r);}return true;}
  bool write(const void* data,std::size_t n){auto*p=static_cast<const char*>(data);std::size_t d=0;while(d<n){int r=0;if(tls_)r=tls_->write(p+d,static_cast<int>(std::min<std::size_t>(n-d,INT_MAX)));else{auto x=::send(fd_,p+d,n-d,MSG_NOSIGNAL);if(x<=0)return false;r=static_cast<int>(x);}if(r<=0)return false;d+=static_cast<std::size_t>(r);}return true;}
@@ -100,6 +102,11 @@ int connect_endpoint(const RaftEndpoint&e,double timeout_seconds,int connect_tim
  struct Guard{addrinfo*p;~Guard(){if(p)freeaddrinfo(p);}}guard{list};
  for(auto*a=list;a;a=a->ai_next){
   int fd=::socket(a->ai_family,a->ai_socktype,a->ai_protocol);if(fd<0)continue;
+  const char* bind_address=std::getenv("SHARDKV_RAFT_BIND_ADDRESS");
+  if(bind_address&&*bind_address&&a->ai_family==AF_INET) {
+   sockaddr_in local{};local.sin_family=AF_INET;
+   if(::inet_pton(AF_INET,bind_address,&local.sin_addr)!=1||::bind(fd,reinterpret_cast<sockaddr*>(&local),sizeof(local))<0){::close(fd);continue;}
+  }
   const int original_flags=::fcntl(fd,F_GETFL,0);
   if(original_flags<0||::fcntl(fd,F_SETFL,original_flags|O_NONBLOCK)<0){::close(fd);continue;}
   int connected=::connect(fd,a->ai_addr,a->ai_addrlen)==0;
@@ -200,7 +207,7 @@ SnapshotTransferFinishResponse send_finish_snapshot(const RaftEndpoint&e,std::ui
  SnapshotTransferFinishResponse x;x.term=r.u64();const auto v=r.byte();if(v>1)throw std::runtime_error("invalid snapshot finish response boolean");x.success=v!=0;x.last_included_index=r.u64();r.finish();return x;
 }
 struct RaftRpcServer::Impl{
- std::uint16_t requested_port;std::uint16_t bound_port{0};RaftNode&node;RaftSnapshotStore&snapshots;RaftSnapshotTransferStore*transfers;std::size_t worker_count,queue_limit;std::optional<RaftRpcTlsServerConfig> tls;
+ std::uint16_t requested_port;std::uint16_t bound_port{0};RaftNode&node;RaftSnapshotStore&snapshots;RaftSnapshotTransferStore*transfers;std::size_t worker_count,queue_limit;std::optional<RaftRpcTlsServerConfig> tls;std::mutex tls_mutex;
  std::atomic<bool>stopping{false};int listener{-1};std::thread accept_thread;
  std::unique_ptr<shardkv::network::TcpWorkerPool>pool;
  Impl(std::uint16_t p,RaftNode&n,RaftSnapshotStore&s,RaftSnapshotTransferStore*t,std::size_t w,std::size_t q,const RaftRpcTlsServerConfig* config):requested_port(p),node(n),snapshots(s),transfers(t),worker_count(w),queue_limit(q){if(config)tls=*config;}
@@ -214,10 +221,14 @@ void RaftRpcServer::start(){
  i.listener=::socket(AF_INET,SOCK_STREAM,0);if(i.listener<0)throw std::runtime_error("Raft RPC socket creation failed");
  int reuse=1;(void)::setsockopt(i.listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
  sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_ANY);a.sin_port=htons(i.requested_port);
+ if(const char* bind_address=std::getenv("SHARDKV_RAFT_BIND_ADDRESS");bind_address&&*bind_address) {
+  if(::inet_pton(AF_INET,bind_address,&a.sin_addr)!=1)
+   throw std::invalid_argument("SHARDKV_RAFT_BIND_ADDRESS must be an IPv4 address");
+ }
  if(::bind(i.listener,reinterpret_cast<sockaddr*>(&a),sizeof(a))<0||::listen(i.listener,128)<0){auto e=errno;::close(i.listener);i.listener=-1;throw std::runtime_error(std::string("Raft RPC bind/listen failed: ")+std::strerror(e));}
  socklen_t n=sizeof(a);if(::getsockname(i.listener,reinterpret_cast<sockaddr*>(&a),&n)<0){auto e=errno;::close(i.listener);i.listener=-1;throw std::runtime_error(std::string("Raft RPC getsockname failed: ")+std::strerror(e));}
  i.bound_port=ntohs(a.sin_port);
- i.pool=std::make_unique<shardkv::network::TcpWorkerPool>(i.worker_count,i.queue_limit,[&i](int fd){serve_one(fd,i.node,i.snapshots,i.transfers,i.tls?&*i.tls:nullptr);});
+ i.pool=std::make_unique<shardkv::network::TcpWorkerPool>(i.worker_count,i.queue_limit,[&i](int fd){std::optional<RaftRpcTlsServerConfig> tls_snapshot;{std::lock_guard lock(i.tls_mutex);tls_snapshot=i.tls;}serve_one(fd,i.node,i.snapshots,i.transfers,tls_snapshot?&*tls_snapshot:nullptr);});
  i.stopping=false;
  const int listen_fd=i.listener;
  i.accept_thread=std::thread([&i,listen_fd]{
@@ -239,6 +250,12 @@ void RaftRpcServer::stop()noexcept{
  i.listener=-1;
  if(i.pool){i.pool->stop();i.pool.reset();}
  i.bound_port=0;
+}
+void RaftRpcServer::reload_tls_context(std::shared_ptr<SSL_CTX> context){
+ if(!impl_||!context)throw std::invalid_argument("Raft RPC TLS reload requires a live server and context");
+ auto&i=*impl_;std::lock_guard lock(i.tls_mutex);
+ if(!i.tls)throw std::logic_error("Raft RPC server was started without peer TLS");
+ i.tls->context_owner=std::move(context);i.tls->context=i.tls->context_owner.get();
 }
 std::uint16_t RaftRpcServer::port()const noexcept{return impl_?impl_->bound_port:0;}
 } // namespace shardkv::replication

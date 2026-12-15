@@ -1,5 +1,6 @@
 #include "shardkv/replication/raft_snapshot.hpp"
 #include "shardkv/replication/detail/unique_fd.hpp"
+#include "shardkv/replication/detail/encrypted_file.hpp"
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
 #include "shardkv/replication/raft_test_hooks.hpp"
 #endif
@@ -13,19 +14,18 @@
 #include <stdexcept>
 #include <system_error>
 #include <unistd.h>
+#include <openssl/crypto.h>
 
 namespace shardkv::replication {
 namespace {
 constexpr std::array<std::uint8_t, 4> kMagic{'S', 'K', 'S', '1'};
+constexpr std::array<std::uint8_t,8> kEncryptedMagic{'S','K','V','R','S','N','P','1'};
+constexpr std::array<std::uint8_t,8> kEncryptedMagicV2{'S','K','V','R','S','N','P','2'};
 constexpr std::size_t kHeaderSize = 28;
 constexpr std::size_t kChecksumSize = 4;
 constexpr std::uint64_t kMaxSnapshotBytes = 256ULL * 1024ULL * 1024ULL;
 std::atomic<std::uint64_t> temp_sequence{0};
 
-void put_u64(std::vector<std::uint8_t>& out, std::uint64_t value) {
-    for (int shift = 56; shift >= 0; shift -= 8)
-        out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xffU));
-}
 std::uint64_t get_u64(const std::uint8_t* in) {
     std::uint64_t value = 0;
     for (int i = 0; i < 8; ++i) value = (value << 8U) | in[i];
@@ -71,13 +71,7 @@ std::array<std::uint8_t, kHeaderSize> make_header(const RaftSnapshot& snapshot) 
     }
     return header;
 }
-std::uint32_t crc32_update(std::uint32_t crc, const std::uint8_t* data, std::size_t size) {
-    for (std::size_t i=0;i<size;++i) {
-        crc ^= data[i];
-        for (int bit=0;bit<8;++bit) crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));
-    }
-    return crc;
-}
+
 void write_all(int fd, const std::uint8_t* data, std::size_t size) {
     std::size_t offset = 0;
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
@@ -99,8 +93,15 @@ void write_all(int fd, const std::uint8_t* data, std::size_t size) {
 } // namespace
 
 RaftSnapshotStore::RaftSnapshotStore(std::filesystem::path path) : path_(std::move(path)) {
+    auto keyring=detail::load_storage_keyring();
+    encryption_enabled_=keyring.enabled;
+    active_key_id_=std::move(keyring.active_id);
+    storage_keys_=std::move(keyring.keys);
     if (!path_.parent_path().empty()) std::filesystem::create_directories(path_.parent_path());
     recover();
+}
+RaftSnapshotStore::~RaftSnapshotStore() {
+    for(auto& entry:storage_keys_) OPENSSL_cleanse(entry.second.data(),entry.second.size());
 }
 
 std::optional<RaftSnapshot> RaftSnapshotStore::load() const {
@@ -121,22 +122,25 @@ void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
         }
     }
 
+    std::vector<std::uint8_t> plain;
+    plain.reserve(kHeaderSize+snapshot.state.size()+kChecksumSize);
+    plain.insert(plain.end(),header.begin(),header.end());
+    plain.insert(plain.end(),snapshot.state.begin(),snapshot.state.end());
+    const auto checksum=crc32(plain.data(),plain.size());
+    plain.push_back(static_cast<std::uint8_t>(checksum>>24U));
+    plain.push_back(static_cast<std::uint8_t>(checksum>>16U));
+    plain.push_back(static_cast<std::uint8_t>(checksum>>8U));
+    plain.push_back(static_cast<std::uint8_t>(checksum));
+    const auto bytes = encryption_enabled_
+        ? detail::encrypt_storage_file_keyed(storage_keys_.at(active_key_id_),active_key_id_,
+            storage_generation_+1,kEncryptedMagicV2,"ShardKV Raft snapshot file encryption v1",plain)
+        : plain;
     const auto temp = path_.string() + ".tmp." + std::to_string(::getpid()) + "." +
                       std::to_string(temp_sequence.fetch_add(1, std::memory_order_relaxed));
     detail::UniqueFd fd(::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
     if (fd.get() < 0) throw std::system_error(errno, std::generic_category(), "create temporary Raft snapshot");
     try {
-        std::uint32_t crc=crc32_update(0xffffffffU,header.data(),header.size());
-        write_all(fd.get(),header.data(),header.size());
-        if(!snapshot.state.empty()) {
-            crc=crc32_update(crc,snapshot.state.data(),snapshot.state.size());
-            write_all(fd.get(),snapshot.state.data(),snapshot.state.size());
-        }
-        const auto checksum=~crc;
-        const std::array<std::uint8_t,4> trailer{
-            static_cast<std::uint8_t>(checksum>>24U),static_cast<std::uint8_t>(checksum>>16U),
-            static_cast<std::uint8_t>(checksum>>8U),static_cast<std::uint8_t>(checksum)};
-        write_all(fd.get(),trailer.data(),trailer.size());
+        write_all(fd.get(),bytes.data(),bytes.size());
 #ifdef SHARDKV_ENABLE_TEST_HOOKS
         test_hooks::maybe_fail(test_hooks::FailurePoint::Fsync, "injected Raft snapshot fsync failure");
 #endif
@@ -153,6 +157,7 @@ void RaftSnapshotStore::persist(const RaftSnapshot& snapshot) {
 #endif
         std::filesystem::rename(temp, path_, ec);
         if (ec) throw std::filesystem::filesystem_error("publish Raft snapshot failed", temp, path_, ec);
+        if(encryption_enabled_) ++storage_generation_;
         snapshot_ = snapshot;
         const auto parent = path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path();
         sync_path(parent, true);
@@ -168,7 +173,7 @@ void RaftSnapshotStore::recover() {
     if (!std::filesystem::exists(path_)) return;
     const auto size = std::filesystem::file_size(path_);
     if (size < kHeaderSize + kChecksumSize ||
-        size > kHeaderSize + kMaxSnapshotBytes + kChecksumSize)
+        size > kHeaderSize + kMaxSnapshotBytes + kChecksumSize + detail::kEncryptedFileHeaderSize + detail::kEncryptedFileTagSize)
         throw std::runtime_error("invalid or truncated Raft snapshot size");
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
     detail::UniqueFd fd(::open(path_.c_str(), O_RDONLY));
@@ -186,6 +191,23 @@ void RaftSnapshotStore::recover() {
     if (fd.close() < 0)
         throw std::system_error(errno, std::generic_category(), "close Raft snapshot after recovery read");
 
+    const bool encrypted_v1=bytes.size()>=kEncryptedMagic.size()&&
+        std::equal(kEncryptedMagic.begin(),kEncryptedMagic.end(),bytes.begin());
+    const bool encrypted_v2=bytes.size()>=kEncryptedMagicV2.size()&&
+        std::equal(kEncryptedMagicV2.begin(),kEncryptedMagicV2.end(),bytes.begin());
+    if(encrypted_v1||encrypted_v2) {
+        if(!encryption_enabled_)
+            throw std::runtime_error("encrypted Raft storage requires SHARDKV_WAL_KEY_FILE or SHARDKV_WAL_KEYRING_FILE");
+        auto opened=detail::decrypt_and_rotate_storage_file(path_,detail::StorageKeyring{storage_keys_,active_key_id_,encryption_enabled_},
+            kEncryptedMagic,kEncryptedMagicV2,"ShardKV Raft snapshot file encryption v1",bytes,static_cast<std::size_t>(kMaxSnapshotBytes+kHeaderSize+kChecksumSize));
+        bytes=std::move(opened.plaintext);
+        storage_generation_=opened.generation;
+    } else if(encryption_enabled_) {
+        throw std::runtime_error("plaintext Raft storage detected while encryption is enabled; perform an explicit offline migration");
+    }
+    if(bytes.size()<kHeaderSize+kChecksumSize||
+       bytes.size()>kHeaderSize+kMaxSnapshotBytes+kChecksumSize)
+        throw std::runtime_error("invalid or truncated plaintext Raft snapshot size");
     if (!std::equal(kMagic.begin(), kMagic.end(), bytes.begin()))
         throw std::runtime_error("invalid Raft snapshot header");
     const auto index = get_u64(bytes.data() + 4);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <mutex>
@@ -52,6 +53,7 @@ private:
 class RaftConfigurationStore {
 public:
     explicit RaftConfigurationStore(std::filesystem::path path);
+    ~RaftConfigurationStore();
     RaftConfigurationStore(const RaftConfigurationStore&) = delete;
     RaftConfigurationStore& operator=(const RaftConfigurationStore&) = delete;
 
@@ -64,6 +66,10 @@ private:
     std::filesystem::path path_;
     mutable std::mutex mutex_;
     std::optional<RaftConfiguration> configuration_;
+    std::map<std::string, std::array<unsigned char, 32>> storage_keys_;
+    std::string active_key_id_;
+    std::uint64_t storage_generation_{0};
+    bool encryption_enabled_{false};
 };
 
 } // namespace shardkv::replication

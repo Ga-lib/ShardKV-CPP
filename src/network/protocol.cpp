@@ -54,7 +54,14 @@ std::string execute_command(Engine& engine, const Command& command) {
     }
     case Command::Type::Delete: engine.erase(command.key); return "OK";
     case Command::Type::Flush: engine.flush(); return "OK";
-    case Command::Type::Info: return "INFO replication=disabled";
+    case Command::Type::Info: {
+        const auto stats=engine.stats();
+        return std::string("INFO replication=disabled")+
+               " keys="+std::to_string(stats.key_count)+
+               " wal_bytes="+std::to_string(stats.wal_bytes)+
+               " snapshot_wal_boundary="+std::to_string(stats.snapshot_wal_boundary)+
+               " storage_encryption="+(stats.encryption_enabled?"enabled":"disabled");
+    }
     case Command::Type::Invalid: return "ERROR " + command.error;
     }
     return "ERROR invalid command";
@@ -106,7 +113,10 @@ std::string execute_command(replication::RaftClusterRuntime& runtime, Engine& en
                " leader_id=" + runtime.leader_id().value_or("unknown") +
                " term=" + std::to_string(runtime.current_term()) +
                " commit_index=" + std::to_string(runtime.commit_index()) +
-               " last_applied=" + std::to_string(runtime.last_applied());
+               " last_applied=" + std::to_string(runtime.last_applied())+
+               " keys="+std::to_string(engine.stats().key_count)+
+               " wal_bytes="+std::to_string(engine.stats().wal_bytes)+
+               " storage_encryption="+(engine.stats().encryption_enabled?"enabled":"disabled");
     }
     case Command::Type::Invalid: return "ERROR " + command.error;
     }

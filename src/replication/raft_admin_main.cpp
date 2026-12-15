@@ -10,7 +10,7 @@
 
 int main(int argc, char** argv) {
     if (argc < 3 || argc > 4) {
-        std::cerr << "usage: shardkv-raft-admin <data-dir> <STATUS|ADD_LEARNER|LEARNER_STATUS|PROMOTE|REMOVE> [peer-id]\n";
+        std::cerr << "usage: shardkv-raft-admin <data-dir> <STATUS|LIVE_SNAPSHOT|ADD_LEARNER|LEARNER_STATUS|PROMOTE|REMOVE> [argument]\n";
         return 2;
     }
     try {
@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
         std::string request = argv[2];
         if (argc == 4) request += " " + std::string(argv[3]);
         else if (request != "STATUS")
-            throw std::invalid_argument("this command requires a peer ID");
+            throw std::invalid_argument("this command requires an argument");
         request.push_back('\n');
 
         const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);

@@ -1,0 +1,11 @@
+[Unit]
+Description=Renew and distribute ShardKV node certificates
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+EnvironmentFile=/etc/shardkv/cert-rotation.env
+ExecStart=/usr/local/libexec/shardkv-rotate-certificates.sh ${NODES_CSV} ${CA_CERT} ${CA_KEY} ${CRL_FILE} ${SERVICE_UNIT} ${VALIDITY_DAYS} ${RENEW_BEFORE_DAYS}

@@ -16,10 +16,14 @@ struct RaftRpcTlsClientConfig {
     SSL_CTX* context{nullptr};
     std::filesystem::path ca_file;
     std::string expected_peer_id;
+    // Retains the context for the complete lifetime of an outbound RPC.
+    std::shared_ptr<SSL_CTX> context_owner;
 };
 struct RaftRpcTlsServerConfig {
     SSL_CTX* context{nullptr};
     std::filesystem::path ca_file;
+    // Retains the context for the complete lifetime of an accepted RPC.
+    std::shared_ptr<SSL_CTX> context_owner;
 };
 
 [[nodiscard]] RequestVoteResponse send_request_vote(const RaftEndpoint&, const RequestVoteRequest&, const RaftRpcTlsClientConfig* tls = nullptr);
@@ -46,6 +50,9 @@ public:
     RaftRpcServer& operator=(const RaftRpcServer&) = delete;
     void start();
     void stop() noexcept;
+    // Atomically changes the context used by subsequently accepted connections.
+    // Existing TLS sessions continue using the context with which they started.
+    void reload_tls_context(std::shared_ptr<SSL_CTX> context);
     [[nodiscard]] std::uint16_t port() const noexcept;
 private:
     struct Impl;

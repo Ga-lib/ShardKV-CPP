@@ -42,7 +42,8 @@ void manifest(const fs::path&root,const std::string&key_id){auto v=inventory(roo
 std::vector<unsigned char> read_bytes(const fs::path&p){
  std::ifstream in(p,std::ios::binary);if(!in)throw std::runtime_error("cannot read "+p.string());
  std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(in)),{});
- if(in.bad())throw std::runtime_error("read failed: "+p.string());return bytes;
+ if(in.bad()) throw std::runtime_error("read failed: "+p.string());
+ return bytes;
 }
 struct Pkey {
  EVP_PKEY* value{};
@@ -60,7 +61,10 @@ Pkey load_key(const fs::path&p,bool private_key){
 void write_bytes_synced(const fs::path&p,const std::vector<unsigned char>&bytes){
  std::ofstream out(p,std::ios::binary|std::ios::trunc);if(!out)throw std::runtime_error("cannot create "+p.string());
  out.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));out.flush();
- if(!out)throw std::runtime_error("write failed: "+p.string());out.close();sync_file(p);
+ if(!out) throw std::runtime_error("write failed: "+p.string());
+ out.close();
+ if(!out) throw std::runtime_error("close failed: "+p.string());
+ sync_file(p);
 }
 void sign_manifest(const fs::path&root,const fs::path&private_key){
  const auto message=read_bytes(root/"MANIFEST.sha256");auto key=load_key(private_key,true);
@@ -121,7 +125,9 @@ void encrypt_file(const fs::path&path,const fs::path&tmp,const SecretKey&key,con
  if(EVP_EncryptInit_ex(c,EVP_aes_256_gcm(),nullptr,nullptr,nullptr)!=1||EVP_CIPHER_CTX_ctrl(c,EVP_CTRL_GCM_SET_IVLEN,nonce.size(),nullptr)!=1||EVP_EncryptInit_ex(c,nullptr,nullptr,key.bytes.data(),nonce.data())!=1||EVP_EncryptUpdate(c,nullptr,&n,reinterpret_cast<const unsigned char*>(aad.data()),aad.size())!=1)throw std::runtime_error("AES-GCM initialization failed");
  std::array<unsigned char,65536>inbuf{};std::array<unsigned char,65552>outbuf{};
  while(in){in.read(reinterpret_cast<char*>(inbuf.data()),inbuf.size());auto got=in.gcount();if(got>0){if(EVP_EncryptUpdate(c,outbuf.data(),&n,inbuf.data(),got)!=1)throw std::runtime_error("AES-GCM encryption failed");out.write(reinterpret_cast<const char*>(outbuf.data()),n);}}
- if(!in.eof()||EVP_EncryptFinal_ex(c,outbuf.data(),&n)!=1)throw std::runtime_error("AES-GCM finalization failed");if(n)out.write(reinterpret_cast<const char*>(outbuf.data()),n);
+ if(!in.eof()||EVP_EncryptFinal_ex(c,outbuf.data(),&n)!=1)
+  throw std::runtime_error("AES-GCM finalization failed");
+ if(n) out.write(reinterpret_cast<const char*>(outbuf.data()),n);
  std::array<unsigned char,kTagSize>tag{};if(EVP_CIPHER_CTX_ctrl(c,EVP_CTRL_GCM_GET_TAG,tag.size(),tag.data())!=1)throw std::runtime_error("AES-GCM tag extraction failed");
  out.write(reinterpret_cast<const char*>(tag.data()),tag.size());out.flush();if(!out)throw std::runtime_error("encrypted payload write failed");out.close();sync_file(tmp);
 }
@@ -147,7 +153,9 @@ PayloadDigest decrypt_file(const fs::path&path,const fs::path*dest,const SecretK
  std::array<unsigned char,kTagSize>tag{};read_exact(tag.data(),tag.size());unsigned char extra{};ssize_t trailing;do{trailing=::read(input,&extra,1);}while(trailing<0&&errno==EINTR);
  if(trailing!=0||remaining!=0)throw std::runtime_error("encrypted payload changed while reading");
  if(EVP_CIPHER_CTX_ctrl(ctx,EVP_CTRL_GCM_SET_TAG,tag.size(),tag.data())!=1||EVP_DecryptFinal_ex(ctx,ob.data(),&n)!=1)throw std::runtime_error("AES-GCM authentication failed: encrypted backup tampered with or key incorrect");
- if(output>=0&&n)write_all(output,ob.data(),static_cast<std::size_t>(n));if(output>=0&&::fsync(output)<0)throw std::system_error(errno,std::generic_category(),"fsync restored payload");
+ if(output>=0&&n) write_all(output,ob.data(),static_cast<std::size_t>(n));
+ if(output>=0&&::fsync(output)<0)
+  throw std::system_error(errno,std::generic_category(),"fsync restored payload");
  const auto hash=digest_hex(md);if(output>=0){if(::close(output)<0){og.fd=-1;throw std::system_error(errno,std::generic_category(),"close restored payload");}og.fd=-1;og.keep=true;}return{hash,total};
 }
 void encrypt_payloads(const fs::path&root,const SecretKey&key){

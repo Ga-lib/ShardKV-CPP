@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1120" viewBox="0 0 1600 1120" role="img" aria-labelledby="title desc">
+  <title id="title">ShardKV-CPP architecture</title>
+  <desc id="desc">Architecture overview showing the gateway and single-writer asynchronous replication path, the separate Raft consensus mode, durable storage components, and offline backup tooling.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#101827"/><stop offset="1" stop-color="#17243a"/></linearGradient>
+    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#173c63"/><stop offset="1" stop-color="#1b5272"/></linearGradient>
+    <linearGradient id="purple" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3d2d67"/><stop offset="1" stop-color="#513b7e"/></linearGradient>
+    <linearGradient id="green" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#174e49"/><stop offset="1" stop-color="#1d665b"/></linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="7" stdDeviation="9" flood-color="#020617" flood-opacity=".32"/></filter>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#9db4d0"/></marker>
+    <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#58c6a6"/></marker>
+    <style>
+      .h1{font:700 38px Inter,Segoe UI,Arial,sans-serif;fill:#f4f7fb}.sub{font:400 17px Inter,Segoe UI,Arial,sans-serif;fill:#aebed2}
+      .lane{font:700 18px Inter,Segoe UI,Arial,sans-serif;letter-spacing:1.6px;fill:#dce7f5}
+      .boxTitle{font:700 20px Inter,Segoe UI,Arial,sans-serif;fill:#f7fbff}.body{font:400 15px Inter,Segoe UI,Arial,sans-serif;fill:#d0dced}
+      .small{font:400 13px Inter,Segoe UI,Arial,sans-serif;fill:#b4c4d8}.tag{font:700 12px Inter,Segoe UI,Arial,sans-serif;letter-spacing:1px;fill:#dce7f5}
+      .panel{fill:#111e30;stroke:#33465f;stroke-width:1.5}.node{stroke:#6f8aa8;stroke-opacity:.55;stroke-width:1.2;filter:url(#shadow)}
+      .line{fill:none;stroke:#9db4d0;stroke-width:2.6;marker-end:url(#arrow)}.lineGreen{fill:none;stroke:#58c6a6;stroke-width:2.6;marker-end:url(#arrowGreen)}.dashed{stroke-dasharray:8 7}
+    </style>
+  </defs>
+  <rect width="1600" height="1120" rx="28" fill="url(#bg)"/>
+  <text x="72" y="76" class="h1">ShardKV-CPP</text>
+  <text x="74" y="108" class="sub">C++20 storage engine and distributed-systems learning project · architecture overview</text>
+
+  <rect x="60" y="145" width="1480" height="385" rx="22" class="panel"/>
+  <text x="92" y="184" class="lane">MODE A · GATEWAY + SINGLE-WRITER REPLICATION</text>
+  <rect x="100" y="225" width="205" height="112" rx="15" fill="url(#blue)" class="node"/>
+  <text x="202" y="266" text-anchor="middle" class="boxTitle">Client</text><text x="202" y="294" text-anchor="middle" class="body">PING · GET · SET</text><text x="202" y="316" text-anchor="middle" class="body">DELETE · INFO</text>
+  <rect x="390" y="225" width="230" height="112" rx="15" fill="url(#blue)" class="node"/>
+  <text x="505" y="266" text-anchor="middle" class="boxTitle">shardkv-gateway</text><text x="505" y="294" text-anchor="middle" class="body">Consistent-hash routing</text><text x="505" y="316" text-anchor="middle" class="body">Configured node ring</text>
+  <rect x="710" y="210" width="285" height="145" rx="15" fill="url(#green)" class="node"/>
+  <text x="852" y="250" text-anchor="middle" class="boxTitle">shardkv-server</text><text x="852" y="279" text-anchor="middle" class="body">Local Engine + write path</text><text x="852" y="304" text-anchor="middle" class="body">Optional LeaderOutbox</text><text x="852" y="329" text-anchor="middle" class="small">One writer per partition</text>
+  <rect x="1100" y="210" width="350" height="145" rx="15" fill="url(#green)" class="node"/>
+  <text x="1275" y="250" text-anchor="middle" class="boxTitle">shardkv-replica-node</text><text x="1275" y="279" text-anchor="middle" class="body">Sequence-checked ReplicaLog</text><text x="1275" y="304" text-anchor="middle" class="body">Duplicate / gap handling</text><text x="1275" y="329" text-anchor="middle" class="small">Independent follower process</text>
+  <path d="M305 281 H390" class="line"/><path d="M620 281 H710" class="line"/><path d="M995 281 H1100" class="lineGreen"/>
+  <text x="1047" y="264" text-anchor="middle" class="small">ordered async</text>
+  <rect x="710" y="390" width="285" height="88" rx="13" fill="#1c2d43" stroke="#59718d"/>
+  <text x="852" y="426" text-anchor="middle" class="boxTitle">LeaderOutbox</text><text x="852" y="452" text-anchor="middle" class="small">Durable queue · retries · ACK checkpoint</text>
+  <path d="M852 355 V390" class="lineGreen"/>
+  <path d="M995 434 H1040 V355 H1100" class="lineGreen"/>
+  <text x="1064" y="415" text-anchor="middle" class="small">deliver</text>
+  <text x="104" y="505" class="small">Gateway routing is a separate legacy path; it does not discover Raft leaders.</text>
+
+  <rect x="60" y="555" width="1480" height="300" rx="22" class="panel"/>
+  <text x="92" y="594" class="lane">MODE B · RAFT CONSENSUS CLUSTER (SEPARATE EXECUTION MODE)</text>
+  <rect x="105" y="645" width="280" height="145" rx="15" fill="url(#purple)" class="node"/>
+  <text x="245" y="684" text-anchor="middle" class="boxTitle">Client</text><text x="245" y="713" text-anchor="middle" class="body">SET / DELETE proposals</text><text x="245" y="742" text-anchor="middle" class="small">Connect to current leader</text>
+  <rect x="500" y="630" width="330" height="175" rx="15" fill="url(#purple)" class="node"/>
+  <text x="665" y="670" text-anchor="middle" class="boxTitle">shardkv-raft-node</text><text x="665" y="700" text-anchor="middle" class="body">Election + heartbeats</text><text x="665" y="726" text-anchor="middle" class="body">AppendEntries + quorum commit</text><text x="665" y="752" text-anchor="middle" class="body">State-machine apply</text><text x="665" y="779" text-anchor="middle" class="small">Joint / stable voters · learners</text>
+  <rect x="970" y="645" width="470" height="145" rx="15" fill="#26354c" class="node"/>
+  <text x="1205" y="684" text-anchor="middle" class="boxTitle">Other Raft peers</text><text x="1205" y="713" text-anchor="middle" class="body">Independent node processes</text><text x="1205" y="742" text-anchor="middle" class="body">RequestVote · AppendEntries · snapshots</text><text x="1205" y="769" text-anchor="middle" class="small">Peer mTLS when configured / required</text>
+  <path d="M385 717 H500" class="line"/><path d="M830 717 H970" class="line"/>
+  <text x="900" y="699" text-anchor="middle" class="small">peer RPC</text>
+  <text x="106" y="827" class="small">Raft writes return after quorum commit and local apply; GET reads local state and have no linearizable read barrier.</text>
+
+  <rect x="60" y="880" width="1480" height="175" rx="22" class="panel"/>
+  <text x="92" y="919" class="lane">DURABILITY + OPERATIONS</text>
+  <rect x="100" y="947" width="330" height="78" rx="13" fill="#203a4b" stroke="#5d8297" class="node"/>
+  <text x="265" y="978" text-anchor="middle" class="boxTitle">Engine</text><text x="265" y="1004" text-anchor="middle" class="small">WAL · snapshots · recovery</text>
+  <rect x="485" y="947" width="330" height="78" rx="13" fill="#203a4b" stroke="#5d8297" class="node"/>
+  <text x="650" y="978" text-anchor="middle" class="boxTitle">Raft durable state</text><text x="650" y="1004" text-anchor="middle" class="small">Log · metadata · indexes · snapshots</text>
+  <rect x="870" y="947" width="265" height="78" rx="13" fill="#203a4b" stroke="#5d8297" class="node"/>
+  <text x="1002" y="978" text-anchor="middle" class="boxTitle">Security</text><text x="1002" y="1004" text-anchor="middle" class="small">TLS identity · keyrings</text>
+  <rect x="1190" y="947" width="300" height="78" rx="13" fill="#203a4b" stroke="#5d8297" class="node"/>
+  <text x="1340" y="978" text-anchor="middle" class="boxTitle">Offline backup tools</text><text x="1340" y="1004" text-anchor="middle" class="small">Backup / restore workflows</text>
+  <text x="92" y="1087" class="small">Conceptual component map, not a deployment topology or a claim of cluster-wide atomic backup.</text>
+</svg>
