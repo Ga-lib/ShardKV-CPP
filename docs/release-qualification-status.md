@@ -7,24 +7,25 @@ that cannot be established by the available GitHub-hosted runner.
 
 - Repository: `Ga-lib/ShardKV-CPP`
 - Default branch: `main`
-- Tested merge commit: `7d4cc4af71a2f309e10e376529e85f6427cc4032`
-- C++ CI push run [49465282669](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/49465282669): passed on 2026-12-15.
-- CodeQL push run [49465282642](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/49465282642): passed on 2026-12-15.
-- Scheduled CodeQL run [50796566503](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/50796566503): passed on 2026-12-21.
+- Current documentation commit: `a3a39ea4320fecef645da65c9f66c6d045fa30bb`
+- C++ CI push run [50973947899](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/50973947899): passed on 2026-12-22 against the current documentation commit.
+- CodeQL push run [50973947876](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/50973947876): passed on 2026-12-22 against the current documentation commit.
+- Scheduled CodeQL run [52305123382](https://github.com/Ga-lib/ShardKV-CPP/actions/runs/52305123382): passed on 2026-12-28 against the same commit.
 
 The C++ CI run completed all three jobs successfully:
-- `build-and-test`: configuration, build, tests, benchmark smoke test,
-  three-node Raft benchmark/failover smoke test, and operational-script checks.
+- `build-and-test`: operational-script checks, configuration, build, tests,
+  benchmark smoke test, and three-node Raft benchmark/failover smoke test.
 - `sanitizers`: AddressSanitizer/UndefinedBehaviorSanitizer build and tests.
-- `network-chaos`: sustained loopback impairment workload, follower isolation,
-  snapshot rejection while isolated, healing/catch-up, SIGKILL leader failover,
-  and evidence upload.
+- `network-chaos`: sustained loopback impairment workload, follower partition,
+  live-snapshot rejection while isolated, healing/catch-up, and SIGKILL leader
+  failover.
 
-The CodeQL workflow passed; this does not assert that the repository has zero
-open code-scanning alerts. The loopback benchmark and chaos workload are local
-regression and resilience signals, not independent-host or production-capacity
-evidence. The merge commit has a successful C++ CI run; the scheduled CodeQL
-run is a later security-analysis run against the same commit.
+The scheduled CodeQL job completed initialization, configuration, build, and
+analysis successfully. A successful CodeQL workflow does not assert that the
+repository has zero open code-scanning alerts. The loopback benchmark and chaos
+workload are local regression and resilience signals, not independent-host or
+production-capacity evidence. These runs validate commit
+`a3a39ea4320fecef645da65c9f66c6d045fa30bb`; they do not validate later commits.
 
 ## Existing automated coverage
 
